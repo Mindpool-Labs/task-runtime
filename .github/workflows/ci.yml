@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    branches: [dev, main]
+  pull_request: {}
+# Cancel a superseded run when a new commit lands on the same ref.
+concurrency:
+  group: task-runtime-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # Linux only, on purpose. The conformance fixtures pin bytes and state transitions, not a
+  # platform, so a second runner would spend quota to re-check values that cannot differ by
+  # operating system. The rows that do depend on the host are environment-gated and run from
+  # the operator runbook instead.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --no-fail-fast
+      # A documentation warning is a broken intra-doc link often enough that it is worth a gate.
+      - run: cargo doc --workspace --no-deps
+        env: { RUSTDOCFLAGS: "-D warnings" }
+      # This repository is published under Apache-2.0 and must stay usable under it. The gate
+      # reads the whole dependency graph, not the crates named in the manifests.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with: { manifest-path: Cargo.toml }
