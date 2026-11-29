@@ -1,0 +1,4 @@
+# The public keys that the verifier trusts, one line for each key: the identifier that a bundle
+# names, then the public key as 64 lowercase hexadecimal characters. A key listed here is trusted
+# at every time.
+audit-key-1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"

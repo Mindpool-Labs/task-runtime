@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "full",
+      "domain": "task-runtime.backup-manifest",
+      "value": {
+        "schema_version": "1.0",
+        "database_epoch": "db_00000000000000000000000000000001",
+        "store_schema": 1,
+        "taken_at": "2026-11-27T12:00:00.000+00:00",
+        "software_version": "0.0.0",
+        "database": {
+          "path": "store.db",
+          "sha256": "sha-256:9b76aee208d5c14d1920b0498a3d06fff761dcc6ef7b16d0fcecaa233181e248",
+          "bytes": 14
+        },
+        "files": [
+          {
+            "path": "inputs/task_00000000000000000000000000000001.json",
+            "sha256": "sha-256:3d565a8c19015cbccfe05d782ebaee121220bd5189feb45cd102282a96ee4cbd",
+            "bytes": 11
+          },
+          {
+            "path": "inputs/task_00000000000000000000000000000002.json",
+            "sha256": "sha-256:a23b86ef11bd4e2eb06cf393f913a5dfe1e7bcb5d3f3eba642815f058d41de90",
+            "bytes": 12
+          },
+          {
+            "path": "outputs/task_00000000000000000000000000000002.json",
+            "sha256": "sha-256:f9cc18ce65c4542de1c7164faf93f16f9edc73cff889ec177c8dece826913f68",
+            "bytes": 13
+          }
+        ],
+        "workflows": [
+          {
+            "workflow_id": "change-review",
+            "workflow_version": 1,
+            "workflow_digest": "sha-256:da7f739f627198465eeab537a6f7a435dc4a0c332f9e4a8462293eb3f4ab7ee0"
+          }
+        ],
+        "adapters": [
+          {
+            "id": "merge_change",
+            "version": "1"
+          }
+        ],
+        "profiles": [
+          {
+            "profile_id": "prof_00000000000000000000000000000001",
+            "profile_version": "1.0.0",
+            "profile_digest": "sha-256:1900eab6c028483d7126599ee6f50de0d27907b5c65fa90524580b4b0f9852b0"
+          }
+        ],
+        "trust_source": {
+          "id": "reference",
+          "version": 1,
+          "digest": "sha-256:969a1b4c0455b4e74a7c569a3ce4c07b549422d26d8fb345128def211e797748"
+        },
+        "evidence_head": {
+          "seq": 7,
+          "hash": "sha-256:2dd1f2e002e6f65d376472439a21ae9ebed25e2d59004af2b3f0ba747107f556"
+        }
+      },
+      "canonical": "{\"adapters\":[{\"id\":\"merge_change\",\"version\":\"1\"}],\"database\":{\"bytes\":14,\"path\":\"store.db\",\"sha256\":\"sha-256:9b76aee208d5c14d1920b0498a3d06fff761dcc6ef7b16d0fcecaa233181e248\"},\"database_epoch\":\"db_00000000000000000000000000000001\",\"domain\":\"task-runtime.backup-manifest\",\"evidence_head\":{\"hash\":\"sha-256:2dd1f2e002e6f65d376472439a21ae9ebed25e2d59004af2b3f0ba747107f556\",\"seq\":7},\"files\":[{\"bytes\":11,\"path\":\"inputs/task_00000000000000000000000000000001.json\",\"sha256\":\"sha-256:3d565a8c19015cbccfe05d782ebaee121220bd5189feb45cd102282a96ee4cbd\"},{\"bytes\":12,\"path\":\"inputs/task_00000000000000000000000000000002.json\",\"sha256\":\"sha-256:a23b86ef11bd4e2eb06cf393f913a5dfe1e7bcb5d3f3eba642815f058d41de90\"},{\"bytes\":13,\"path\":\"outputs/task_00000000000000000000000000000002.json\",\"sha256\":\"sha-256:f9cc18ce65c4542de1c7164faf93f16f9edc73cff889ec177c8dece826913f68\"}],\"profiles\":[{\"profile_digest\":\"sha-256:1900eab6c028483d7126599ee6f50de0d27907b5c65fa90524580b4b0f9852b0\",\"profile_id\":\"prof_00000000000000000000000000000001\",\"profile_version\":\"1.0.0\"}],\"schema_version\":\"1.0\",\"software_version\":\"0.0.0\",\"store_schema\":1,\"taken_at\":\"2026-11-27T12:00:00.000+00:00\",\"trust_source\":{\"digest\":\"sha-256:969a1b4c0455b4e74a7c569a3ce4c07b549422d26d8fb345128def211e797748\",\"id\":\"reference\",\"version\":1},\"workflows\":[{\"workflow_digest\":\"sha-256:da7f739f627198465eeab537a6f7a435dc4a0c332f9e4a8462293eb3f4ab7ee0\",\"workflow_id\":\"change-review\",\"workflow_version\":1}]}",
+      "digest": "sha-256:9186c693c37bd6350ae342310d47f24d19edb8b20eadb9782a3bae89740bddf0"
+    },
+    {
+      "name": "empty-log-no-trust-source",
+      "domain": "task-runtime.backup-manifest",
+      "value": {
+        "schema_version": "1.0",
+        "database_epoch": "db_00000000000000000000000000000002",
+        "store_schema": 1,
+        "taken_at": "2026-11-27T12:30:00.000+00:00",
+        "software_version": "0.0.0",
+        "database": {
+          "path": "store.db",
+          "sha256": "sha-256:d934ede8b553e041bae4ee5ccf242af5895f0a7502d6b49d777909ceb9d6d967",
+          "bytes": 5
+        },
+        "files": [],
+        "workflows": [],
+        "adapters": [],
+        "profiles": [],
+        "trust_source": null,
+        "evidence_head": null
+      },
+      "canonical": "{\"adapters\":[],\"database\":{\"bytes\":5,\"path\":\"store.db\",\"sha256\":\"sha-256:d934ede8b553e041bae4ee5ccf242af5895f0a7502d6b49d777909ceb9d6d967\"},\"database_epoch\":\"db_00000000000000000000000000000002\",\"domain\":\"task-runtime.backup-manifest\",\"evidence_head\":null,\"files\":[],\"profiles\":[],\"schema_version\":\"1.0\",\"software_version\":\"0.0.0\",\"store_schema\":1,\"taken_at\":\"2026-11-27T12:30:00.000+00:00\",\"trust_source\":null,\"workflows\":[]}",
+      "digest": "sha-256:18371acf4d7d3d54c7381c64c89457ec6d0945f3b2ace755af2be3b9d88e3494"
+    }
+  ]
+}

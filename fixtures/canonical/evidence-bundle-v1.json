@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "domain": "task-runtime.evidence-bundle-manifest",
+  "value": {
+    "schema_version": "1.0",
+    "bundle_id": "bundle_00000000000000000000000000000001",
+    "task_id": "task_00000000000000000000000000000001",
+    "database_epoch": "db_00000000000000000000000000000001",
+    "exported_at": "2026-11-28T12:00:00.000+00:00",
+    "software_version": "0.0.0",
+    "redaction": {
+      "class": "default",
+      "records": []
+    },
+    "records": [
+      {
+        "path": "records/policies/000001.json",
+        "object": {
+          "kind": "policies",
+          "key": [
+            "policy_00000000000000000000000000000001",
+            1
+          ]
+        },
+        "object_version": 1,
+        "sha256": "sha-256:a8cfe9325e0ee62df061db2ca08e8742edbe01dd8267d41e5868c6d9e5b13ee0",
+        "bytes": 13,
+        "entry_seq": null
+      },
+      {
+        "path": "records/tasks/000001.json",
+        "object": {
+          "kind": "tasks",
+          "key": [
+            "task_00000000000000000000000000000001"
+          ]
+        },
+        "object_version": 3,
+        "sha256": "sha-256:5364633afb92f2082b5661004fef130707c818cbb0e9158fc69502ab1ce9fffb",
+        "bytes": 51,
+        "entry_seq": 1
+      }
+    ],
+    "chain": {
+      "path": "chain.jsonl",
+      "sha256": "sha-256:04908eb53c6e0e4134a5545b3653f49484c5f175e4594dae19e9751164e2ef38",
+      "bytes": 179,
+      "rows": 1,
+      "head": {
+        "seq": 1,
+        "hash": "sha-256:2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    }
+  },
+  "canonical": "{\"bundle_id\":\"bundle_00000000000000000000000000000001\",\"chain\":{\"bytes\":179,\"head\":{\"hash\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"seq\":1},\"path\":\"chain.jsonl\",\"rows\":1,\"sha256\":\"sha-256:04908eb53c6e0e4134a5545b3653f49484c5f175e4594dae19e9751164e2ef38\"},\"database_epoch\":\"db_00000000000000000000000000000001\",\"domain\":\"task-runtime.evidence-bundle-manifest\",\"exported_at\":\"2026-11-28T12:00:00.000+00:00\",\"records\":[{\"bytes\":13,\"entry_seq\":null,\"object\":{\"key\":[\"policy_00000000000000000000000000000001\",1],\"kind\":\"policies\"},\"object_version\":1,\"path\":\"records/policies/000001.json\",\"sha256\":\"sha-256:a8cfe9325e0ee62df061db2ca08e8742edbe01dd8267d41e5868c6d9e5b13ee0\"},{\"bytes\":51,\"entry_seq\":1,\"object\":{\"key\":[\"task_00000000000000000000000000000001\"],\"kind\":\"tasks\"},\"object_version\":3,\"path\":\"records/tasks/000001.json\",\"sha256\":\"sha-256:5364633afb92f2082b5661004fef130707c818cbb0e9158fc69502ab1ce9fffb\"}],\"redaction\":{\"class\":\"default\",\"records\":[]},\"schema_version\":\"1.0\",\"software_version\":\"0.0.0\",\"task_id\":\"task_00000000000000000000000000000001\"}",
+  "digest": "sha-256:5576cd4a32e25c97fecd1073eb663db9b77cfd2d51426a10f7131f687542047d",
+  "signing_tag": "task-runtime/evidence-bundle/v1",
+  "signed_bytes_hex": "7461736b2d72756e74696d652f65766964656e63652d62756e646c652f76310a7368612d3235363a35353736636434613332653235633937666563643130373365623636336462396237376366643264353134323661313066373133316636383735343230343764",
+  "key": {
+    "key_id": "rfc8032-test-1",
+    "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  },
+  "signature_hex": "58ac75f60916190ec3c6fddccbbc355ce53ad4f27d4b40b446d29aa6c30744a440fd45075a0c08da2076e84f7b51b8d359feba3c6718a4877068a72ec82ca10a",
+  "nonce": {
+    "tag": "task-runtime/approval-nonce/v1",
+    "nonce": "nonce-1",
+    "redacted": "redacted:sha-256:0003b713286c2dc26d7feb2ef6e71b50b7f938256437c20e4c315f5d1a196194"
+  }
+}

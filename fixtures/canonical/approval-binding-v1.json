@@ -1,0 +1,759 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "required",
+      "value": {
+        "version": 1,
+        "domain": "task-runtime.approval-binding",
+        "scope": {
+          "task_id": "task_22222222222222222222222222222222",
+          "org_id": "org_11111111111111111111111111111111",
+          "operation_id": "op_55555555555555555555555555555555",
+          "action_id": "act_44444444444444444444444444444444",
+          "run_epoch": 3
+        },
+        "execution_profile": {
+          "version": "2.4.1",
+          "id": "prof_33333333333333333333333333333333",
+          "execution_profile_acceptance_ref": "acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "digest": "sha-256:1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "actor": {
+          "audience": "adapter:merge\"queue",
+          "effective_subject": "person|local\noperator"
+        },
+        "context": {
+          "digest": "sha-256:2222222222222222222222222222222222222222222222222222222222222222",
+          "version": 1
+        },
+        "adapter": {
+          "version": "1.3.0",
+          "id": "merge_change"
+        },
+        "action": {
+          "parameters": {
+            "defaults": {
+              "review_mode": "safe"
+            },
+            "attempts": 2
+          },
+          "normalized_target": "repository/example/change/17",
+          "method": "merge",
+          "schema_version": "1.0"
+        },
+        "grant": {
+          "digest": "sha-256:3333333333333333333333333333333333333333333333333333333333333333",
+          "version": 4,
+          "id": "grant_66666666666666666666666666666666"
+        },
+        "policy": {
+          "version": 8,
+          "digest": "sha-256:4444444444444444444444444444444444444444444444444444444444444444",
+          "id": "pol_77777777777777777777777777777777"
+        },
+        "budget": {
+          "values": [
+            {
+              "amount": 100,
+              "unit": "operations"
+            }
+          ],
+          "mode": "hard_cap"
+        },
+        "approval": {
+          "expires_at": "2026-09-16T13:00:00.000+00:00",
+          "approved_at": "2026-09-16T12:00:00.000+00:00",
+          "assertion_ref": "assertion:local|7",
+          "identity_source": "local",
+          "approver_subject": "person:approver",
+          "nonce": "nonce|approval:7",
+          "id": "apr_88888888888888888888888888888888",
+          "required": true
+        }
+      },
+      "canonical": "{\"action\":{\"method\":\"merge\",\"normalized_target\":\"repository/example/change/17\",\"parameters\":{\"attempts\":2,\"defaults\":{\"review_mode\":\"safe\"}},\"schema_version\":\"1.0\"},\"actor\":{\"audience\":\"adapter:merge\\\"queue\",\"effective_subject\":\"person|local\\noperator\"},\"adapter\":{\"id\":\"merge_change\",\"version\":\"1.3.0\"},\"approval\":{\"approved_at\":\"2026-09-16T12:00:00.000+00:00\",\"approver_subject\":\"person:approver\",\"assertion_ref\":\"assertion:local|7\",\"expires_at\":\"2026-09-16T13:00:00.000+00:00\",\"id\":\"apr_88888888888888888888888888888888\",\"identity_source\":\"local\",\"nonce\":\"nonce|approval:7\",\"required\":true},\"budget\":{\"mode\":\"hard_cap\",\"values\":[{\"amount\":100,\"unit\":\"operations\"}]},\"context\":{\"digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"version\":1},\"domain\":\"task-runtime.approval-binding\",\"execution_profile\":{\"digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"execution_profile_acceptance_ref\":\"acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":\"prof_33333333333333333333333333333333\",\"version\":\"2.4.1\"},\"grant\":{\"digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\",\"id\":\"grant_66666666666666666666666666666666\",\"version\":4},\"policy\":{\"digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"id\":\"pol_77777777777777777777777777777777\",\"version\":8},\"scope\":{\"action_id\":\"act_44444444444444444444444444444444\",\"operation_id\":\"op_55555555555555555555555555555555\",\"org_id\":\"org_11111111111111111111111111111111\",\"run_epoch\":3,\"task_id\":\"task_22222222222222222222222222222222\"},\"version\":1}",
+      "digest": "sha-256:2812d78f8c8032c8b623107a4e1ac6bc45f4e52f0b8f3755bb4ebbf5c0683493"
+    },
+    {
+      "name": "not_required",
+      "value": {
+        "approval": {
+          "policy_rule_ref": "pol_77777777777777777777777777777777@8#trusted-merge",
+          "required": false
+        },
+        "budget": {
+          "values": [
+            {
+              "unit": "operations",
+              "amount": 100
+            }
+          ],
+          "mode": "hard_cap"
+        },
+        "policy": {
+          "digest": "sha-256:4444444444444444444444444444444444444444444444444444444444444444",
+          "id": "pol_77777777777777777777777777777777",
+          "version": 8
+        },
+        "grant": {
+          "version": 4,
+          "id": "grant_66666666666666666666666666666666",
+          "digest": "sha-256:3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "action": {
+          "method": "merge",
+          "parameters": {
+            "attempts": 2,
+            "defaults": {
+              "review_mode": "safe"
+            }
+          },
+          "schema_version": "1.0",
+          "normalized_target": "repository/example/change/18"
+        },
+        "adapter": {
+          "id": "merge_change",
+          "version": "1.3.0"
+        },
+        "context": {
+          "version": 1,
+          "digest": "sha-256:2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        "actor": {
+          "effective_subject": "person|local\noperator",
+          "audience": "adapter:merge\"queue"
+        },
+        "execution_profile": {
+          "digest": "sha-256:1111111111111111111111111111111111111111111111111111111111111111",
+          "execution_profile_acceptance_ref": "acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "id": "prof_33333333333333333333333333333333",
+          "version": "2.4.1"
+        },
+        "scope": {
+          "action_id": "act_44444444444444444444444444444444",
+          "operation_id": "op_55555555555555555555555555555555",
+          "org_id": "org_11111111111111111111111111111111",
+          "run_epoch": 3,
+          "task_id": "task_22222222222222222222222222222222"
+        },
+        "domain": "task-runtime.approval-binding",
+        "version": 1
+      },
+      "canonical": "{\"action\":{\"method\":\"merge\",\"normalized_target\":\"repository/example/change/18\",\"parameters\":{\"attempts\":2,\"defaults\":{\"review_mode\":\"safe\"}},\"schema_version\":\"1.0\"},\"actor\":{\"audience\":\"adapter:merge\\\"queue\",\"effective_subject\":\"person|local\\noperator\"},\"adapter\":{\"id\":\"merge_change\",\"version\":\"1.3.0\"},\"approval\":{\"policy_rule_ref\":\"pol_77777777777777777777777777777777@8#trusted-merge\",\"required\":false},\"budget\":{\"mode\":\"hard_cap\",\"values\":[{\"amount\":100,\"unit\":\"operations\"}]},\"context\":{\"digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"version\":1},\"domain\":\"task-runtime.approval-binding\",\"execution_profile\":{\"digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"execution_profile_acceptance_ref\":\"acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":\"prof_33333333333333333333333333333333\",\"version\":\"2.4.1\"},\"grant\":{\"digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\",\"id\":\"grant_66666666666666666666666666666666\",\"version\":4},\"policy\":{\"digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"id\":\"pol_77777777777777777777777777777777\",\"version\":8},\"scope\":{\"action_id\":\"act_44444444444444444444444444444444\",\"operation_id\":\"op_55555555555555555555555555555555\",\"org_id\":\"org_11111111111111111111111111111111\",\"run_epoch\":3,\"task_id\":\"task_22222222222222222222222222222222\"},\"version\":1}",
+      "digest": "sha-256:c07706e9bc32563cc5af47d1d3abc1e3b5824611872823cbf99f63307e66633c"
+    },
+    {
+      "name": "unicode_target",
+      "value": {
+        "domain": "task-runtime.approval-binding",
+        "version": 1,
+        "scope": {
+          "org_id": "org_11111111111111111111111111111111",
+          "task_id": "task_22222222222222222222222222222222",
+          "run_epoch": 3,
+          "action_id": "act_44444444444444444444444444444444",
+          "operation_id": "op_55555555555555555555555555555555"
+        },
+        "execution_profile": {
+          "id": "prof_33333333333333333333333333333333",
+          "version": "2.4.1",
+          "digest": "sha-256:1111111111111111111111111111111111111111111111111111111111111111",
+          "execution_profile_acceptance_ref": "acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "actor": {
+          "effective_subject": "person:unicode",
+          "audience": "adapter"
+        },
+        "context": {
+          "version": 1,
+          "digest": "sha-256:2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        "adapter": {
+          "id": "merge_change",
+          "version": "1.3.0"
+        },
+        "action": {
+          "schema_version": "1.0",
+          "method": "merge",
+          "normalized_target": "repository/€/😂/דּ",
+          "parameters": {
+            "€": "euro",
+            "😂": "smile",
+            "דּ": "letter"
+          }
+        },
+        "grant": {
+          "id": "grant_66666666666666666666666666666666",
+          "version": 4,
+          "digest": "sha-256:3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "policy": {
+          "id": "pol_77777777777777777777777777777777",
+          "version": 8,
+          "digest": "sha-256:4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "budget": {
+          "mode": "estimate",
+          "values": [
+            {
+              "unit": "operations",
+              "amount": 1
+            }
+          ]
+        },
+        "approval": {
+          "required": false,
+          "policy_rule_ref": "pol_77777777777777777777777777777777@8#unicode"
+        }
+      },
+      "canonical": "{\"action\":{\"method\":\"merge\",\"normalized_target\":\"repository/€/😂/דּ\",\"parameters\":{\"€\":\"euro\",\"😂\":\"smile\",\"דּ\":\"letter\"},\"schema_version\":\"1.0\"},\"actor\":{\"audience\":\"adapter\",\"effective_subject\":\"person:unicode\"},\"adapter\":{\"id\":\"merge_change\",\"version\":\"1.3.0\"},\"approval\":{\"policy_rule_ref\":\"pol_77777777777777777777777777777777@8#unicode\",\"required\":false},\"budget\":{\"mode\":\"estimate\",\"values\":[{\"amount\":1,\"unit\":\"operations\"}]},\"context\":{\"digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"version\":1},\"domain\":\"task-runtime.approval-binding\",\"execution_profile\":{\"digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"execution_profile_acceptance_ref\":\"acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":\"prof_33333333333333333333333333333333\",\"version\":\"2.4.1\"},\"grant\":{\"digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\",\"id\":\"grant_66666666666666666666666666666666\",\"version\":4},\"policy\":{\"digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"id\":\"pol_77777777777777777777777777777777\",\"version\":8},\"scope\":{\"action_id\":\"act_44444444444444444444444444444444\",\"operation_id\":\"op_55555555555555555555555555555555\",\"org_id\":\"org_11111111111111111111111111111111\",\"run_epoch\":3,\"task_id\":\"task_22222222222222222222222222222222\"},\"version\":1}",
+      "digest": "sha-256:c62bf61659ffecaa3e3eaa8bb2b79c885ad671bfe82fb15bf8426965324d5e73"
+    },
+    {
+      "name": "max_budget",
+      "value": {
+        "domain": "task-runtime.approval-binding",
+        "version": 1,
+        "scope": {
+          "org_id": "org_11111111111111111111111111111111",
+          "task_id": "task_22222222222222222222222222222222",
+          "run_epoch": 3,
+          "action_id": "act_44444444444444444444444444444444",
+          "operation_id": "op_55555555555555555555555555555555"
+        },
+        "execution_profile": {
+          "id": "prof_33333333333333333333333333333333",
+          "version": "2.4.1",
+          "digest": "sha-256:1111111111111111111111111111111111111111111111111111111111111111",
+          "execution_profile_acceptance_ref": "acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "actor": {
+          "effective_subject": "person:max",
+          "audience": "adapter"
+        },
+        "context": {
+          "version": 1,
+          "digest": "sha-256:2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        "adapter": {
+          "id": "merge_change",
+          "version": "1.3.0"
+        },
+        "action": {
+          "schema_version": "1.0",
+          "method": "merge",
+          "normalized_target": "repository/max",
+          "parameters": {}
+        },
+        "grant": {
+          "id": "grant_66666666666666666666666666666666",
+          "version": 4,
+          "digest": "sha-256:3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "policy": {
+          "id": "pol_77777777777777777777777777777777",
+          "version": 8,
+          "digest": "sha-256:4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "budget": {
+          "mode": "hard_cap",
+          "values": [
+            {
+              "unit": "tokens",
+              "amount": 9007199254740991
+            }
+          ]
+        },
+        "approval": {
+          "required": false,
+          "policy_rule_ref": "pol_77777777777777777777777777777777@8#maximum"
+        }
+      },
+      "canonical": "{\"action\":{\"method\":\"merge\",\"normalized_target\":\"repository/max\",\"parameters\":{},\"schema_version\":\"1.0\"},\"actor\":{\"audience\":\"adapter\",\"effective_subject\":\"person:max\"},\"adapter\":{\"id\":\"merge_change\",\"version\":\"1.3.0\"},\"approval\":{\"policy_rule_ref\":\"pol_77777777777777777777777777777777@8#maximum\",\"required\":false},\"budget\":{\"mode\":\"hard_cap\",\"values\":[{\"amount\":9007199254740991,\"unit\":\"tokens\"}]},\"context\":{\"digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"version\":1},\"domain\":\"task-runtime.approval-binding\",\"execution_profile\":{\"digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"execution_profile_acceptance_ref\":\"acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":\"prof_33333333333333333333333333333333\",\"version\":\"2.4.1\"},\"grant\":{\"digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\",\"id\":\"grant_66666666666666666666666666666666\",\"version\":4},\"policy\":{\"digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"id\":\"pol_77777777777777777777777777777777\",\"version\":8},\"scope\":{\"action_id\":\"act_44444444444444444444444444444444\",\"operation_id\":\"op_55555555555555555555555555555555\",\"org_id\":\"org_11111111111111111111111111111111\",\"run_epoch\":3,\"task_id\":\"task_22222222222222222222222222222222\"},\"version\":1}",
+      "digest": "sha-256:c6963cab4fd9b1c8fb74c864d90fb25e03a9395d6a02a2a6c47e2e033761d3c9"
+    },
+    {
+      "name": "nested_parameters",
+      "value": {
+        "domain": "task-runtime.approval-binding",
+        "version": 1,
+        "scope": {
+          "org_id": "org_11111111111111111111111111111111",
+          "task_id": "task_22222222222222222222222222222222",
+          "run_epoch": 3,
+          "action_id": "act_44444444444444444444444444444444",
+          "operation_id": "op_55555555555555555555555555555555"
+        },
+        "execution_profile": {
+          "id": "prof_33333333333333333333333333333333",
+          "version": "2.4.1",
+          "digest": "sha-256:1111111111111111111111111111111111111111111111111111111111111111",
+          "execution_profile_acceptance_ref": "acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "actor": {
+          "effective_subject": "person:nested",
+          "audience": "adapter"
+        },
+        "context": {
+          "version": 1,
+          "digest": "sha-256:2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        "adapter": {
+          "id": "merge_change",
+          "version": "1.3.0"
+        },
+        "action": {
+          "schema_version": "1.0",
+          "method": "merge",
+          "normalized_target": "repository/nested",
+          "parameters": {
+            "identifiers": {
+              "quote": "id\"part",
+              "newline": "id\npart",
+              "colon": "id:part",
+              "pipe": "id|part"
+            },
+            "options": [
+              {
+                "enabled": true,
+                "label": null
+              },
+              {
+                "enabled": false,
+                "label": "second"
+              }
+            ]
+          }
+        },
+        "grant": {
+          "id": "grant_66666666666666666666666666666666",
+          "version": 4,
+          "digest": "sha-256:3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "policy": {
+          "id": "pol_77777777777777777777777777777777",
+          "version": 8,
+          "digest": "sha-256:4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "budget": {
+          "mode": "estimate",
+          "values": [
+            {
+              "unit": "operations",
+              "amount": 2
+            }
+          ]
+        },
+        "approval": {
+          "required": false,
+          "policy_rule_ref": "pol_77777777777777777777777777777777@8#nested"
+        }
+      },
+      "canonical": "{\"action\":{\"method\":\"merge\",\"normalized_target\":\"repository/nested\",\"parameters\":{\"identifiers\":{\"colon\":\"id:part\",\"newline\":\"id\\npart\",\"pipe\":\"id|part\",\"quote\":\"id\\\"part\"},\"options\":[{\"enabled\":true,\"label\":null},{\"enabled\":false,\"label\":\"second\"}]},\"schema_version\":\"1.0\"},\"actor\":{\"audience\":\"adapter\",\"effective_subject\":\"person:nested\"},\"adapter\":{\"id\":\"merge_change\",\"version\":\"1.3.0\"},\"approval\":{\"policy_rule_ref\":\"pol_77777777777777777777777777777777@8#nested\",\"required\":false},\"budget\":{\"mode\":\"estimate\",\"values\":[{\"amount\":2,\"unit\":\"operations\"}]},\"context\":{\"digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"version\":1},\"domain\":\"task-runtime.approval-binding\",\"execution_profile\":{\"digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"execution_profile_acceptance_ref\":\"acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@7#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":\"prof_33333333333333333333333333333333\",\"version\":\"2.4.1\"},\"grant\":{\"digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\",\"id\":\"grant_66666666666666666666666666666666\",\"version\":4},\"policy\":{\"digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"id\":\"pol_77777777777777777777777777777777\",\"version\":8},\"scope\":{\"action_id\":\"act_44444444444444444444444444444444\",\"operation_id\":\"op_55555555555555555555555555555555\",\"org_id\":\"org_11111111111111111111111111111111\",\"run_epoch\":3,\"task_id\":\"task_22222222222222222222222222222222\"},\"version\":1}",
+      "digest": "sha-256:e3ffcf8c552636e9aaa93859f79294ad91c4cb3f791baf0695d1d8c8b1968e48"
+    }
+  ],
+  "record_digest_cases": [
+    {
+      "name": "grant",
+      "value": {
+        "schema_version": "1.0",
+        "grant_id": "grant_11111111111111111111111111111111",
+        "grant_version": 3,
+        "org_id": "org_22222222222222222222222222222222",
+        "task_id": "task_33333333333333333333333333333333",
+        "issuer_subject": "issuer:local",
+        "subject": "actor:local",
+        "audience": "adapter:merge",
+        "actions": [
+          "merge_change.merge"
+        ],
+        "targets": [
+          "repository/example"
+        ],
+        "context_limits": [
+          "source"
+        ],
+        "budget_limits": [
+          {
+            "unit": "requests",
+            "amount": 10
+          }
+        ],
+        "required_approval_class": "required",
+        "policy_id": "pol_77777777777777777777777777777777",
+        "policy_version": 8,
+        "policy_digest": "sha-256:7777777777777777777777777777777777777777777777777777777777777777",
+        "not_before": "2026-09-16T12:00:00.000+00:00",
+        "expires_at": "2026-09-16T13:00:00.000+00:00",
+        "revocation_source": "local",
+        "revocation_version": 2,
+        "delegation": "none",
+        "acceptance_ref": "acc_55555555555555555555555555555555@1#5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "canonical": "{\"acceptance_ref\":\"acc_55555555555555555555555555555555@1#5555555555555555555555555555555555555555555555555555555555555555\",\"actions\":[\"merge_change.merge\"],\"audience\":\"adapter:merge\",\"budget_limits\":[{\"amount\":10,\"unit\":\"requests\"}],\"context_limits\":[\"source\"],\"delegation\":\"none\",\"domain\":\"task-runtime.authority-grant\",\"expires_at\":\"2026-09-16T13:00:00.000+00:00\",\"grant_id\":\"grant_11111111111111111111111111111111\",\"grant_version\":3,\"issuer_subject\":\"issuer:local\",\"not_before\":\"2026-09-16T12:00:00.000+00:00\",\"org_id\":\"org_22222222222222222222222222222222\",\"policy_digest\":\"sha-256:7777777777777777777777777777777777777777777777777777777777777777\",\"policy_id\":\"pol_77777777777777777777777777777777\",\"policy_version\":8,\"required_approval_class\":\"required\",\"revocation_source\":\"local\",\"revocation_version\":2,\"schema_version\":\"1.0\",\"subject\":\"actor:local\",\"targets\":[\"repository/example\"],\"task_id\":\"task_33333333333333333333333333333333\"}",
+      "digest": "sha-256:2c03870bdc309c63d0a673cef848061f58a245927311bf273b4e05e97e562ab4"
+    },
+    {
+      "name": "policy",
+      "value": {
+        "schema_version": "1.0",
+        "policy_id": "pol_77777777777777777777777777777777",
+        "policy_version": 8,
+        "rules": [
+          {
+            "rule_id": "merge",
+            "adapter_id": "merge_change",
+            "methods": [
+              "merge"
+            ],
+            "targets": [
+              "repository/example"
+            ],
+            "approval": "required",
+            "budget_mode": "hard_cap",
+            "retry_reuses_approval": false
+          }
+        ]
+      },
+      "canonical": "{\"domain\":\"task-runtime.policy\",\"policy_id\":\"pol_77777777777777777777777777777777\",\"policy_version\":8,\"rules\":[{\"adapter_id\":\"merge_change\",\"approval\":\"required\",\"budget_mode\":\"hard_cap\",\"methods\":[\"merge\"],\"retry_reuses_approval\":false,\"rule_id\":\"merge\",\"targets\":[\"repository/example\"]}],\"schema_version\":\"1.0\"}",
+      "digest": "sha-256:5f1a85e9ab78764c10a7a41208a7331bf01feaec3e3669a2b6ea42a0c00d1baf"
+    }
+  ],
+  "context_reduction": {
+    "references": [
+      {
+        "schema_version": "1.0",
+        "context_ref_id": "ctx_dddddddddddddddddddddddddddddddd",
+        "task_id": "task_22222222222222222222222222222222",
+        "kind": "output",
+        "version": 11,
+        "customer_uri": "customer://context/d",
+        "content_digest": "sha-256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "media_type": "application/json",
+        "size_bound": 4096,
+        "retention_class": "default",
+        "redaction_class": "private",
+        "created_at": "2026-09-16T12:00:00.000+00:00",
+        "authority_relevance": "invalidates_approval"
+      },
+      {
+        "schema_version": "1.0",
+        "context_ref_id": "ctx_cccccccccccccccccccccccccccccccc",
+        "task_id": "task_22222222222222222222222222222222",
+        "kind": "checkpoint",
+        "version": 7,
+        "customer_uri": "customer://context/c",
+        "content_digest": "sha-256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "media_type": "application/json",
+        "size_bound": 4096,
+        "retention_class": "default",
+        "redaction_class": "private",
+        "created_at": "2026-09-16T12:00:00.000+00:00",
+        "authority_relevance": "invalidates_approval"
+      },
+      {
+        "schema_version": "1.0",
+        "context_ref_id": "ctx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "task_id": "task_22222222222222222222222222222222",
+        "kind": "input",
+        "version": 3,
+        "customer_uri": "customer://context/a",
+        "content_digest": "sha-256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "media_type": "application/json",
+        "size_bound": 4096,
+        "retention_class": "default",
+        "redaction_class": "private",
+        "created_at": "2026-09-16T12:00:00.000+00:00",
+        "authority_relevance": "none"
+      },
+      {
+        "schema_version": "1.0",
+        "context_ref_id": "ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "task_id": "task_22222222222222222222222222222222",
+        "kind": "artifact",
+        "version": 5,
+        "customer_uri": "customer://context/b",
+        "content_digest": "sha-256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "media_type": "application/json",
+        "size_bound": 4096,
+        "retention_class": "default",
+        "redaction_class": "private",
+        "created_at": "2026-09-16T12:00:00.000+00:00",
+        "authority_relevance": "invalidates_resume"
+      }
+    ],
+    "canonical": "[{\"content_digest\":\"sha-256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"context_ref_id\":\"ctx_cccccccccccccccccccccccccccccccc\",\"kind\":\"checkpoint\",\"version\":7},{\"content_digest\":\"sha-256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"context_ref_id\":\"ctx_dddddddddddddddddddddddddddddddd\",\"kind\":\"output\",\"version\":11}]",
+    "digest": "sha-256:4eae2fdefd7d8bd9aabae21db74b9b59348bfeb341e8a30a8f0513e2d99976b9",
+    "empty_digest": "sha-256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "mutations": [
+    {
+      "name": "organization",
+      "path": "/scope/org_id",
+      "new_value": "org_99999999999999999999999999999999",
+      "digest": "sha-256:79d8ed4660454314d7b176326df4531eaee93c46061308381ec15bd623c0a4d8"
+    },
+    {
+      "name": "task",
+      "path": "/scope/task_id",
+      "new_value": "task_99999999999999999999999999999999",
+      "digest": "sha-256:c2088f9d9d7895614bb37547356f080fb70b0fc89e70b525e83b89789feddcbf"
+    },
+    {
+      "name": "run_epoch",
+      "path": "/scope/run_epoch",
+      "new_value": 4,
+      "digest": "sha-256:749626a181fa280a9a988a043fc2b37beca7dbe8b8fc17f150b88c64f6fff5ea"
+    },
+    {
+      "name": "profile_id",
+      "path": "/execution_profile/id",
+      "new_value": "prof_99999999999999999999999999999999",
+      "digest": "sha-256:39445574921442aeb227e2e2d7486ec640644798a977522029e95753f1804ea8"
+    },
+    {
+      "name": "profile_version",
+      "path": "/execution_profile/version",
+      "new_value": "2.4.2",
+      "digest": "sha-256:8f002813b8993100ab510f9da5f2864cb17f3370dc23134346e54a1c472afd07"
+    },
+    {
+      "name": "profile_digest",
+      "path": "/execution_profile/digest",
+      "new_value": "sha-256:9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "sha-256:76803717872f770bc34fb3e6a302a248a3a9dd892a7b09f60e7d072380c0a54d"
+    },
+    {
+      "name": "acceptance_ref",
+      "path": "/execution_profile/execution_profile_acceptance_ref",
+      "new_value": "acc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@8#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "digest": "sha-256:0bafe31dec17bacd39cfd2aec0fde836e1059183190cf995c4ca220bd42efec0"
+    },
+    {
+      "name": "action_id",
+      "path": "/scope/action_id",
+      "new_value": "act_99999999999999999999999999999999",
+      "digest": "sha-256:c23f0b598e8ad27c705c4ecf32826feb219e2eac45886f0456e87a908806ad65"
+    },
+    {
+      "name": "operation_id",
+      "path": "/scope/operation_id",
+      "new_value": "op_99999999999999999999999999999999",
+      "digest": "sha-256:45d6c7b5abe00f342b92b4f90f235f5b4ebda04366e91ef83fb9bbfb473c54c3"
+    },
+    {
+      "name": "method",
+      "path": "/action/method",
+      "new_value": "squash",
+      "digest": "sha-256:0335c8d8feca13946a9d881801f96e799f69310ead1671254302e1fda18c49cd"
+    },
+    {
+      "name": "target",
+      "path": "/action/normalized_target",
+      "new_value": "repository/example/change/99",
+      "digest": "sha-256:54497d03cb26c4767334b54d32aa1606343d1f8b8d44659f524858c818322fc2"
+    },
+    {
+      "name": "parameter",
+      "path": "/action/parameters/attempts",
+      "new_value": 3,
+      "digest": "sha-256:fdd22759d95202b4283696cc1251f7f07feb07daf4d2aeab21a83c2a0391de38"
+    },
+    {
+      "name": "default",
+      "path": "/action/parameters/defaults/review_mode",
+      "new_value": "strict",
+      "digest": "sha-256:6bc666bed250f12fdb234d27ea923ebc14140fb0203f3f21595005e4257ab2a0"
+    },
+    {
+      "name": "context_version",
+      "path": "/context/version",
+      "new_value": 2,
+      "digest": "sha-256:b7fd34957541a3d98ea76341a0f1dd95861c1bf0e122d20d8c0e0677ad06a7d4"
+    },
+    {
+      "name": "context_digest",
+      "path": "/context/digest",
+      "new_value": "sha-256:9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "sha-256:71b5e91581ccf00390821d230b7414f67c8f297616cdabf528beca6d2a961743"
+    },
+    {
+      "name": "subject",
+      "path": "/actor/effective_subject",
+      "new_value": "person:other",
+      "digest": "sha-256:b8066c40c409dd777966ff999a2826db057b9ea5341144d49cb1a0b87431533a"
+    },
+    {
+      "name": "audience",
+      "path": "/actor/audience",
+      "new_value": "adapter:other",
+      "digest": "sha-256:3089b94a825f6b88a12d280e7a2c763a6ae2fc9d3b729dcd2e91600f5dc99f73"
+    },
+    {
+      "name": "approver_subject",
+      "path": "/approval/approver_subject",
+      "new_value": "person:other-approver",
+      "digest": "sha-256:b3918e147ea53a82fe81850b1a9f54c50678ce26419b9ec9843d90bc14f9899a"
+    },
+    {
+      "name": "grant_id",
+      "path": "/grant/id",
+      "new_value": "grant_99999999999999999999999999999999",
+      "digest": "sha-256:3400333a7e2812e2442ab6fdcdfe84e4a47e305ffba7648de66f20321bdb3afb"
+    },
+    {
+      "name": "grant_version",
+      "path": "/grant/version",
+      "new_value": 5,
+      "digest": "sha-256:733d992d8c386da854cab224afbcdee385e2c6a011d63764321a514ce2324768"
+    },
+    {
+      "name": "grant_digest",
+      "path": "/grant/digest",
+      "new_value": "sha-256:9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "sha-256:008c0414de00e3c837d78e9579324c23e5428ebbc87dd4da93ffe84572a3edef"
+    },
+    {
+      "name": "policy_id",
+      "path": "/policy/id",
+      "new_value": "pol_99999999999999999999999999999999",
+      "digest": "sha-256:375662b2e7a75e60d5c7190cf4679aa3a1eef10ba2201a1d9a095e112b7c42cc"
+    },
+    {
+      "name": "policy_version",
+      "path": "/policy/version",
+      "new_value": 9,
+      "digest": "sha-256:7c9695370ba5e01cfc6862950e19798a8783c6010a0243cfebdd078d94c16487"
+    },
+    {
+      "name": "policy_digest",
+      "path": "/policy/digest",
+      "new_value": "sha-256:9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "sha-256:781980287dcf3f0b7a2b1693d0686846822b07e043411fdea94aad57e78a494f"
+    },
+    {
+      "name": "budget_mode",
+      "path": "/budget/mode",
+      "new_value": "estimate",
+      "digest": "sha-256:71046c73e3cc8fe20088135537a7fd3c66920f43a3a7d350be0eefcd6113a266"
+    },
+    {
+      "name": "budget_amount",
+      "path": "/budget/values/0/amount",
+      "new_value": 101,
+      "digest": "sha-256:fb17fe82dcd427a363efa287ee425c3702da5b7be2dfa19db9c3cf6c50a83733"
+    },
+    {
+      "name": "budget_unit",
+      "path": "/budget/values/0/unit",
+      "new_value": "requests",
+      "digest": "sha-256:78e0e328640b3e47cfbd66cdc97b0075c830f74c6f0570453c66da41f6e69f07"
+    },
+    {
+      "name": "approval_expiry",
+      "path": "/approval/expires_at",
+      "new_value": "2026-09-16T14:00:00.000+00:00",
+      "digest": "sha-256:0a75e2a12f4a3c23ab918d15e79f18ef5de9fa7d786254f1edeb54f56f9f4acb"
+    },
+    {
+      "name": "action_schema_version",
+      "path": "/action/schema_version",
+      "new_value": "1.1",
+      "digest": "sha-256:ceceed33b09e12561b7b0d1a57d01816034369233897bed318fa01dc8c4ab51e"
+    },
+    {
+      "name": "adapter_version",
+      "path": "/adapter/version",
+      "new_value": "1.3.1",
+      "digest": "sha-256:66b0ed6fae724d6277fa992f39a4f038d7dee9ec72b08b3b35ecbb51c858a8dc"
+    },
+    {
+      "name": "adapter_id",
+      "path": "/adapter/id",
+      "new_value": "merge_change_alt",
+      "digest": "sha-256:6263a56c13d4b61a81308d915673ec33ad51bebe784aeeeea5982e19ac4315a8"
+    },
+    {
+      "name": "approval_id",
+      "path": "/approval/id",
+      "new_value": "apr_99999999999999999999999999999999",
+      "digest": "sha-256:e913ded32605a5f4e2bf70ecca869443f6de58c8a6df3fde1ea14d2273c5466b"
+    },
+    {
+      "name": "approval_nonce",
+      "path": "/approval/nonce",
+      "new_value": "nonce|approval:8",
+      "digest": "sha-256:d18cda847e202f0e9fcded6ebb065220f8a92bb1ab3ee6a3626957a2fe20975b"
+    },
+    {
+      "name": "approval_identity_source",
+      "path": "/approval/identity_source",
+      "new_value": "verified-local",
+      "digest": "sha-256:17d5f546619d9d4856e809e6e7c0c4d315bff8cd3635464382cd0f510d4a8dc3"
+    },
+    {
+      "name": "approval_assertion_ref",
+      "path": "/approval/assertion_ref",
+      "new_value": "assertion:local|8",
+      "digest": "sha-256:dbdb2b21e4b241acfac54b18362e3ffe406b07268264200c5a5fb2027fb474dc"
+    },
+    {
+      "name": "approval_time",
+      "path": "/approval/approved_at",
+      "new_value": "2026-09-16T12:01:00.000+00:00",
+      "digest": "sha-256:093d26bf43f2a640ab915867ab9a0bc139ff7ae9e14fdfd098bf1d6713089248"
+    },
+    {
+      "name": "domain",
+      "path": "/domain",
+      "new_value": "task-runtime.other-binding",
+      "digest": "sha-256:807fc06e7b8506ec0e0aad1c3eddd228fa76b619ff6966a53662c2da0313babe"
+    },
+    {
+      "name": "version",
+      "path": "/version",
+      "new_value": 2,
+      "digest": "sha-256:071b761198bc9e2ae91ef1e5388ff0b38712784975730f7e1a7c9b6005ffdb82"
+    }
+  ],
+  "rejects": [
+    {
+      "name": "repeated_key",
+      "base": "required",
+      "path": "/version",
+      "duplicate_value": 1
+    },
+    {
+      "name": "unknown_field",
+      "base": "required",
+      "path": "/unexpected",
+      "new_value": true
+    },
+    {
+      "name": "float_budget",
+      "base": "required",
+      "path": "/budget/values/0/amount",
+      "new_value": 1.5
+    },
+    {
+      "name": "approval_absent",
+      "base": "required",
+      "path": "/approval",
+      "operation": "remove"
+    },
+    {
+      "name": "approval_mixing_variants",
+      "base": "required",
+      "path": "/approval/policy_rule_ref",
+      "new_value": "pol_77777777777777777777777777777777@8#mixed"
+    },
+    {
+      "name": "required_missing_nonce",
+      "base": "required",
+      "path": "/approval/nonce",
+      "operation": "remove"
+    }
+  ]
+}

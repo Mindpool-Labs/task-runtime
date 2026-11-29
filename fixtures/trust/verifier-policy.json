@@ -1,0 +1,6 @@
+{
+  "schema_version": "1",
+  "require_signature": false,
+  "require_freshness": false,
+  "max_age_seconds": null
+}

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "change-review-1",
+      "value": {
+        "schema_version": "1.0",
+        "workflow_id": "change-review",
+        "workflow_version": 1,
+        "input_schema_version": "1.0",
+        "result_schema_version": "1.0",
+        "action_classes": [
+          {
+            "adapter_id": "merge_change",
+            "version": 1
+          }
+        ],
+        "eligible_task_class": "change-review",
+        "task_requirements": {
+          "task_class": "change-review",
+          "consequence_class": "reversible-low",
+          "data_class": "internal-code",
+          "tools": [
+            "merge_change"
+          ],
+          "action_classes": [
+            "repository-write"
+          ],
+          "needs_human_approval": true,
+          "runtime": {
+            "operating_system": "linux",
+            "architecture": "x86_64",
+            "accelerator": "none",
+            "runtime": "process",
+            "model": "none",
+            "memory": "2GiB",
+            "storage": "8GiB",
+            "network": "none",
+            "adapter": "merge-change-1"
+          }
+        }
+      },
+      "canonical": "{\"action_classes\":[{\"adapter_id\":\"merge_change\",\"version\":1}],\"domain\":\"task-runtime.workflow-contract\",\"eligible_task_class\":\"change-review\",\"input_schema_version\":\"1.0\",\"result_schema_version\":\"1.0\",\"schema_version\":\"1.0\",\"task_requirements\":{\"action_classes\":[\"repository-write\"],\"consequence_class\":\"reversible-low\",\"data_class\":\"internal-code\",\"needs_human_approval\":true,\"runtime\":{\"accelerator\":\"none\",\"adapter\":\"merge-change-1\",\"architecture\":\"x86_64\",\"memory\":\"2GiB\",\"model\":\"none\",\"network\":\"none\",\"operating_system\":\"linux\",\"runtime\":\"process\",\"storage\":\"8GiB\"},\"task_class\":\"change-review\",\"tools\":[\"merge_change\"]},\"workflow_id\":\"change-review\",\"workflow_version\":1}",
+      "digest": "sha-256:efaa220919bddce358874ff0b86c317bdb666514ab6b82c30afa9df2f66f935a"
+    }
+  ]
+}

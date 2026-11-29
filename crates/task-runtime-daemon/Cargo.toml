@@ -1,0 +1,36 @@
+[package]
+name = "task-runtime-daemon"
+description = "The local daemon: a Unix-socket API authenticated by kernel peer credentials."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+task-runtime-core = { path = "../task-runtime-core" }
+task-runtime-store = { path = "../task-runtime-store" }
+task-runtime-adapters = { path = "../task-runtime-adapters" }
+task-runtime-runtime = { path = "../task-runtime-runtime" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+toml = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "task-runtimed"
+path = "src/main.rs"
+
+# The guard outlives the daemon on purpose: it enforces the lease stop bound from persisted
+# state when nothing else is running.
+[[bin]]
+name = "task-runtime-guard"
+path = "src/bin/task-runtime-guard.rs"

@@ -1,0 +1,41 @@
+[[entries]]
+uid = 1001
+roles = ["issuer"]
+person_subject = "local:operator-1"
+org_ids = ["org_00000000000000000000000000000001"]
+
+[[entries]]
+uid = 1002
+roles = ["runtime_administrator"]
+person_subject = "local:operator-2"
+org_ids = ["org_00000000000000000000000000000001"]
+
+[[entries]]
+uid = 1003
+roles = ["profile_administrator"]
+person_subject = "local:operator-3"
+org_ids = ["org_00000000000000000000000000000001"]
+
+[[entries]]
+uid = 1004
+roles = ["approver"]
+person_subject = "local:operator-4"
+org_ids = ["org_00000000000000000000000000000001"]
+
+[[entries]]
+uid = 1005
+roles = ["harness_bridge"]
+person_subject = "local:operator-5"
+org_ids = ["org_00000000000000000000000000000001"]
+
+[[entries]]
+uid = 1006
+roles = ["reconciler"]
+person_subject = "local:operator-6"
+org_ids = ["org_00000000000000000000000000000001"]
+
+[[entries]]
+uid = 1007
+roles = ["audit_consumer"]
+person_subject = "local:operator-7"
+org_ids = ["org_00000000000000000000000000000001"]

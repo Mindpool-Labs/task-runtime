@@ -1,0 +1,272 @@
+//! Opening a store, the schema, and the database epoch.
+
+mod common;
+
+use common::*;
+use rusqlite::Connection;
+use task_runtime_core::reason::ReasonCode;
+use task_runtime_store::{OpenOptions, Store, StoreError};
+
+#[test]
+fn a_new_database_records_the_supplied_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("store.db"),
+        options("db_00000000000000000000000000000007"),
+    )
+    .unwrap();
+    assert_eq!(
+        store.database_epoch(),
+        &id("db_00000000000000000000000000000007")
+    );
+}
+
+#[test]
+fn a_second_open_keeps_the_stored_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(Store::open(&path, options("db_00000000000000000000000000000001")).unwrap());
+    let store = Store::open(&path, options("db_00000000000000000000000000000002")).unwrap();
+    assert_eq!(
+        store.database_epoch(),
+        &id("db_00000000000000000000000000000001")
+    );
+    drop(store);
+    let connection = Connection::open(&path).unwrap();
+    let epochs: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM meta WHERE key = 'database_epoch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(epochs, 1);
+}
+
+#[test]
+fn the_schema_holds_every_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(open_at(&path));
+    drop(open_at(&path));
+    let connection = Connection::open(&path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for table in [
+        "acceptances",
+        "actions",
+        "admission_evidence",
+        "approval_requests",
+        "approvals",
+        "claims",
+        "context_refs",
+        "evidence",
+        "grants",
+        "idempotency",
+        "inference_requests",
+        "leases",
+        "ledgers",
+        "meta",
+        "placements",
+        "policies",
+        "profiles",
+        "quarantines",
+        "receipts",
+        "reservations",
+        "restore_epochs",
+        "tasks",
+    ] {
+        assert!(tables.iter().any(|name| name == table), "missing {table}");
+    }
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn a_newer_schema_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(open_at(&path));
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 3)
+        .unwrap();
+    assert!(matches!(
+        Store::open(&path, options("db_00000000000000000000000000000001")),
+        Err(StoreError::Reason(ReasonCode::SchemaUnsupported))
+    ));
+}
+
+#[test]
+fn a_busy_timeout_sqlite_cannot_hold_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = Store::open(
+        &dir.path().join("store.db"),
+        OpenOptions {
+            busy_timeout_ms: u64::from(u32::MAX),
+            new_epoch: id("db_00000000000000000000000000000001"),
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(StoreError::Reason(ReasonCode::InputAmbiguous))
+    ));
+}
+
+/// Puts a new database back at the schema before the second migration.
+const DROP_THE_SECOND_MIGRATION: &str = "DROP INDEX evidence_object; \
+     DROP INDEX approvals_by_task; DROP INDEX grants_by_task; DROP INDEX placements_by_task;";
+
+/// The names of the indexes of a table.
+fn indexes_of(path: &std::path::Path, table: &str) -> Vec<String> {
+    let connection = Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1")
+        .unwrap();
+    let names: Vec<String> = statement
+        .query_map([table], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    names
+}
+
+/// The names of the indexes of the evidence table.
+fn evidence_indexes(path: &std::path::Path) -> Vec<String> {
+    let connection = Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'evidence'")
+        .unwrap();
+    let names: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    names
+}
+
+#[test]
+fn a_new_database_has_the_evidence_object_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(open_at(&path));
+    assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
+}
+
+#[test]
+fn a_database_at_the_older_schema_opens_and_gets_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(open_at(&path));
+    let connection = Connection::open(&path).unwrap();
+    connection.execute_batch(DROP_THE_SECOND_MIGRATION).unwrap();
+    connection.pragma_update(None, "user_version", 1).unwrap();
+    drop(connection);
+    assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
+
+    let store = open_at(&path);
+    assert_eq!(store.schema_version().unwrap(), 2);
+    drop(store);
+
+    assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
+    for (table, index) in [
+        ("approvals", "approvals_by_task"),
+        ("grants", "grants_by_task"),
+        ("placements", "placements_by_task"),
+    ] {
+        assert!(
+            indexes_of(&path, table).contains(&index.to_owned()),
+            "{index}"
+        );
+    }
+    let version: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_reports_the_break()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    {
+        let store = open_at(&path);
+        store
+            .immediate(|tx| {
+                let state = tx
+                    .object_state(
+                        &task_runtime_store::ObjectRef::new(
+                            task_runtime_store::ObjectKind::Meta,
+                            vec![task_runtime_store::KeyPart::Text(
+                                "database_epoch".to_owned(),
+                            )],
+                        )
+                        .unwrap(),
+                    )?
+                    .unwrap();
+                let entry = task_runtime_store::EvidenceEntry {
+                    kind: "epoch.noted".to_owned(),
+                    object: task_runtime_store::ObjectRef::new(
+                        task_runtime_store::ObjectKind::Meta,
+                        vec![task_runtime_store::KeyPart::Text(
+                            "database_epoch".to_owned(),
+                        )],
+                    )
+                    .unwrap(),
+                    object_version: state.version,
+                    object_digest: state.digest,
+                    actor: "runtime".to_owned(),
+                    reason: None,
+                    at: instant("2026-09-16T12:00:00.000+00:00"),
+                    details: None,
+                };
+                tx.evidence_append(&entry)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "DROP INDEX evidence_object; \
+             DROP INDEX approvals_by_task; DROP INDEX grants_by_task; \
+             DROP INDEX placements_by_task; \
+             DROP TRIGGER evidence_append_only_update; DROP TRIGGER evidence_append_only_delete;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO evidence (entry, prev_hash, hash) VALUES (x'6e6f74206a736f6e', 'a', 'b')",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO evidence (entry, prev_hash, hash) VALUES (x'fffefd', 'c', 'd')",
+            [],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 1).unwrap();
+    drop(connection);
+
+    let store = open_at(&path);
+    assert_eq!(store.schema_version().unwrap(), 2);
+    assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
+    let broken = store
+        .evidence_walk(1)
+        .expect_err("the damaged entry is reported");
+    assert!(matches!(
+        broken,
+        StoreError::Chain(task_runtime_store::ChainBreak { seq: 2 })
+    ));
+}

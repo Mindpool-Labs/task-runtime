@@ -1,0 +1,6 @@
+{
+  "status_ref": "lifecycle/1",
+  "generation": 4,
+  "compatible": true,
+  "drain_requested": false
+}

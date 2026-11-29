@@ -1,0 +1,122 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "prof_00000000000000000000000000000002",
+  "profile_version": "1.0.0",
+  "profile_digest": "sha-256:ead236cd42c00b37a4d0186ed01b2bcff7886d27d49ca1b654d28ad6e095a291",
+  "publisher": "reference-publisher",
+  "publisher_provenance": {
+    "method": "administrator-acceptance"
+  },
+  "trust_source_ref": "none",
+  "trust_source_version": 0,
+  "status": "supported",
+  "valid_from": "2026-09-16T00:00:00.000+00:00",
+  "expires_at": "2027-09-16T00:00:00.000+00:00",
+  "withdrawal_ref": null,
+  "withdrawal_behavior": {
+    "on_withdrawn": "deny",
+    "on_unavailable": "deny",
+    "on_stale": "deny"
+  },
+  "trust_boundary": {
+    "trusted": [
+      "local-operator"
+    ],
+    "untrusted": [
+      "task-input"
+    ]
+  },
+  "isolation": {
+    "mechanism": "kvm",
+    "strength": "virtual-machine",
+    "denied_routes": [
+      "host-kernel"
+    ],
+    "residual_access": [],
+    "non_claims": [
+      "hardware-attestation"
+    ]
+  },
+  "admission_evidence_requirements": [
+    {
+      "evidence_kind": "boot",
+      "accepted_source": "operator-file",
+      "verifier_profile": "trusted-operator-reported",
+      "expected": {
+        "constraint": "matches-instance"
+      },
+      "freshness_seconds": 3600,
+      "on_missing_or_invalid": "deny"
+    }
+  ],
+  "eligible_task_classes": {
+    "task_classes": [
+      "change-review"
+    ],
+    "consequence_classes": [
+      "reversible-low"
+    ],
+    "data_classes": [
+      "internal-code"
+    ],
+    "tools": [
+      "merge_change"
+    ],
+    "external_action_classes": [
+      "repository-write"
+    ],
+    "human_approval_classes": [
+      "required"
+    ]
+  },
+  "runtime_capabilities": {
+    "operating_system": "linux",
+    "architecture": "x86_64",
+    "accelerator": "none",
+    "runtime": "process",
+    "model": "none",
+    "memory": "2GiB",
+    "storage": "8GiB",
+    "network": "none",
+    "adapter": "merge-change-1"
+  },
+  "offline_behavior": {
+    "max_lease_seconds": 900,
+    "trusted_time_rule": "monotonic-plus-boot-generation",
+    "execution_lease_owner": "local-guard",
+    "running_work_mode": "terminate",
+    "local_stop_condition": "stop-workspace",
+    "daemon_loss_behavior": "stop",
+    "offline_authority": {
+      "task": "local",
+      "budget": "local",
+      "approval": "local",
+      "evidence": "local",
+      "dependency": "fail-closed",
+      "expiry": "local"
+    }
+  },
+  "lifecycle_integration": {
+    "owner": "operator-file",
+    "status_source": {
+      "ref": "lifecycle.json",
+      "kind": "operator-file"
+    },
+    "drain_request_supported": true,
+    "acknowledgement_supported": true,
+    "local_enforcement_owner": "local-guard",
+    "install_upgrade_handoff": "operator-managed",
+    "prohibited_actions": [
+      "enrollment",
+      "inventory",
+      "patching",
+      "base-system-management"
+    ]
+  },
+  "operator_support": {
+    "topology": "single-host",
+    "capacity": "reference",
+    "recovery": "operator-managed",
+    "exclusions": []
+  }
+}

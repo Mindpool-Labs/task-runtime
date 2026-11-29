@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "genesis_prev_hash": "sha-256:0000000000000000000000000000000000000000000000000000000000000000",
+  "domain": "task-runtime.evidence-entry",
+  "chain": [
+    {
+      "seq": 1,
+      "entry": {
+        "kind": "task.inserted",
+        "object": {
+          "kind": "tasks",
+          "key": [
+            "tsk_00000000000000000000000000000001"
+          ]
+        },
+        "object_version": 0,
+        "object_digest": "sha-256:1111111111111111111111111111111111111111111111111111111111111111",
+        "actor": "runtime",
+        "reason": null,
+        "at": "2026-09-16T12:00:00.000+00:00",
+        "details": null
+      },
+      "entry_canonical": "{\"actor\":\"runtime\",\"at\":\"2026-09-16T12:00:00.000+00:00\",\"details\":null,\"kind\":\"task.inserted\",\"object\":{\"key\":[\"tsk_00000000000000000000000000000001\"],\"kind\":\"tasks\"},\"object_digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"object_version\":0,\"reason\":null}",
+      "prev_hash": "sha-256:0000000000000000000000000000000000000000000000000000000000000000",
+      "preimage_canonical": "{\"actor\":\"runtime\",\"at\":\"2026-09-16T12:00:00.000+00:00\",\"details\":null,\"domain\":\"task-runtime.evidence-entry\",\"kind\":\"task.inserted\",\"object\":{\"key\":[\"tsk_00000000000000000000000000000001\"],\"kind\":\"tasks\"},\"object_digest\":\"sha-256:1111111111111111111111111111111111111111111111111111111111111111\",\"object_version\":0,\"prev_hash\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"reason\":null}",
+      "hash": "sha-256:465805d08c2a6b423897f2f5ed72dadddf25215d84bd118f7596e196935846db"
+    },
+    {
+      "seq": 2,
+      "entry": {
+        "kind": "action.dispatch-recorded",
+        "object": {
+          "kind": "actions",
+          "key": [
+            "act_00000000000000000000000000000001",
+            "att_00000000000000000000000000000001"
+          ]
+        },
+        "object_version": 3,
+        "object_digest": "sha-256:2222222222222222222222222222222222222222222222222222222222222222",
+        "actor": "runtime",
+        "reason": "operator request",
+        "at": "2026-09-16T12:00:01.250+00:00",
+        "details": {
+          "method": "record_intent",
+          "request_digest": "sha-256:3333333333333333333333333333333333333333333333333333333333333333",
+          "peer": null
+        }
+      },
+      "entry_canonical": "{\"actor\":\"runtime\",\"at\":\"2026-09-16T12:00:01.250+00:00\",\"details\":{\"method\":\"record_intent\",\"peer\":null,\"request_digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\"},\"kind\":\"action.dispatch-recorded\",\"object\":{\"key\":[\"act_00000000000000000000000000000001\",\"att_00000000000000000000000000000001\"],\"kind\":\"actions\"},\"object_digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"object_version\":3,\"reason\":\"operator request\"}",
+      "prev_hash": "sha-256:465805d08c2a6b423897f2f5ed72dadddf25215d84bd118f7596e196935846db",
+      "preimage_canonical": "{\"actor\":\"runtime\",\"at\":\"2026-09-16T12:00:01.250+00:00\",\"details\":{\"method\":\"record_intent\",\"peer\":null,\"request_digest\":\"sha-256:3333333333333333333333333333333333333333333333333333333333333333\"},\"domain\":\"task-runtime.evidence-entry\",\"kind\":\"action.dispatch-recorded\",\"object\":{\"key\":[\"act_00000000000000000000000000000001\",\"att_00000000000000000000000000000001\"],\"kind\":\"actions\"},\"object_digest\":\"sha-256:2222222222222222222222222222222222222222222222222222222222222222\",\"object_version\":3,\"prev_hash\":\"sha-256:465805d08c2a6b423897f2f5ed72dadddf25215d84bd118f7596e196935846db\",\"reason\":\"operator request\"}",
+      "hash": "sha-256:554f98be4cfd9094fb54087c094058f4bdcaac329604e782e7c7f4d0f31e333f"
+    },
+    {
+      "seq": 3,
+      "entry": {
+        "kind": "grant.reissued",
+        "object": {
+          "kind": "grants",
+          "key": [
+            "grt_00000000000000000000000000000001",
+            4
+          ]
+        },
+        "object_version": 0,
+        "object_digest": "sha-256:4444444444444444444444444444444444444444444444444444444444444444",
+        "actor": "operator",
+        "reason": null,
+        "at": "2026-09-16T12:00:02.000+00:00",
+        "details": null
+      },
+      "entry_canonical": "{\"actor\":\"operator\",\"at\":\"2026-09-16T12:00:02.000+00:00\",\"details\":null,\"kind\":\"grant.reissued\",\"object\":{\"key\":[\"grt_00000000000000000000000000000001\",4],\"kind\":\"grants\"},\"object_digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"object_version\":0,\"reason\":null}",
+      "prev_hash": "sha-256:554f98be4cfd9094fb54087c094058f4bdcaac329604e782e7c7f4d0f31e333f",
+      "preimage_canonical": "{\"actor\":\"operator\",\"at\":\"2026-09-16T12:00:02.000+00:00\",\"details\":null,\"domain\":\"task-runtime.evidence-entry\",\"kind\":\"grant.reissued\",\"object\":{\"key\":[\"grt_00000000000000000000000000000001\",4],\"kind\":\"grants\"},\"object_digest\":\"sha-256:4444444444444444444444444444444444444444444444444444444444444444\",\"object_version\":0,\"prev_hash\":\"sha-256:554f98be4cfd9094fb54087c094058f4bdcaac329604e782e7c7f4d0f31e333f\",\"reason\":null}",
+      "hash": "sha-256:0cc2518381bd24426c4bbf542c97d763a134fd4f72157fa5ae519bbf0e43a79e"
+    },
+    {
+      "seq": 4,
+      "entry": {
+        "kind": "profile.request-denied",
+        "object": {
+          "kind": "denied_request",
+          "key": [
+            "AcceptExecutionProfile",
+            "uid:1001",
+            "idk_00000000000000000000000000000001"
+          ]
+        },
+        "object_version": 0,
+        "object_digest": "sha-256:5555555555555555555555555555555555555555555555555555555555555555",
+        "actor": "uid:1001",
+        "reason": "AUTH_ROLE_DENIED",
+        "at": "2026-09-16T12:00:03.000+00:00",
+        "details": {
+          "method": "AcceptExecutionProfile",
+          "peer_uid": 1001,
+          "role": "issuer"
+        }
+      },
+      "entry_canonical": "{\"actor\":\"uid:1001\",\"at\":\"2026-09-16T12:00:03.000+00:00\",\"details\":{\"method\":\"AcceptExecutionProfile\",\"peer_uid\":1001,\"role\":\"issuer\"},\"kind\":\"profile.request-denied\",\"object\":{\"key\":[\"AcceptExecutionProfile\",\"uid:1001\",\"idk_00000000000000000000000000000001\"],\"kind\":\"denied_request\"},\"object_digest\":\"sha-256:5555555555555555555555555555555555555555555555555555555555555555\",\"object_version\":0,\"reason\":\"AUTH_ROLE_DENIED\"}",
+      "prev_hash": "sha-256:0cc2518381bd24426c4bbf542c97d763a134fd4f72157fa5ae519bbf0e43a79e",
+      "preimage_canonical": "{\"actor\":\"uid:1001\",\"at\":\"2026-09-16T12:00:03.000+00:00\",\"details\":{\"method\":\"AcceptExecutionProfile\",\"peer_uid\":1001,\"role\":\"issuer\"},\"domain\":\"task-runtime.evidence-entry\",\"kind\":\"profile.request-denied\",\"object\":{\"key\":[\"AcceptExecutionProfile\",\"uid:1001\",\"idk_00000000000000000000000000000001\"],\"kind\":\"denied_request\"},\"object_digest\":\"sha-256:5555555555555555555555555555555555555555555555555555555555555555\",\"object_version\":0,\"prev_hash\":\"sha-256:0cc2518381bd24426c4bbf542c97d763a134fd4f72157fa5ae519bbf0e43a79e\",\"reason\":\"AUTH_ROLE_DENIED\"}",
+      "hash": "sha-256:96c3cea677cf16846773e982561bee67d04bfb3a435975c96edde942b57daa83"
+    }
+  ],
+  "head": "sha-256:96c3cea677cf16846773e982561bee67d04bfb3a435975c96edde942b57daa83",
+  "rows": [
+    {
+      "table": "claims",
+      "columns": {
+        "claim_id": "clm_00000000000000000000000000000001",
+        "org_id": "org_00000000000000000000000000000001",
+        "task_id": "tsk_00000000000000000000000000000001",
+        "operation_id": "op_00000000000000000000000000000001",
+        "action_id": "act_00000000000000000000000000000001"
+      },
+      "canonical": "{\"action_id\":\"act_00000000000000000000000000000001\",\"claim_id\":\"clm_00000000000000000000000000000001\",\"domain\":\"task-runtime.row.claims\",\"operation_id\":\"op_00000000000000000000000000000001\",\"org_id\":\"org_00000000000000000000000000000001\",\"task_id\":\"tsk_00000000000000000000000000000001\"}",
+      "digest": "sha-256:3bb0590153e2c215cba2639e5fc31eb79d42b9da8d9bdaa04d206b55caf97825"
+    },
+    {
+      "table": "meta",
+      "columns": {
+        "key": "database_epoch",
+        "value": "db_00000000000000000000000000000001"
+      },
+      "canonical": "{\"domain\":\"task-runtime.row.meta\",\"key\":\"database_epoch\",\"value\":\"db_00000000000000000000000000000001\"}",
+      "digest": "sha-256:ceb0143eb8a49518b260ce5e546f52fbe8d547867fb2c41e454f540dcad56ead"
+    }
+  ]
+}

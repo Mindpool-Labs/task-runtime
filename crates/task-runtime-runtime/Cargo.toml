@@ -1,0 +1,37 @@
+[package]
+name = "task-runtime-runtime"
+description = "Authority evaluation, profile admission, task lifecycle, brokered dispatch, recovery, and export."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+task-runtime-core = { path = "../task-runtime-core" }
+task-runtime-store = { path = "../task-runtime-store" }
+task-runtime-adapters = { path = "../task-runtime-adapters" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+proptest = { workspace = true }
+# The tests that write and re-check the committed bundles run the offline verifier.
+task-runtime-conformance = { path = "../task-runtime-conformance" }
+
+[features]
+# Lets a test set a fault point inside the store of the runtime.
+fault-injection = ["task-runtime-store/fault-injection"]

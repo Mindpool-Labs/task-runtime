@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "appendix_b_integers",
+      "value": [
+        0,
+        9007199254740991,
+        -9007199254740991
+      ],
+      "canonical": "[0,9007199254740991,-9007199254740991]"
+    },
+    {
+      "name": "appendix_c_property_sorting",
+      "value": {
+        "name": "John Doe",
+        "address": "2000 Sunset Boulevard",
+        "city": "Los Angeles",
+        "zip": "90001",
+        "state": "CA"
+      },
+      "canonical": "{\"address\":\"2000 Sunset Boulevard\",\"city\":\"Los Angeles\",\"name\":\"John Doe\",\"state\":\"CA\",\"zip\":\"90001\"}"
+    },
+    {
+      "name": "unicode_property_sorting",
+      "value": {
+        "€": "Euro Sign",
+        "\r": "Carriage Return",
+        "\n": "Newline",
+        "1": "One",
+        "": "Control",
+        "😂": "Smiley",
+        "ö": "Latin Small Letter O With Diaeresis",
+        "דּ": "Hebrew Letter Dalet With Dagesh",
+        "</script>": "Browser Challenge"
+      },
+      "canonical": "{\"\\n\":\"Newline\",\"\\r\":\"Carriage Return\",\"1\":\"One\",\"</script>\":\"Browser Challenge\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😂\":\"Smiley\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}"
+    }
+  ]
+}

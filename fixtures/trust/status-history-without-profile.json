@@ -1,0 +1,13 @@
+{
+  "schema_version": "1",
+  "profiles": [],
+  "trust_sources": [
+    {
+      "id": "reference-trust",
+      "version": 1,
+      "digest": "sha-256:40494eea513837a46f4776fab7e80958f0a64e210f05eb63b6a0f1179da0c24b",
+      "from": "2026-01-01T00:00:00.000+00:00",
+      "until": null
+    }
+  ]
+}

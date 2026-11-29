@@ -1,0 +1,15 @@
+[
+  {
+    "evidence_type": "boot",
+    "source": "operator-file",
+    "subject": "1",
+    "observed_at": "2026-10-31T11:55:00.000+00:00",
+    "valid_from": "2026-10-31T00:00:00.000+00:00",
+    "valid_until": "2026-11-30T00:00:00.000+00:00",
+    "value": "observed",
+    "digest": null,
+    "verifier_result": "pass",
+    "evidence_ref": "evidence/boot",
+    "assurance_origin": "trusted_operator_report"
+  }
+]

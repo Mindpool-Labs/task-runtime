@@ -1,0 +1,170 @@
+{
+  "profile": {
+    "schema_version": "1.0",
+    "profile_id": "prof_00000000000000000000000000000002",
+    "profile_version": "1.0.0",
+    "profile_digest": "sha-256:aecccd7761d7777d28ca66a0ea093be9ed1729d085558342081567d2e41425b4",
+    "publisher": "fixture-publisher",
+    "publisher_provenance": {
+      "method": "administrator-acceptance"
+    },
+    "trust_source_ref": "local-trust",
+    "trust_source_version": 1,
+    "status": "supported",
+    "valid_from": "2026-09-19T00:00:00.000+00:00",
+    "expires_at": "2027-09-19T00:00:00.000+00:00",
+    "withdrawal_ref": null,
+    "withdrawal_behavior": {
+      "on_withdrawn": "deny",
+      "on_unavailable": "deny",
+      "on_stale": "deny"
+    },
+    "trust_boundary": {
+      "trusted": [
+        "local-operator"
+      ],
+      "untrusted": [
+        "task-input"
+      ]
+    },
+    "isolation": {
+      "mechanism": "process",
+      "strength": "none",
+      "denied_routes": [],
+      "residual_access": [
+        "host-process"
+      ],
+      "non_claims": [
+        "security-boundary"
+      ]
+    },
+    "admission_evidence_requirements": [
+      {
+        "evidence_kind": "host",
+        "accepted_source": "operator-file",
+        "verifier_profile": "trusted-operator-reported",
+        "expected": {
+          "constraint": "equals",
+          "value": "host-a"
+        },
+        "freshness_seconds": 3600,
+        "on_missing_or_invalid": "deny"
+      }
+    ],
+    "eligible_task_classes": {
+      "task_classes": [
+        "change-review"
+      ],
+      "consequence_classes": [
+        "reversible-low"
+      ],
+      "data_classes": [
+        "internal-code"
+      ],
+      "tools": [
+        "merge_change"
+      ],
+      "external_action_classes": [
+        "repository-write"
+      ],
+      "human_approval_classes": [
+        "not-required"
+      ]
+    },
+    "runtime_capabilities": {},
+    "offline_behavior": {
+      "max_lease_seconds": 900,
+      "trusted_time_rule": "monotonic-plus-boot-generation",
+      "execution_lease_owner": "local-guard",
+      "running_work_mode": "terminate",
+      "local_stop_condition": "stop-workspace",
+      "daemon_loss_behavior": "stop",
+      "offline_authority": {
+        "task": "local",
+        "budget": "local",
+        "approval": "local",
+        "evidence": "local",
+        "dependency": "fail-closed",
+        "expiry": "local"
+      }
+    },
+    "lifecycle_integration": {
+      "owner": "operator-file",
+      "status_source": {
+        "ref": "lifecycle.json",
+        "kind": "operator-file"
+      },
+      "drain_request_supported": true,
+      "acknowledgement_supported": true,
+      "local_enforcement_owner": "local-guard",
+      "install_upgrade_handoff": "operator-managed",
+      "prohibited_actions": [
+        "enrollment",
+        "inventory",
+        "patching",
+        "base-system-management"
+      ]
+    },
+    "operator_support": {}
+  },
+  "requirements": {
+    "task_class": "change-review",
+    "consequence_class": "reversible-low",
+    "data_class": "internal-code",
+    "tools": [
+      "merge_change"
+    ],
+    "action_classes": [
+      "repository-write"
+    ],
+    "needs_human_approval": false,
+    "runtime": {}
+  },
+  "evaluation": {
+    "now": "2026-09-19T12:00:00.000+00:00",
+    "lifecycle_status": "compatible",
+    "acceptance_decision": "accepted"
+  },
+  "instance": {
+    "host_subject": "host-b",
+    "workspace_subject": "workspace-a",
+    "boot_generation": 7,
+    "configuration_generation": 9,
+    "runtime_identity": {
+      "id": "runtime-a",
+      "version": "1.0.0",
+      "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "model_identity": {
+      "id": "model-a",
+      "version": "1.0.0",
+      "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "adapter_identities": [
+      {
+        "id": "adapter-a",
+        "version": "1.0.0",
+        "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ]
+  },
+  "observations": [
+    {
+      "evidence_type": "host",
+      "source": "operator-file",
+      "subject": "host-a",
+      "observed_at": "2026-09-19T12:00:00.000+00:00",
+      "valid_from": "2026-09-19T09:00:00.000+00:00",
+      "valid_until": "2026-09-19T13:00:00.000+00:00",
+      "value": "observed",
+      "digest": null,
+      "verifier_result": "pass",
+      "evidence_ref": "evidence/host",
+      "assurance_origin": "trusted_operator_report"
+    }
+  ],
+  "expect": {
+    "result": "denied",
+    "reason_code": "PROFILE_INSTANCE_CHANGED"
+  }
+}

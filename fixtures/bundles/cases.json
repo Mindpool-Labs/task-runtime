@@ -1,0 +1,1588 @@
+{
+ "version": 1,
+ "at": "2026-11-28T12:00:00.000+00:00",
+ "cases": [
+  {
+   "name": "contained-tamper-of-one-record-byte",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "flip_byte",
+     "path": "records/actions/000001.json",
+     "find": "\"adapter_version\":\""
+    }
+   ]
+  },
+  {
+   "name": "record-and-manifest-changed-with-digests-recomputed",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid",
+    "/schema/result": "valid"
+   },
+   "tamper": [
+    {
+     "op": "flip_byte",
+     "path": "records/actions/000001.json",
+     "find": "\"adapter_version\":\""
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "removed-middle-chain-row-manifest-not-fixed",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "remove_chain_row",
+     "index": 10
+    }
+   ]
+  },
+  {
+   "name": "removed-row-about-a-record-manifest-recomputed",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "remove_chain_row_with_seq",
+     "seq": 7
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "removed-last-row-about-a-record-manifest-recomputed",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "remove_chain_row_with_seq",
+     "seq": 26
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "entry-seq-names-an-earlier-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_entry_seq",
+     "path": "records/actions/000001.json",
+     "seq": 24
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "reordered-rows",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "swap_chain_rows",
+     "a": 3,
+     "b": 4
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "older-state-without-an-anchor",
+   "base": "unsigned-before-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/completeness/result": "unknown",
+    "/freshness/result": "unknown",
+    "/completeness/reason_code": "NO_ANCHOR"
+   }
+  },
+  {
+   "name": "older-state-with-require-freshness",
+   "base": "unsigned-before-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/freshness/result": "unknown"
+   },
+   "inputs": {
+    "policy": {
+     "require_freshness": true
+    }
+   }
+  },
+  {
+   "name": "older-state-with-an-anchor-past-its-end",
+   "base": "unsigned-before-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/freshness/result": "invalid",
+    "/completeness/result": "invalid",
+    "/freshness/reason_code": "ANCHOR_NOT_IN_BUNDLE"
+   },
+   "inputs": {
+    "anchor": {
+     "of": "unsigned-dispatch",
+     "pick": "head"
+    }
+   }
+  },
+  {
+   "name": "anchor-equal-to-the-last-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "valid",
+    "/completeness/result": "unknown",
+    "/completeness/reason_code": "GAPS_NOT_MARKED"
+   },
+   "inputs": {
+    "anchor": {
+     "of": "unsigned-dispatch",
+     "pick": "head"
+    }
+   }
+  },
+  {
+   "name": "anchor-equal-to-an-earlier-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "valid",
+    "/completeness/result": "unknown",
+    "/completeness/reason_code": null
+   },
+   "inputs": {
+    "anchor": {
+     "of": "unsigned-dispatch",
+     "pick": "row",
+     "index": 3
+    }
+   }
+  },
+  {
+   "name": "anchor-whose-hash-differs-from-the-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/freshness/result": "invalid",
+    "/completeness/result": "invalid",
+    "/freshness/reason_code": "ANCHOR_MISMATCH"
+   },
+   "inputs": {
+    "anchor": {
+     "of": "unsigned-dispatch",
+     "pick": "head",
+     "wrong_hash": true
+    }
+   }
+  },
+  {
+   "name": "anchor-in-a-gap",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "unknown",
+    "/completeness/result": "unknown"
+   },
+   "inputs": {
+    "anchor": {
+     "of": "unsigned-dispatch",
+     "pick": "gap"
+    }
+   }
+  },
+  {
+   "name": "old-signed-bundle-with-a-maximum-age",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "unknown",
+    "/freshness/reason_code": "BUNDLE_AGE_UNKNOWN"
+   },
+   "inputs": {
+    "policy": {
+     "max_age_seconds": 3600
+    }
+   }
+  },
+  {
+   "name": "old-signed-bundle-with-a-maximum-age-and-require-freshness",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/freshness/result": "unknown"
+   },
+   "inputs": {
+    "policy": {
+     "max_age_seconds": 3600,
+     "require_freshness": true
+    }
+   }
+  },
+  {
+   "name": "fresh-signed-bundle-inside-the-maximum-age",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "valid"
+   },
+   "inputs": {
+    "at": "2026-10-31T12:30:00.000+00:00",
+    "policy": {
+     "max_age_seconds": 3600
+    }
+   }
+  },
+  {
+   "name": "signed-bundle-without-a-maximum-age-has-unknown-freshness",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "unknown"
+   },
+   "inputs": {
+    "at": "2026-10-31T12:30:00.000+00:00"
+   }
+  },
+  {
+   "name": "evaluation-time-before-the-export-is-not-fresh",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "unknown"
+   },
+   "inputs": {
+    "at": "2026-10-31T11:00:00.000+00:00",
+    "policy": {
+     "max_age_seconds": 3600
+    }
+   }
+  },
+  {
+   "name": "signed-bundle-that-verifies",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/signature/result": "valid",
+    "/key_trust/result": "valid",
+    "/schema/result": "valid",
+    "/chain/result": "valid"
+   }
+  },
+  {
+   "name": "key-not-in-the-trust-store",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/signature/result": "unknown",
+    "/key_trust/result": "unknown",
+    "/key_trust/reason_code": "KEY_TRUST_MISSING"
+   },
+   "inputs": {
+    "keys": "keys-other.toml"
+   }
+  },
+  {
+   "name": "signed-bundle-without-a-trust-store",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/signature/result": "unknown",
+    "/key_trust/result": "unknown",
+    "/key_trust/reason_code": "KEY_TRUST_MISSING"
+   },
+   "inputs": {
+    "keys": null
+   }
+  },
+  {
+   "name": "wrong-key-under-the-right-identifier",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/signature/result": "invalid",
+    "/key_trust/result": "valid"
+   },
+   "inputs": {
+    "keys": "keys-wrong.toml"
+   }
+  },
+  {
+   "name": "manifest-changed-after-signing",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/signature/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/software_version",
+     "value": "9.9.9"
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "unsupported-manifest-major",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/result": "invalid",
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/schema_version",
+     "value": "2.0"
+    }
+   ]
+  },
+  {
+   "name": "unsupported-record-major",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/result": "invalid",
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "records/actions/000001.json",
+     "pointer": "/schema_version",
+     "value": "2.0"
+    }
+   ]
+  },
+  {
+   "name": "digest-that-is-not-sha-256",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/chain/sha256",
+     "value": "sha-512:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   ]
+  },
+  {
+   "name": "signature-object-of-an-unknown-form",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/signature",
+     "value": {
+      "key_id": "audit-key-1",
+      "ed25519_hex": "00",
+      "algorithm": "x"
+     }
+    }
+   ]
+  },
+  {
+   "name": "unsigned-consistent-bundle",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/signature/result": "not_applicable",
+    "/key_trust/result": "not_applicable",
+    "/schema/result": "valid",
+    "/chain/result": "valid"
+   }
+  },
+  {
+   "name": "unsigned-bundle-with-require-signature",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/signature/result": "not_applicable"
+   },
+   "inputs": {
+    "policy": {
+     "require_signature": true
+    }
+   }
+  },
+  {
+   "name": "signed-bundle-with-require-signature",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/signature/result": "valid"
+   },
+   "inputs": {
+    "policy": {
+     "require_signature": true
+    }
+   }
+  },
+  {
+   "name": "dispatch-later-withdrawn",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/at_dispatch/overall/result": "valid",
+    "/dispatches/0/current_status/withdrawal": "withdrawn",
+    "/dispatches/0/current_status/support": "withdrawn"
+   },
+   "inputs": {
+    "history": "status-history-withdrawn-later.json"
+   }
+  },
+  {
+   "name": "dispatch-after-an-effective-withdrawal",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 6,
+    "/dispatches/0/at_dispatch/withdrawal_status/result": "invalid",
+    "/dispatches/0/at_dispatch/overall/result": "invalid"
+   },
+   "inputs": {
+    "history": "status-history-withdrawn-before.json"
+   }
+  },
+  {
+   "name": "missing-status-history",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/dispatches/0/at_dispatch/overall/result": "unknown",
+    "/dispatches/0/at_dispatch/withdrawal_status/reason_code": "STATUS_HISTORY_MISSING",
+    "/dispatches/0/current_status/support": "unknown"
+   },
+   "inputs": {
+    "history": null
+   }
+  },
+  {
+   "name": "history-without-the-profile",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/dispatches/0/at_dispatch/overall/result": "unknown",
+    "/dispatches/0/at_dispatch/withdrawal_status/result": "unknown"
+   },
+   "inputs": {
+    "history": "status-history-without-profile.json"
+   }
+  },
+  {
+   "name": "history-lists-the-trust-source-with-another-digest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 6,
+    "/dispatches/0/at_dispatch/publisher_provenance/result": "invalid"
+   },
+   "inputs": {
+    "history": "status-history-other-trust-digest.json"
+   }
+  },
+  {
+   "name": "publisher-path-dispatch",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/at_dispatch/publisher_provenance/result": "valid",
+    "/dispatches/0/at_dispatch/local_acceptance/result": "valid",
+    "/dispatches/0/at_dispatch/admission_evidence_validity/result": "valid",
+    "/dispatches/0/at_dispatch/lease_validity/result": "valid",
+    "/dispatches/0/at_dispatch/lifecycle_status/result": "valid",
+    "/dispatches/0/at_dispatch/withdrawal_status/result": "valid",
+    "/dispatches/0/current_status/acceptance": "valid",
+    "/dispatches/0/current_status/evidence": "valid"
+   }
+  },
+  {
+   "name": "administrator-path",
+   "base": "admin-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/at_dispatch/publisher_provenance/result": "valid",
+    "/dispatches/0/at_dispatch/publisher_provenance/reason_code": "ADMINISTRATOR_ACCEPTED",
+    "/dispatches/0/at_dispatch/overall/result": "valid"
+   }
+  },
+  {
+   "name": "lease-drained-after-the-marker",
+   "base": "drained-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/at_dispatch/lease_validity/result": "valid",
+    "/dispatches/0/at_dispatch/lifecycle_status/result": "valid",
+    "/dispatches/0/at_dispatch/overall/result": "valid"
+   }
+  },
+  {
+   "name": "path-in-the-manifest-leaves-the-bundle",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "set_manifest_record_path",
+     "index": 0,
+     "value": "../x"
+    }
+   ]
+  },
+  {
+   "name": "absolute-path-in-the-manifest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "set_manifest_record_path",
+     "index": 0,
+     "value": "/etc/hosts"
+    }
+   ]
+  },
+  {
+   "name": "path-in-the-manifest-with-an-unknown-kind",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "set_manifest_record_path",
+     "index": 0,
+     "value": "records/other/000001.json"
+    }
+   ]
+  },
+  {
+   "name": "record-file-that-is-a-link",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "symlink",
+     "path": "records/actions/000001.json",
+     "target": "/etc/hosts"
+    }
+   ]
+  },
+  {
+   "name": "oversized-record-file",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "oversize",
+     "path": "records/actions/000001.json",
+     "bytes": 1048577
+    }
+   ]
+  },
+  {
+   "name": "malformed-manifest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "truncate",
+     "path": "manifest.json",
+     "bytes": 100
+    }
+   ]
+  },
+  {
+   "name": "malformed-chain-file",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "truncate",
+     "path": "chain.jsonl",
+     "bytes": 100
+    }
+   ]
+  },
+  {
+   "name": "duplicate-member-in-the-manifest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "duplicate_member",
+     "path": "manifest.json"
+    }
+   ]
+  },
+  {
+   "name": "file-in-the-bundle-that-the-manifest-does-not-list",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "add_file",
+     "path": "records/tasks/000099.json",
+     "text": "{}"
+    }
+   ]
+  },
+  {
+   "name": "directory-of-an-unknown-kind-in-the-bundle",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "add_file",
+     "path": "records/other/000001.json",
+     "text": "{}"
+    }
+   ]
+  },
+  {
+   "name": "file-beside-the-manifest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "add_file",
+     "path": "notes.txt",
+     "text": "x"
+    }
+   ]
+  },
+  {
+   "name": "listed-file-that-is-missing",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "remove_file",
+     "path": "records/leases/000001.json"
+    }
+   ]
+  },
+  {
+   "name": "redacted-approval-with-a-raw-nonce",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "records/approvals/000001.json",
+     "pointer": "/nonce",
+     "value": "raw-nonce-value"
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "history-with-overlapping-intervals",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "history": "status-history-overlap.json"
+   }
+  },
+  {
+   "name": "trust-store-with-a-value-that-is-not-text",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "keys": "keys-malformed.toml"
+   }
+  },
+  {
+   "name": "policy-with-an-unknown-member",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "policy": {
+     "unknown_member": 1
+    }
+   }
+  },
+  {
+   "name": "policy-of-an-unsupported-major",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4
+   },
+   "inputs": {
+    "policy": {
+     "schema_version": "2"
+    }
+   }
+  },
+  {
+   "name": "dispatch-read-after-the-evidence-ran-out",
+   "base": "unsigned-dispatch",
+   "inputs": {
+    "at": "2026-12-15T12:00:00.000+00:00"
+   },
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/current_status/evidence": "expired",
+    "/dispatches/0/at_dispatch/overall/result": "valid"
+   }
+  },
+  {
+   "name": "key-that-fails-the-strict-check",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/signature/result": "unknown",
+    "/key_trust/reason_code": "KEY_TRUST_MISSING"
+   },
+   "inputs": {
+    "keys": "keys-weak.toml"
+   }
+  },
+  {
+   "name": "unknown-member-in-the-manifest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "add_member",
+     "path": "manifest.json",
+     "member": "extra",
+     "value": 1
+    }
+   ]
+  },
+  {
+   "name": "float-in-a-record",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "replace_text",
+     "path": "records/tasks/000001.json",
+     "find": "\"run_epoch\":1",
+     "replace": "\"run_epoch\":1.5"
+    }
+   ]
+  },
+  {
+   "name": "unsupported-record-major-with-a-malformed-chain-file",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "records/actions/000001.json",
+     "pointer": "/schema_version",
+     "value": "2.0"
+    },
+    {
+     "op": "truncate",
+     "path": "chain.jsonl",
+     "bytes": 100
+    }
+   ]
+  },
+  {
+   "name": "tampered-chain-with-a-withdrawn-profile",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid",
+    "/dispatches/0/at_dispatch/overall/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "flip_byte",
+     "path": "records/actions/000001.json",
+     "find": "\"adapter_version\":\""
+    },
+    {
+     "op": "reseal"
+    }
+   ],
+   "inputs": {
+    "history": "status-history-withdrawn-before.json"
+   }
+  },
+  {
+   "name": "withdrawn-profile-with-require-signature",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 6
+   },
+   "inputs": {
+    "history": "status-history-withdrawn-before.json",
+    "policy": {
+     "require_signature": true
+    }
+   }
+  },
+  {
+   "name": "records-not-sorted-in-the-manifest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "swap_manifest_records",
+     "a": 0,
+     "b": 1
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "record-numbering-with-a-hole",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "rename_file",
+     "from": "records/context_refs/000002.json",
+     "to": "records/context_refs/000003.json"
+    },
+    {
+     "op": "set_listing",
+     "path": "records/context_refs/000002.json",
+     "member": "path",
+     "value": "records/context_refs/000003.json"
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "listing-names-another-record-key",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/records/0/object/key/0",
+     "value": "acc_00000000000000000000000000000009"
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "manifest-digest-that-does-not-recompute",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/manifest_digest",
+     "value": "sha-256:3333333333333333333333333333333333333333333333333333333333333333"
+    }
+   ]
+  },
+  {
+   "name": "manifest-names-a-row-count-the-file-does-not-hold",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/chain/rows",
+     "value": 99
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "manifest-names-another-head",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/chain/head/seq",
+     "value": 28
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "row-whose-entry-changed",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "replace_text",
+     "path": "chain.jsonl",
+     "find": "\"actor\":\"runtime\"",
+     "replace": "\"actor\":\"runtimf\""
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "row-that-does-not-link-to-its-neighbour",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "rewrite_prev_hash",
+     "index": 5
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "listing-names-another-object-version",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_listing",
+     "path": "records/actions/000001.json",
+     "member": "object_version",
+     "value": 5
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "redaction-lists-a-record-of-another-kind",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/redaction/records",
+     "value": [
+      {
+       "path": "records/approvals/000001.json",
+       "members": [
+        "/nonce",
+        "/binding/approval/nonce"
+       ]
+      },
+      {
+       "path": "records/tasks/000001.json",
+       "members": [
+        "/nonce",
+        "/binding/approval/nonce"
+       ]
+      }
+     ]
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "redaction-lists-other-members",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/redaction/records/0/members",
+     "value": [
+      "/nonce"
+     ]
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "policy-record-that-does-not-carry-its-digest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "flip_byte",
+     "path": "records/policies/000001.json",
+     "find": "\"policy_id\":\""
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "profile-record-that-does-not-carry-its-digest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "flip_byte",
+     "path": "records/profiles/000001.json",
+     "find": "\"profile_id\":\""
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "lease-state-that-the-first-state-does-not-explain",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/dispatches/0/at_dispatch/lease_validity/result": "unknown",
+    "/dispatches/0/at_dispatch/lease_validity/reason_code": "LEASE_STATE_NOT_HELD"
+   },
+   "tamper": [
+    {
+     "op": "replace_text",
+     "path": "records/leases/000001.json",
+     "find": "\"stop_condition\":\"",
+     "replace": "\"stop_condition\":\"x"
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "signed-bundle-exactly-at-the-maximum-age",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "valid"
+   },
+   "inputs": {
+    "at": "2026-10-31T13:00:00.000+00:00",
+    "policy": {
+     "max_age_seconds": 3600,
+     "require_freshness": true
+    }
+   }
+  },
+  {
+   "name": "signed-bundle-a-millisecond-past-the-maximum-age",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/freshness/result": "unknown",
+    "/freshness/reason_code": "BUNDLE_AGE_UNKNOWN"
+   },
+   "inputs": {
+    "at": "2026-10-31T13:00:00.001+00:00",
+    "policy": {
+     "max_age_seconds": 3600,
+     "require_freshness": true
+    }
+   }
+  },
+  {
+   "name": "unsigned-bundle-with-a-maximum-age-stays-unknown",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/freshness/result": "unknown",
+    "/freshness/reason_code": "NO_ANCHOR"
+   },
+   "inputs": {
+    "at": "2026-10-31T12:30:00.000+00:00",
+    "policy": {
+     "max_age_seconds": 3600,
+     "require_freshness": true
+    }
+   }
+  },
+  {
+   "name": "signature-text-in-upper-case",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "upper_case",
+     "path": "manifest.json",
+     "pointer": "/signature/ed25519_hex"
+    }
+   ]
+  },
+  {
+   "name": "signature-text-that-is-too-short",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/signature/ed25519_hex",
+     "value": "00"
+    }
+   ]
+  },
+  {
+   "name": "signature-text-that-is-not-hexadecimal",
+   "base": "signed-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/signature/ed25519_hex",
+     "value": "zz000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    }
+   ]
+  },
+  {
+   "name": "history-lists-a-profile-in-two-entries",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "history": "status-history-duplicate-profile.json"
+   }
+  },
+  {
+   "name": "history-lists-a-profile-version-in-two-entries-with-two-digests",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "history": "status-history-duplicate-profile-other-digest.json"
+   }
+  },
+  {
+   "name": "history-lists-a-trust-source-in-two-entries",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "history": "status-history-duplicate-trust-source.json"
+   }
+  },
+  {
+   "name": "history-lists-a-trust-source-version-in-two-entries-with-two-digests",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 5
+   },
+   "inputs": {
+    "history": "status-history-duplicate-trust-source-other-digest.json"
+   }
+  },
+  {
+   "name": "dispatch-marker-row-removed-manifest-recomputed",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid",
+    "/schema/result": "valid"
+   },
+   "tamper": [
+    {
+     "op": "remove_chain_row_with_seq",
+     "seq": 24
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "row-about-a-record-that-the-bundle-does-not-hold",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid",
+    "/schema/result": "valid"
+   },
+   "tamper": [
+    {
+     "op": "remove_record",
+     "path": "records/context_refs/000002.json"
+    },
+    {
+     "op": "reseal"
+    }
+   ]
+  },
+  {
+   "name": "digest-of-another-suite-in-a-record-member",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "records/actions/000001.json",
+     "pointer": "/request_digest",
+     "value": "sha-512:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   ]
+  },
+  {
+   "name": "digest-of-another-suite-in-a-chain-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "replace_text",
+     "path": "chain.jsonl",
+     "find": "\"prev_hash\":\"sha-256:",
+     "replace": "\"prev_hash\":\"sha-512:"
+    }
+   ]
+  },
+  {
+   "name": "digest-of-another-suite-in-the-manifest-digest",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 4,
+    "/schema/reason_code": "SCHEMA_UNSUPPORTED"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/manifest_digest",
+     "value": "sha-512:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   ]
+  },
+  {
+   "name": "manifest-names-another-head-hash",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid",
+    "/schema/result": "valid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/chain/head/hash",
+     "value": "sha-256:7777777777777777777777777777777777777777777777777777777777777777"
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "record-with-no-entry-in-the-chain",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_entry_seq",
+     "path": "records/actions/000001.json",
+     "seq": null
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "policy-that-names-a-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_entry_seq",
+     "path": "records/policies/000001.json",
+     "seq": 1
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "redaction-lists-a-path-that-is-not-a-record",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/chain/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/redaction/records",
+     "value": [
+      {
+       "path": "records/approvals/000001.json",
+       "members": [
+        "/nonce",
+        "/binding/approval/nonce"
+       ]
+      },
+      {
+       "path": "records/approvals/000002.json",
+       "members": [
+        "/nonce",
+        "/binding/approval/nonce"
+       ]
+      }
+     ]
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "listing-kind-differs-from-the-kind-of-its-path",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 2,
+    "/schema/result": "invalid"
+   },
+   "tamper": [
+    {
+     "op": "set_pointer",
+     "path": "manifest.json",
+     "pointer": "/records/0/object/kind",
+     "value": "leases"
+    },
+    {
+     "op": "seal_digest"
+    }
+   ]
+  },
+  {
+   "name": "history-interval-that-starts-after-the-marker",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/dispatches/0/at_dispatch/withdrawal_status/result": "unknown",
+    "/dispatches/0/at_dispatch/lifecycle_status/result": "unknown",
+    "/dispatches/0/at_dispatch/overall/result": "unknown"
+   },
+   "inputs": {
+    "history": "status-history-starts-after-marker.json"
+   }
+  },
+  {
+   "name": "history-interval-that-starts-at-the-marker",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/at_dispatch/withdrawal_status/result": "valid",
+    "/dispatches/0/at_dispatch/lifecycle_status/result": "valid"
+   },
+   "inputs": {
+    "history": "status-history-starts-at-marker.json"
+   }
+  },
+  {
+   "name": "history-without-the-trust-source",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 3,
+    "/dispatches/0/at_dispatch/publisher_provenance/result": "unknown",
+    "/dispatches/0/at_dispatch/overall/result": "unknown"
+   },
+   "inputs": {
+    "history": "status-history-without-trust-source.json"
+   }
+  },
+  {
+   "name": "trust-source-window-that-ended-at-the-marker",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 6,
+    "/dispatches/0/at_dispatch/publisher_provenance/result": "invalid",
+    "/dispatches/0/at_dispatch/publisher_provenance/reason_code": "PROFILE_UNTRUSTED"
+   },
+   "inputs": {
+    "history": "status-history-trust-source-ended-at-marker.json"
+   }
+  },
+  {
+   "name": "trust-source-window-that-ends-after-the-marker",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/dispatches/0/at_dispatch/publisher_provenance/result": "valid"
+   },
+   "inputs": {
+    "history": "status-history-trust-source-ends-after-marker.json"
+   }
+  },
+  {
+   "name": "anchor-before-the-first-row",
+   "base": "unsigned-dispatch",
+   "expect": {
+    "/exit_status": 0,
+    "/freshness/result": "unknown",
+    "/completeness/result": "unknown",
+    "/freshness/reason_code": "ANCHOR_NOT_IN_BUNDLE"
+   },
+   "inputs": {
+    "anchor": {
+     "of": "unsigned-dispatch",
+     "pick": "before"
+    }
+   }
+  }
+ ]
+}

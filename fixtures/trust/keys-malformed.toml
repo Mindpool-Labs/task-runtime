@@ -1,0 +1,2 @@
+# A trust store whose entry is not a text value.
+audit-key-1 = 7

@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "minimal",
+      "value": {
+        "task_class": "change-review",
+        "consequence_class": "reversible-low",
+        "data_class": "internal-code",
+        "tools": [],
+        "action_classes": [],
+        "needs_human_approval": false,
+        "runtime": {}
+      },
+      "canonical": "{\"action_classes\":[],\"consequence_class\":\"reversible-low\",\"data_class\":\"internal-code\",\"domain\":\"task-runtime.task-requirements\",\"needs_human_approval\":false,\"runtime\":{},\"task_class\":\"change-review\",\"tools\":[]}",
+      "digest": "sha-256:8e7e5aa01e7f21f697c243d9e8d3c9e4cd2ebbe3e5d6efe0215e1349ee60c301"
+    },
+    {
+      "name": "full",
+      "value": {
+        "task_class": "change-review",
+        "consequence_class": "reversible-low",
+        "data_class": "internal-code",
+        "tools": [
+          "read_file",
+          "merge_change",
+          "comment"
+        ],
+        "action_classes": [
+          "repository-write",
+          "issue-comment"
+        ],
+        "needs_human_approval": true,
+        "runtime": {
+          "runtime": "process",
+          "operating_system": "linux",
+          "model": "modèle-ü",
+          "architecture": "x86_64"
+        }
+      },
+      "canonical": "{\"action_classes\":[\"repository-write\",\"issue-comment\"],\"consequence_class\":\"reversible-low\",\"data_class\":\"internal-code\",\"domain\":\"task-runtime.task-requirements\",\"needs_human_approval\":true,\"runtime\":{\"architecture\":\"x86_64\",\"model\":\"modèle-ü\",\"operating_system\":\"linux\",\"runtime\":\"process\"},\"task_class\":\"change-review\",\"tools\":[\"read_file\",\"merge_change\",\"comment\"]}",
+      "digest": "sha-256:4fd55fcb807a2e3c7b47703e8b7c6cea6d9a34a24b16a0c90ef8c52e21e5b897"
+    }
+  ]
+}

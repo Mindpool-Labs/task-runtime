@@ -1,0 +1,3 @@
+# The identifier of the audit key, bound to another key: the public key of the second test key of
+# RFC 8032. A bundle that the first key signed does not verify under it.
+audit-key-1 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"

@@ -1,0 +1,26 @@
+[package]
+name = "task-runtime-store"
+description = "The SQLite store: schema, one writer, claims, markers, receipts, and the evidence chain."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+task-runtime-core = { path = "../task-runtime-core" }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }
+
+[features]
+# Test-only cut points that make a writer fail at a named place in a transaction.
+fault-injection = []

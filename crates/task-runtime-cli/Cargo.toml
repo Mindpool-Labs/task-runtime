@@ -1,0 +1,26 @@
+[package]
+name = "task-runtime-cli"
+description = "The operator, issuer, approver, reconciler, and audit command line."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+task-runtime-core = { path = "../task-runtime-core" }
+task-runtime-conformance = { path = "../task-runtime-conformance" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "task-runtime"
+path = "src/main.rs"

@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "execution-profile-acceptance",
+      "domain": "task-runtime.record.execution-profile-acceptance",
+      "value": {
+        "schema_version": "1.0",
+        "acceptance_id": "acc_00000000000000000000000000000001",
+        "acceptance_version": 1,
+        "execution_profile_ref": {
+          "id": "prof_00000000000000000000000000000001",
+          "version": "1.0.0",
+          "schema_version": "1.0",
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "decision": "accepted",
+        "reason_code": "ACCEPTED",
+        "decided_at": "2026-09-16T12:00:00.000+00:00",
+        "expires_at": "2026-09-17T12:00:00.000+00:00",
+        "decided_by": "operator",
+        "decision_method": "local",
+        "trust_source_ref": "trust/1",
+        "trust_source_version": 1,
+        "trust_source_digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000",
+        "publisher_provenance_result": "not_required",
+        "withdrawal_ref": null,
+        "withdrawal_version": 0,
+        "withdrawal_effective_at": null,
+        "withdrawal_checked_at": "2026-09-16T12:00:00.000+00:00",
+        "evidence_refs": []
+      },
+      "canonical": "{\"acceptance_id\":\"acc_00000000000000000000000000000001\",\"acceptance_version\":1,\"decided_at\":\"2026-09-16T12:00:00.000+00:00\",\"decided_by\":\"operator\",\"decision\":\"accepted\",\"decision_method\":\"local\",\"domain\":\"task-runtime.record.execution-profile-acceptance\",\"evidence_refs\":[],\"execution_profile_ref\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"prof_00000000000000000000000000000001\",\"schema_version\":\"1.0\",\"version\":\"1.0.0\"},\"expires_at\":\"2026-09-17T12:00:00.000+00:00\",\"publisher_provenance_result\":\"not_required\",\"reason_code\":\"ACCEPTED\",\"schema_version\":\"1.0\",\"trust_source_digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"trust_source_ref\":\"trust/1\",\"trust_source_version\":1,\"withdrawal_checked_at\":\"2026-09-16T12:00:00.000+00:00\",\"withdrawal_effective_at\":null,\"withdrawal_ref\":null,\"withdrawal_version\":0}",
+      "digest": "sha-256:f6b5694a19294278c329c76461a9d94e87f66bf241c7c472fae30d168aa1511b"
+    },
+    {
+      "name": "execution-admission-evidence",
+      "domain": "task-runtime.record.execution-admission-evidence",
+      "value": {
+        "schema_version": "1.0",
+        "admission_id": "adm_00000000000000000000000000000001",
+        "org_id": "org_00000000000000000000000000000001",
+        "task_id": "task_00000000000000000000000000000001",
+        "run_epoch": 1,
+        "execution_profile_ref": {
+          "id": "prof_00000000000000000000000000000001",
+          "version": "1.0.0",
+          "schema_version": "1.0",
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "execution_profile_acceptance_ref": {
+          "id": "acc_00000000000000000000000000000001",
+          "version": 1,
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "task_requirements_digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000",
+        "host_subject": "host-a",
+        "workspace_subject": "workspace-a",
+        "boot_generation": 5,
+        "configuration_generation": 6,
+        "runtime_identity": {
+          "id": "runtime-a",
+          "version": "1.0.0",
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "model_identity": {
+          "id": "model-a",
+          "version": "1.0.0",
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "adapter_identities": [
+          {
+            "id": "merge_change",
+            "version": "1.0.0",
+            "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "observations": [
+          {
+            "evidence_type": "host",
+            "source": "operator-file",
+            "subject": "host-a",
+            "observed_at": "2026-09-16T12:00:00.000+00:00",
+            "valid_from": "2026-09-16T12:00:00.000+00:00",
+            "valid_until": "2026-09-16T13:00:00.000+00:00",
+            "value": null,
+            "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000",
+            "verifier_result": "pass",
+            "evidence_ref": "evidence/1",
+            "assurance_origin": "trusted_operator_report"
+          }
+        ],
+        "lifecycle_status_ref": "lifecycle/status/7",
+        "lifecycle_generation": 7,
+        "trusted_time_ref": "trusted-time/1",
+        "admitted_at": "2026-09-16T12:00:00.000+00:00",
+        "valid_until": "2026-09-16T13:00:00.000+00:00",
+        "admission_result": "admitted",
+        "reason_code": "ADMITTED"
+      },
+      "canonical": "{\"adapter_identities\":[{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"merge_change\",\"version\":\"1.0.0\"}],\"admission_id\":\"adm_00000000000000000000000000000001\",\"admission_result\":\"admitted\",\"admitted_at\":\"2026-09-16T12:00:00.000+00:00\",\"boot_generation\":5,\"configuration_generation\":6,\"domain\":\"task-runtime.record.execution-admission-evidence\",\"execution_profile_acceptance_ref\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"acc_00000000000000000000000000000001\",\"version\":1},\"execution_profile_ref\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"prof_00000000000000000000000000000001\",\"schema_version\":\"1.0\",\"version\":\"1.0.0\"},\"host_subject\":\"host-a\",\"lifecycle_generation\":7,\"lifecycle_status_ref\":\"lifecycle/status/7\",\"model_identity\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"model-a\",\"version\":\"1.0.0\"},\"observations\":[{\"assurance_origin\":\"trusted_operator_report\",\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"evidence_ref\":\"evidence/1\",\"evidence_type\":\"host\",\"observed_at\":\"2026-09-16T12:00:00.000+00:00\",\"source\":\"operator-file\",\"subject\":\"host-a\",\"valid_from\":\"2026-09-16T12:00:00.000+00:00\",\"valid_until\":\"2026-09-16T13:00:00.000+00:00\",\"value\":null,\"verifier_result\":\"pass\"}],\"org_id\":\"org_00000000000000000000000000000001\",\"reason_code\":\"ADMITTED\",\"run_epoch\":1,\"runtime_identity\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"runtime-a\",\"version\":\"1.0.0\"},\"schema_version\":\"1.0\",\"task_id\":\"task_00000000000000000000000000000001\",\"task_requirements_digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"trusted_time_ref\":\"trusted-time/1\",\"valid_until\":\"2026-09-16T13:00:00.000+00:00\",\"workspace_subject\":\"workspace-a\"}",
+      "digest": "sha-256:0a1c13117b772e9555834be3829680b26449b53de11c1375eb0de1bc6808b77a"
+    },
+    {
+      "name": "execution-lease",
+      "domain": "task-runtime.record.execution-lease",
+      "value": {
+        "schema_version": "1.0",
+        "lease_id": "lease_00000000000000000000000000000001",
+        "org_id": "org_00000000000000000000000000000001",
+        "task_id": "task_00000000000000000000000000000001",
+        "run_epoch": 1,
+        "execution_admission_ref": {
+          "id": "adm_00000000000000000000000000000001",
+          "version": 1,
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "grant_refs": [
+          {
+            "id": "grant_00000000000000000000000000000001",
+            "version": 1,
+            "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "policy_ref": {
+          "id": "pol_00000000000000000000000000000001",
+          "version": 1,
+          "digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "issued_at": "2026-09-16T12:00:00.000+00:00",
+        "not_after": "2026-09-16T12:15:00.000+00:00",
+        "trusted_time_ref": "trusted-time/1",
+        "boot_generation": 1,
+        "running_work_mode": "terminate",
+        "local_enforcement_subject": "local-guard",
+        "stop_condition": "stop-workspace",
+        "lifecycle_generation": 1,
+        "drain_state": "none",
+        "drain_requested_at": null,
+        "stopped_at": null,
+        "reason_code": "LEASE_ACTIVE",
+        "evidence_refs": []
+      },
+      "canonical": "{\"boot_generation\":1,\"domain\":\"task-runtime.record.execution-lease\",\"drain_requested_at\":null,\"drain_state\":\"none\",\"evidence_refs\":[],\"execution_admission_ref\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"adm_00000000000000000000000000000001\",\"version\":1},\"grant_refs\":[{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"grant_00000000000000000000000000000001\",\"version\":1}],\"issued_at\":\"2026-09-16T12:00:00.000+00:00\",\"lease_id\":\"lease_00000000000000000000000000000001\",\"lifecycle_generation\":1,\"local_enforcement_subject\":\"local-guard\",\"not_after\":\"2026-09-16T12:15:00.000+00:00\",\"org_id\":\"org_00000000000000000000000000000001\",\"policy_ref\":{\"digest\":\"sha-256:0000000000000000000000000000000000000000000000000000000000000000\",\"id\":\"pol_00000000000000000000000000000001\",\"version\":1},\"reason_code\":\"LEASE_ACTIVE\",\"run_epoch\":1,\"running_work_mode\":\"terminate\",\"schema_version\":\"1.0\",\"stop_condition\":\"stop-workspace\",\"stopped_at\":null,\"task_id\":\"task_00000000000000000000000000000001\",\"trusted_time_ref\":\"trusted-time/1\"}",
+      "digest": "sha-256:c0167fe86d1519d1e7c4a3840620cb6f8b7e3d4b56711b518f177d30007e3246"
+    }
+  ]
+}

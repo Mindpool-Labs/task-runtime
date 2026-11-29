@@ -1,0 +1,57 @@
+# Task Runtime workspace.
+#
+# Seven crates with one direction of dependency: core holds pure logic, store owns the
+# database, adapters hold the outside edges, runtime composes them, and the daemon, CLI,
+# and conformance kit are the surfaces. Nothing below depends on anything above it.
+[workspace]
+resolver = "2"
+members = [
+    "crates/task-runtime-core",
+    "crates/task-runtime-store",
+    "crates/task-runtime-adapters",
+    "crates/task-runtime-runtime",
+    "crates/task-runtime-daemon",
+    "crates/task-runtime-cli",
+    "crates/task-runtime-conformance",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.0.0"
+license = "Apache-2.0"
+publish = false
+rust-version = "1.98"
+
+# Every version is chosen here and pinned exactly by Cargo.lock. A crate that needs a
+# dependency takes it from this table with `workspace = true`, so one version of each
+# crate is compiled for the whole workspace.
+[workspace.dependencies]
+# No HTTP client is chosen yet. Every outbound call the runtime makes is an adapter concern,
+# and the choice of TLS stack decides which certificate-root licenses enter the dependency
+# tree. The adapters that need one arrive with that decision.
+async-trait = "0.1.92"
+clap = { version = "4.6.7", features = ["derive"] }
+ed25519-dalek = "2.2.0"
+hex = "0.4.3"
+proptest = "1.11.0"
+rand = "0.10.2"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_jcs = "0.2.0"
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+sha2 = "0.11.0"
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros", "signal"] }
+toml = "1.1.4"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json"] }
+uuid = { version = "1.26.1", features = ["v7"] }
+zeroize = "1.9.0"
+
+# One static binary per surface, and a runtime whose cost is paid by the operator's host.
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "debuginfo"

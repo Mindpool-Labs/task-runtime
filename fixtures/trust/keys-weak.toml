@@ -1,0 +1,2 @@
+# A trust store whose key has a small order. The strict key check refuses it.
+audit-key-1 = "0100000000000000000000000000000000000000000000000000000000000000"

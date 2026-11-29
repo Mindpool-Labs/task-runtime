@@ -1,0 +1,16 @@
+[merge_change]
+origin = "https://changes.example.com"
+merge_methods = ["merge", "squash"]
+timeout_ms = 10000
+credential_ref = "merge-change-token"
+
+[inference_openai]
+endpoint_ref = "inference/local-1"
+origin = "https://inference.example.com"
+timeout_ms = 60000
+credential_ref = "inference-token"
+
+[placement_static]
+endpoint_ref = "inference/local-1"
+model_ref = "model/local-1"
+placement_source_revision = "1"

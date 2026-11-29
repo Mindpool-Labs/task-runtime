@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "repository": "group/project",
+  "change_number": 42,
+  "base_revision": "fedcba9876543210fedcba9876543210fedcba98",
+  "head_revision": "0123456789abcdef0123456789abcdef01234567",
+  "diff_ref": {
+    "schema_version": "1.0",
+    "context_ref_id": "ctx_00000000000000000000000000000001",
+    "task_id": "task_00000000000000000000000000000001",
+    "kind": "input",
+    "version": 1,
+    "customer_uri": "file:contexts/change-17.diff",
+    "content_digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000001",
+    "media_type": "text/x-diff",
+    "size_bound": 1048576,
+    "retention_class": "default",
+    "redaction_class": "source",
+    "created_at": "2026-09-16T12:00:00.000+00:00",
+    "authority_relevance": "invalidates_approval"
+  },
+  "policy_ref": {
+    "schema_version": "1.0",
+    "context_ref_id": "ctx_00000000000000000000000000000002",
+    "task_id": "task_00000000000000000000000000000001",
+    "kind": "input",
+    "version": 1,
+    "customer_uri": "file:contexts/review-policy.txt",
+    "content_digest": "sha-256:0000000000000000000000000000000000000000000000000000000000000002",
+    "media_type": "text/plain",
+    "size_bound": 65536,
+    "retention_class": "default",
+    "redaction_class": "policy",
+    "created_at": "2026-09-16T12:00:00.000+00:00",
+    "authority_relevance": "invalidates_approval"
+  },
+  "merge_method": "squash"
+}

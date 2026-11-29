@@ -1,0 +1,26 @@
+{
+  "schema_version": "1",
+  "profiles": [
+    {
+      "profile_id": "prof_00000000000000000000000000000001",
+      "profile_version": "1.0.0",
+      "profile_digest": "sha-256:358a4fd22bcbacde86103a08f7510ec72a4e2ae8a3b6e040f77f716934bc2797",
+      "intervals": [
+        {
+          "status": "supported",
+          "from": "2026-01-01T00:00:00.000+00:00",
+          "until": null
+        }
+      ]
+    }
+  ],
+  "trust_sources": [
+    {
+      "id": "reference-trust",
+      "version": 1,
+      "digest": "sha-256:40494eea513837a46f4776fab7e80958f0a64e210f05eb63b6a0f1179da0c24b",
+      "from": "2026-01-01T00:00:00.000+00:00",
+      "until": "2026-10-31T12:00:00.001+00:00"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "workflow_id": "change-review",
+  "workflow_version": 1,
+  "input_schema_version": "1.0",
+  "result_schema_version": "1.0",
+  "action_classes": [
+    {
+      "adapter_id": "merge_change",
+      "version": 1
+    }
+  ],
+  "eligible_task_class": "change-review",
+  "task_requirements": {
+    "task_class": "change-review",
+    "consequence_class": "reversible-low",
+    "data_class": "internal-code",
+    "tools": [
+      "merge_change"
+    ],
+    "action_classes": [
+      "repository-write"
+    ],
+    "needs_human_approval": true,
+    "runtime": {
+      "operating_system": "linux",
+      "architecture": "x86_64",
+      "accelerator": "none",
+      "runtime": "process",
+      "model": "none",
+      "memory": "2GiB",
+      "storage": "8GiB",
+      "network": "none",
+      "adapter": "merge-change-1"
+    }
+  }
+}
