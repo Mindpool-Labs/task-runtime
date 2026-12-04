@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://task-runtime.invalid/schemas/evidence-bundle-manifest-v1.schema.json",
+  "title": "Evidence bundle manifest, version 1",
+  "description": "The manifest.json file of an exported evidence bundle. The file is RFC 8785 canonical JSON. manifest_digest covers every member except itself and signature, under the domain task-runtime.evidence-bundle-manifest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "bundle_id",
+    "chain",
+    "database_epoch",
+    "exported_at",
+    "manifest_digest",
+    "records",
+    "redaction",
+    "schema_version",
+    "signature",
+    "software_version",
+    "task_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "The manifest form. Major version 1.",
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9][0-9]*)$"
+    },
+    "bundle_id": {
+      "type": "string",
+      "pattern": "^[a-z]+_[0-9a-f]{32}$"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[a-z]+_[0-9a-f]{32}$"
+    },
+    "database_epoch": {
+      "type": "string",
+      "pattern": "^[a-z]+_[0-9a-f]{32}$"
+    },
+    "exported_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}[+-][0-9]{2}:[0-9]{2}$"
+    },
+    "software_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "redaction": {
+      "$ref": "#/$defs/redaction"
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/record"
+      }
+    },
+    "chain": {
+      "description": "The chain file, or null when the bundle holds no chain row. A chain object holds at least one row.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "head",
+        "path",
+        "rows",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "const": "chain.jsonl"
+        },
+        "sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "head": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hash",
+            "seq"
+          ],
+          "properties": {
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "hash": {
+              "$ref": "#/$defs/digest"
+            }
+          }
+        }
+      }
+    },
+    "manifest_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "signature": {
+      "description": "The Ed25519 signature over the manifest digest, or null for an unsigned bundle.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "ed25519_hex",
+        "key_id"
+      ],
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ed25519_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^sha-256:[0-9a-f]{64}$"
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "entry_seq",
+        "object",
+        "object_version",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^records/[a-z_]+/[0-9]{6}\\.json$"
+        },
+        "object": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^[a-z_]+$"
+            },
+            "key": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ],
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            }
+          }
+        },
+        "object_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "entry_seq": {
+          "description": "The seq of the last chain row about the record, or null when the chain file holds none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "records"
+      ],
+      "properties": {
+        "class": {
+          "enum": [
+            "default"
+          ]
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "members",
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^records/[a-z_]+/[0-9]{6}\\.json$"
+              },
+              "members": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "pattern": "^(/[^/]*)+$"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1112,6 +1112,7 @@ dependencies = [
 name = "task-runtime-conformance"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "clap",
  "ed25519-dalek",
  "hex",
