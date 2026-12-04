@@ -388,7 +388,7 @@ pub(crate) fn merged_elsewhere_result(
     })
 }
 
-fn bounded(value: Value) -> Result<BoundedValue, DispatchError> {
+pub(crate) fn bounded(value: Value) -> Result<BoundedValue, DispatchError> {
     BoundedValue::new(value).map_err(|_| DispatchError::Transport)
 }
 
@@ -460,7 +460,10 @@ pub(crate) fn validate_config(config: &MergeChangeConfig) -> Result<(), ReasonCo
     }
 }
 
-fn text_member<'a>(object: &'a Map<String, Value>, name: &str) -> Result<&'a str, ReasonCode> {
+pub(crate) fn text_member<'a>(
+    object: &'a Map<String, Value>,
+    name: &str,
+) -> Result<&'a str, ReasonCode> {
     object
         .get(name)
         .and_then(Value::as_str)
@@ -470,7 +473,7 @@ fn text_member<'a>(object: &'a Map<String, Value>, name: &str) -> Result<&'a str
 /// Returns whether the text is one to four `/`-separated segments in at most 200 bytes.
 ///
 /// Each segment is 1 to 64 bytes of `a-z`, `0-9`, `.`, `_`, and `-`, and is not `.` or `..`.
-fn valid_repository(text: &str) -> bool {
+pub(crate) fn valid_repository(text: &str) -> bool {
     if text.len() > 200 {
         return false;
     }
@@ -488,7 +491,7 @@ fn valid_segment(segment: &str) -> bool {
 }
 
 /// Returns whether the text is exactly 40 or 64 lowercase hexadecimal characters.
-fn valid_revision(text: &str) -> bool {
+pub(crate) fn valid_revision(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64)
         && text
             .bytes()

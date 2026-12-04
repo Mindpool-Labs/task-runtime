@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::strict_json::{self, StrictMode};
 
+pub mod http_transport;
 pub mod identity;
 pub mod inference_openai;
 pub mod lifecycle;
@@ -18,7 +19,10 @@ pub mod profile_source;
 pub mod revocation;
 pub mod secrets;
 pub mod target_merge_change;
+pub mod target_open_pr;
+pub mod target_push_branch;
 pub mod trusted_time;
+pub mod workspace_enclave;
 pub mod workspace_kvm_stub;
 #[cfg(unix)]
 pub mod workspace_process;

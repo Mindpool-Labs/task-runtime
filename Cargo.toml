@@ -26,16 +26,19 @@ rust-version = "1.98"
 # dependency takes it from this table with `workspace = true`, so one version of each
 # crate is compiled for the whole workspace.
 [workspace.dependencies]
-# No HTTP client is chosen yet. Every outbound call the runtime makes is an adapter concern,
-# and the choice of TLS stack decides which certificate-root licenses enter the dependency
-# tree. The adapters that need one arrive with that decision.
+# The outbound HTTP transport uses rustls with the ring provider. Certificate roots come from
+# the operating system store only, so no bundled root set (and no MPL-2.0 or CDLA-licensed
+# root data) enters the dependency tree.
 async-trait = "0.1.92"
 clap = { version = "4.6.7", features = ["derive"] }
 ed25519-dalek = "2.2.0"
 hex = "0.4.3"
 proptest = "1.11.0"
 rand = "0.10.2"
+rcgen = { version = "0.13.2" }
 rusqlite = { version = "0.41", features = ["bundled"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_jcs = "0.2.0"
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
@@ -44,6 +47,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.20"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml = "1.1.4"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json"] }

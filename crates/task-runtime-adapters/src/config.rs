@@ -20,6 +20,28 @@ pub struct MergeChangeConfig {
     pub credential_ref: String,
 }
 
+/// The settings of the push-branch adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushBranchConfig {
+    /// The origin that serves the branch route.
+    pub origin: Origin,
+    /// The time allowed for one request, in milliseconds, from 1 to 120000.
+    pub timeout_ms: u64,
+    /// The name of the credential that authorizes the requests.
+    pub credential_ref: String,
+}
+
+/// The settings of the open-pull-request adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPrConfig {
+    /// The origin that serves the change collection.
+    pub origin: Origin,
+    /// The time allowed for one request, in milliseconds, from 1 to 120000.
+    pub timeout_ms: u64,
+    /// The name of the credential that authorizes the requests.
+    pub credential_ref: String,
+}
+
 /// The settings of the chat-completion adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferenceConfig {

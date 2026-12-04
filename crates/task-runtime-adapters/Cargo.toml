@@ -19,6 +19,10 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 zeroize = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 tempfile = { workspace = true }
