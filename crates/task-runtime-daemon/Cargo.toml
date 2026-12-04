@@ -23,7 +23,10 @@ thiserror = { workspace = true }
 time = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 tempfile = { workspace = true }
+# The lifecycle test checks an exported bundle with the offline verifier.
+task-runtime-conformance = { path = "../task-runtime-conformance" }
 
 [[bin]]
 name = "task-runtimed"

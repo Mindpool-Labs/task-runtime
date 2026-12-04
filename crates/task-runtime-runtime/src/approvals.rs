@@ -298,7 +298,7 @@ impl Runtime {
     }
 
     /// Refuses unless the approver's scope covers the method and the target of the attempt.
-    fn check_scope(&self, uid: u32, attempt: &ActionIntent) -> Result<(), RuntimeError> {
+    pub(crate) fn check_scope(&self, uid: u32, attempt: &ActionIntent) -> Result<(), RuntimeError> {
         let covered = self
             .inner
             .config

@@ -10,7 +10,9 @@ rust-version.workspace = true
 [dependencies]
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-conformance = { path = "../task-runtime-conformance" }
-clap = { workspace = true }
+# The offline backup check and restore preparation run the runtime functions directly.
+task-runtime-runtime = { path = "../task-runtime-runtime" }
+clap = { workspace = true, features = ["env"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
@@ -20,6 +22,11 @@ time = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The round-trip tests serve a real daemon over a kernel socket pair.
+task-runtime-daemon = { path = "../task-runtime-daemon" }
+task-runtime-adapters = { path = "../task-runtime-adapters" }
+task-runtime-store = { path = "../task-runtime-store" }
+async-trait = { workspace = true }
 
 [[bin]]
 name = "task-runtime"

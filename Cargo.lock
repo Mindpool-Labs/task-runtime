@@ -1091,11 +1091,16 @@ dependencies = [
 name = "task-runtime-cli"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "clap",
  "serde",
  "serde_json",
+ "task-runtime-adapters",
  "task-runtime-conformance",
  "task-runtime-core",
+ "task-runtime-daemon",
+ "task-runtime-runtime",
+ "task-runtime-store",
  "tempfile",
  "thiserror",
  "time",
@@ -1143,10 +1148,12 @@ dependencies = [
 name = "task-runtime-daemon"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "clap",
  "serde",
  "serde_json",
  "task-runtime-adapters",
+ "task-runtime-conformance",
  "task-runtime-core",
  "task-runtime-runtime",
  "task-runtime-store",
