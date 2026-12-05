@@ -1,12 +1,14 @@
 //! The wire form of the local API that the daemon serves on its Unix socket.
 //!
-//! A connection carries newline-ended JSON frames. The client writes one [`RequestFrame`] on one
-//! line, and the daemon answers with one [`ResponseFrame`] on one line. A frame is at most
-//! [`MAX_FRAME_BYTES`] long, with its line break. Every frame names [`PROTOCOL_VERSION`] in `v`.
+//! A connection carries newline-ended JSON frames. The client writes one
+//! [`RequestFrame`](crate::local_api::RequestFrame) on one line, and the daemon answers with one
+//! [`ResponseFrame`](crate::local_api::ResponseFrame) on one line. A frame is at most
+//! [`MAX_FRAME_BYTES`](crate::local_api::MAX_FRAME_BYTES) long, with its line break. Every frame
+//! names [`PROTOCOL_VERSION`](crate::local_api::PROTOCOL_VERSION) in `v`.
 //!
-//! A request names a method and its parameters. [`Call`] is the typed form of both. A parameter
-//! object refuses a member that it does not declare. The peer never names its own identity or
-//! role: the daemon takes the user of the peer from the kernel.
+//! A request names a method and its parameters. [`Call`](crate::local_api::Call) is the typed form
+//! of both. A parameter object refuses a member that it does not declare. The peer never names its
+//! own identity or role: the daemon takes the user of the peer from the kernel.
 
 use crate::error::RuntimeError;
 use crate::ids::Id;
