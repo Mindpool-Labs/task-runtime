@@ -1,65 +1,109 @@
 # Task Runtime
 
-Task Runtime is a standalone runtime for governed agent task execution on hardware the operator
-controls. It makes the task the durable unit of authority and accountability: input, policy, grants,
-approvals, action attempts, receipts, cost, recovery state, and bounded evidence.
+**Task Runtime** is an open-source (Apache-2.0), local-first runtime written in Rust for **governed agent task execution** on hardware the operator controls. It makes the task the durable unit of authority and accountability—binding input, policy, scoped grants, exact human approvals, action attempts, receipts, integer budgets, recovery state, and verifiable evidence into one tamper-evident execution boundary.
 
-- **Local authority is final.** Every effect-bearing action passes one local check at a durable send
-  boundary: a current scoped grant, accepted policy, budget reservation, a compatible execution
-  profile, fresh admission evidence, a valid execution lease, and any required exact human approval.
-- **Credentials stay outside the guest.** A typed broker holds reusable action credentials. The
-  workspace that runs the agent has no direct privileged route.
-- **Unknown means stop.** An ambiguous external outcome blocks retry, compensation, and dependent
-  actions until an authoritative query or a named person records the outcome.
-- **Evidence states its limits.** An exported bundle proves contained integrity and observed
-  transitions under a trust snapshot supplied outside the bundle. It does not claim exactly-once
-  effects, completeness, business correctness, or compliance.
+- **Local authority is final.** Every effect-bearing action passes a single local check at a durable send boundary: an active scoped grant, accepted policy, integer budget reservation, a compatible execution profile, fresh admission evidence, a valid execution lease, and any required exact human approval.
+- **Credentials stay outside the guest.** A typed broker holds reusable action credentials on the host. The workspace running the agent has no direct privileged route.
+- **Unknown means stop.** An ambiguous external outcome halts retry, compensation, and dependent actions until an authoritative target query or a named human reconciler settles the state.
+- **Evidence states its limits.** Exported evidence bundles prove contained integrity and observed state transitions under an externally supplied trust snapshot. They do not over-claim exactly-once external effects, completeness, business correctness, or legal compliance.
 
-The runtime is useful through its local CLI and API with no hosted service, no call-home, and no
-network dependency. An optional external coordinator can propose work or relay decisions; it cannot
-widen local authority.
+Task Runtime runs completely locally through its CLI and Unix-socket API with **no hosted service, no call-home, and no mandatory network control plane**. An optional external coordinator may propose work or relay human decisions, but it can never widen local authority.
 
-## Status: incubation
+---
 
-This is a scaffold. There is no working runtime, no API, and no release. The crates below build and
-pass the quality gates, and each one gains its behavior with the task that owns it. Interfaces will
-change without notice.
+## Status: `v0.1.0`
 
-| Crate | Responsibility |
-| --- | --- |
-| `task-runtime-core` | Typed records, state machines, canonical bytes, budget arithmetic, profile logic, validation, and reason codes. No input or output. |
-| `task-runtime-store` | SQLite schema, transactions, claims, the dispatch marker, migrations, the evidence chain, and backup metadata. |
-| `task-runtime-adapters` | Bounded identity, policy, secrets, execution-profile, lifecycle, workspace, placement, inference, and typed action traits, with reference adapters. |
-| `task-runtime-runtime` | Authority evaluation, profile admission, budget control, broker orchestration, recovery, and evidence correlation. |
-| `task-runtime-daemon` | The Unix-socket API, operating-system peer authentication, configuration, and the single writer process. It also builds the local profile guard. |
-| `task-runtime-cli` | Operator, issuer, approver, reconciler, recovery, export, and status commands. |
-| `task-runtime-conformance` | The offline verifier, the fixture runner, the fake target and model endpoints, and the expected result codes. |
+`v0.1.0` is the initial public Apache-2.0 release. All seven workspace crates, binaries, JSON schemas, golden fixtures, and conformance gates build and pass CI (`rustfmt`, `clippy -D warnings`, `cargo test`, `cargo doc -D warnings`, and `cargo-deny` with zero ignored advisories).
 
-The offline verifier of an exported bundle is described in
-[docs/evidence-verifier.md](./docs/evidence-verifier.md).
+### Capabilities Available Today
 
-Versioned schemas and reproducible positive and negative inputs live under `schemas/` and
-`fixtures/`. The design documents that define these contracts are the authority for the
-implementation.
+- **Single-Writer Local Daemon & Lease Guard (`task-runtimed`, `task-runtime-guard`)**
+  - Serves a strict newline-delimited JSON API over a local Unix domain socket.
+  - Authenticates every caller using kernel peer credentials (`SO_PEERCRED`) mapped to explicit local roles—peers never self-assert identity or privilege.
+  - Persists all task, grant, approval, budget, dispatch-marker, and hash-chained evidence state in SQLite (`rusqlite`, bundled).
+  - Ships a standalone `task-runtime-guard` binary that enforces execution-lease stop bounds from persisted state even if the daemon exits.
+- **Operator & Governance CLI (`task-runtime`)**
+  - End-to-end command line for operators, grant issuers, human approvers, reconcilers, and auditors: task lifecycle, grant issuance, exact approval decisions, brokered action dispatch, reconciliation, execution-profile management, evidence export, status inspection, and offline backup/restore verification.
+- **Pure-Rust HTTP Transport, Typed Action Brokers & Enclave Workspace Adapter (`task-runtime-adapters`)**
+  - Outbound HTTP transport built on `rustls` (`ring` provider + OS native certificate store; no bundled MPL/CDLA root store).
+  - Typed `push_branch` and `open_pr` action adapters with display-safe approval bindings and authoritative target-status queries for single-send reconciliation.
+  - `EnclaveWorkspaceAdapter` consuming public microVM isolation and attestation contracts over the bounded host↔guest harness bridge protocol.
+- **Offline Evidence Verifier & Conformance Kit (`task-runtime-verify`, `task-runtime-conformance`)**
+  - Standalone offline verifier (`task-runtime-verify`) that validates Ed25519-signed evidence bundles against an external trust snapshot (`keys.toml`) with zero daemon or network dependency.
+  - Conformance runner (`task-runtime-conformance`) plus deterministic fake target and inference servers (`task-runtime-fake-target`, `task-runtime-fake-inference`) exercising golden fixtures and versioned JSON Schemas.
+- **Security & Supply-Chain Hygiene**
+  - `#![forbid(unsafe_code)]` in core crates, strict JSON decoding (rejecting unknown fields and non-canonical payloads), RFC 8785 JCS canonicalization, DCO (`Signed-off-by`) enforcement, and `cargo-deny` license/advisory verification.
 
-## Building
+---
+
+## Workspace Architecture
+
+Seven crates with one strict dependency direction—nothing below depends on anything above it:
+
+| Crate | Binaries | Responsibility |
+| --- | --- | --- |
+| `task-runtime-core` | — | Pure typed records, state machines, RFC 8785 JCS canonicalization, integer budget arithmetic, execution-profile logic, strict JSON validation, and stable reason codes. Zero I/O. |
+| `task-runtime-store` | — | SQLite schema, single-writer transactions, claims, durable dispatch markers, migrations, hash-chained evidence log, and backup metadata. |
+| `task-runtime-adapters` | — | Bounded identity, policy, secrets, execution-profile, lifecycle, workspace, placement, inference, and typed action traits, with reference `rustls` HTTP, `push_branch`/`open_pr`, and enclave workspace adapters. |
+| `task-runtime-runtime` | — | Authority evaluation, profile admission, integer budget reservation/settlement, broker orchestration, crash recovery, backup/restore, and evidence bundle export. |
+| `task-runtime-daemon` | `task-runtimed`, `task-runtime-guard` | Unix-socket JSON-lines server, `SO_PEERCRED` peer authentication, role mapping, single-writer daemon, and out-of-process lease-stop guard. |
+| `task-runtime-cli` | `task-runtime` | Operator, issuer, approver, reconciler, backup/restore, export, and status CLI. |
+| `task-runtime-conformance` | `task-runtime-verify`, `task-runtime-conformance`, `task-runtime-fake-target`, `task-runtime-fake-inference` | Offline evidence-bundle verifier, conformance fixture runner, and deterministic test servers. |
+
+---
+
+## Documentation & Contracts
+
+- **Evidence Bundles:** [docs/evidence-bundle.md](./docs/evidence-bundle.md) — bundle layout, manifest format, canonical hashing, and stated limits.
+- **Offline Verifier:** [docs/evidence-verifier.md](./docs/evidence-verifier.md) — verifying exported bundles with `task-runtime-verify` and external trust snapshots.
+- **Backup & Restore:** [docs/backup-and-restore.md](./docs/backup-and-restore.md) — offline backup verification and restore preparation.
+- **Lease Guard Program:** [docs/guard-program.md](./docs/guard-program.md) — how `task-runtime-guard` enforces lease stop bounds independently of the daemon.
+- **Harness Bridge Protocol:** [docs/harness-bridge-protocol.md](./docs/harness-bridge-protocol.md) — bounded host↔guest protocol for isolated agent workspaces.
+- **Reference Target Contract:** [docs/reference-target-contract.md](./docs/reference-target-contract.md) — contract for typed external targets and reconciliation queries.
+- **Versioned JSON Schemas (`schemas/`):**
+  - [schemas/evidence-bundle-manifest-v1.schema.json](./schemas/evidence-bundle-manifest-v1.schema.json)
+  - [schemas/verifier-report-v1.schema.json](./schemas/verifier-report-v1.schema.json)
+  - [schemas/conformance-report-v1.schema.json](./schemas/conformance-report-v1.schema.json)
+- **Golden Fixtures (`fixtures/`):** Reproducible positive and negative fixtures for canonicalization, trust snapshots, admission evidence, execution profiles, bundles, and workflows.
+
+---
+
+## Quick Start & Verification
+
+Requires Rust `1.98` or later (see [rust-toolchain.toml](./rust-toolchain.toml)).
 
 ```bash
+# Build all workspace crates and binaries
 cargo build --workspace
-./scripts/gate.sh       # format, lints, tests, docs, and the dependency and license check
+
+# Run the full quality gate (public boundary, rustfmt, clippy, tests, rustdoc, cargo-deny)
+./scripts/gate.sh
 ```
 
-Tests that bind a Unix socket are marked ignored and need a host that permits one:
+Run the offline evidence-bundle verifier against a golden fixture:
+
+```bash
+cargo run --bin task-runtime-verify -- \
+  --bundle fixtures/bundles/valid-minimal \
+  --trust fixtures/trust/keys.toml
+```
+
+Run the Unix-socket integration tests on a host that permits local sockets:
 
 ```bash
 TASK_RUNTIME_SOCKET_TESTS=1 cargo test --workspace -- --ignored socket_
 ```
 
-## License
+---
 
-Apache License, Version 2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). These terms govern
-every file under this directory. The terms of the enclosing repository do not apply here.
+## Roadmap
 
-## Contributing
+- **Optional External Coordinator Adapter (`v0.2`):** RFC 9421 Ed25519-signed outbound polling, current-authority preflight, pause/revocation cancellation, and offline hardware-backed FIDO2 decision verification for teams that want to connect local runtimes to an external governance console while keeping local authority final.
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and [DEPENDENCIES.md](./DEPENDENCIES.md).
+---
+
+## Security, License & Contributing
+
+- **License:** Apache License, Version 2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
+- **Security:** See [SECURITY.md](./SECURITY.md) for responsible disclosure.
+- **Contributing:** See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), and [DEPENDENCIES.md](./DEPENDENCIES.md). All commits require a Developer Certificate of Origin (`git commit -s`).
