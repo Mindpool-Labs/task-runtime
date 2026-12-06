@@ -16,7 +16,7 @@ use crate::instant::Instant;
 use crate::reason::ReasonCode;
 use crate::records::context_ref::TaskContextRef;
 use crate::records::grant::{BudgetValues, Delegation};
-use crate::records::task_run::TriggerKind;
+use crate::records::task_run::{ExternalRef, TriggerKind};
 use crate::strict_json::{self, StrictMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -274,6 +274,9 @@ pub struct TaskCreateParams {
     pub trigger_ref: String,
     /// The customer retention class of the task.
     pub retention_class: String,
+    /// Optional external references (such as a bound coordinator identifier).
+    #[serde(default)]
+    pub external_refs: Vec<ExternalRef>,
 }
 
 /// The parameters of `task.grant`: one authority grant for a task.

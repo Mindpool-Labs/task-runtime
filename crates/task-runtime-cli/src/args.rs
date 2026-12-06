@@ -205,6 +205,12 @@ pub enum TaskCommand {
         /// The customer retention class of the task.
         #[arg(long)]
         retention_class: String,
+        /// Optional external coordinator identifier to bind this task to.
+        #[arg(long)]
+        coordinator: Option<String>,
+        /// Optional external proposal reference (requires `--coordinator`).
+        #[arg(long, requires = "coordinator")]
+        proposal_ref: Option<String>,
     },
     /// Issues an authority grant, read from a JSON file of the `task.grant` parameters.
     Grant {

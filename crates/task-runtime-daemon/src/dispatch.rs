@@ -195,7 +195,7 @@ pub async fn handle(
                 trigger_kind: params.trigger_kind,
                 trigger_ref: params.trigger_ref,
                 retention_class: params.retention_class,
-                external_refs: Vec::new(),
+                external_refs: params.external_refs,
             };
             let task = runtime.create_task(principal, request).await?;
             to_json(&task)

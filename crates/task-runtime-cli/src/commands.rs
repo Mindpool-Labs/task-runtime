@@ -182,9 +182,19 @@ fn plan(command: Command) -> Result<Plan, Usage> {
                 trigger_kind,
                 trigger_ref,
                 retention_class,
+                coordinator,
+                proposal_ref,
             } => {
                 let context_refs = match context_refs {
                     Some(path) => read_json(&path)?,
+                    None => json!([]),
+                };
+                let external_refs = match coordinator {
+                    Some(coordinator_id) => json!([{
+                        "kind": "coordinator",
+                        "coordinator_id": coordinator_id,
+                        "proposal_ref": proposal_ref,
+                    }]),
                     None => json!([]),
                 };
                 Call(
@@ -199,6 +209,7 @@ fn plan(command: Command) -> Result<Plan, Usage> {
                         "trigger_kind": trigger_name(trigger_kind),
                         "trigger_ref": trigger_ref,
                         "retention_class": retention_class,
+                        "external_refs": external_refs,
                     }),
                 )
             }
