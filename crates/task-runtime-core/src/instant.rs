@@ -39,6 +39,11 @@ impl Instant {
         Self(self.0.saturating_add(Duration::seconds(bounded)))
     }
 
+    /// Returns the whole seconds since the Unix epoch, rounded down.
+    pub fn unix_seconds(self) -> i64 {
+        self.0.unix_timestamp()
+    }
+
     /// Returns the whole seconds until a later instant.
     pub fn seconds_until(self, later: Self) -> Option<u64> {
         if later < self {

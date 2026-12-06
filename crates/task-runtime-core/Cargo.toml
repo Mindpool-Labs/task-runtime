@@ -16,6 +16,7 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 ed25519-dalek = { workspace = true }
+ring = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

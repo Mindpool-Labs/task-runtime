@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::strict_json::{self, StrictMode};
 
+pub mod coordinator;
 pub mod http_transport;
 pub mod identity;
 pub mod inference_openai;

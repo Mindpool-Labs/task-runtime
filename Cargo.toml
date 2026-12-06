@@ -36,6 +36,7 @@ hex = "0.4.3"
 proptest = "1.11.0"
 rand = "0.10.2"
 rcgen = { version = "0.13.2" }
+ring = "0.17.14"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.4"

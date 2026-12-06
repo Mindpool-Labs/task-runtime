@@ -162,6 +162,7 @@ impl Fixtures {
             trigger_kind: TriggerKind::Person,
             trigger_ref: "person:operator-1".to_owned(),
             retention_class: "default".to_owned(),
+            external_refs: Vec::new(),
         }
     }
 

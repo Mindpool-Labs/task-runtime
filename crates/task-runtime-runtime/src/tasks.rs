@@ -21,7 +21,7 @@ use task_runtime_core::records::context_ref::TaskContextRef;
 use task_runtime_core::records::grant::{AuthorityGrant, BudgetValues, Delegation};
 use task_runtime_core::records::lease::DrainState;
 use task_runtime_core::records::policy::PolicyRecord;
-use task_runtime_core::records::task_run::{TaskRun, TriggerKind};
+use task_runtime_core::records::task_run::{ExternalRef, TaskRun, TriggerKind};
 use task_runtime_core::records::workflow::{workflow_digest, ChangeReviewInputV1};
 use task_runtime_core::roles::Role;
 use task_runtime_core::schema::SchemaVersion;
@@ -105,6 +105,9 @@ pub struct CreateTaskRequest {
     pub trigger_ref: String,
     /// The customer retention class of the task.
     pub retention_class: String,
+    /// The external correlations of the task. A reference that names a coordinator binds the task
+    /// to that coordinator, and only that coordinator can cancel or check it.
+    pub external_refs: Vec<ExternalRef>,
 }
 
 /// A request to issue an authority grant to a task.
@@ -353,7 +356,7 @@ impl Runtime {
             terminal_at: None,
             cancel_requested_at: None,
             cancel_requested_by: None,
-            external_refs: Vec::new(),
+            external_refs: request.external_refs.clone(),
         };
         let ready = TaskRun {
             state: TaskState::Ready,
@@ -591,11 +594,22 @@ impl Runtime {
         let person = self
             .authorize(principal, Role::Issuer, &task.org_id)
             .await?;
+        let actor = principal_actor(principal);
+        self.cancel_authorized(&actor, task, person)
+    }
+
+    /// Cancels a task whose caller the role map has already authorized. The actor names the
+    /// caller in the evidence, and the person names the subject that asked for the cancel.
+    pub(crate) fn cancel_authorized(
+        &self,
+        actor: &str,
+        task: TaskRun,
+        person: String,
+    ) -> Result<TaskRun, RuntimeError> {
         if task.state.is_terminal() || task.cancel_requested_at.is_some() {
             return Ok(task);
         }
         let now = self.time()?.instant;
-        let actor = principal_actor(principal);
         let open = match &task.active_action_id {
             None => None,
             Some(action_id) => Some(
@@ -606,20 +620,20 @@ impl Runtime {
             ),
         };
         let Some((attempt, version)) = open else {
-            return self.close_task(&actor, &task, person, now, None);
+            return self.close_task(actor, &task, person, now, None);
         };
         match attempt.state {
             ActionState::Proposed | ActionState::ApprovalPending => {
                 let mut closed = attempt.clone();
                 closed.state =
                     action_transition(attempt.state, &ActionEvent::Cancel).map_err(from_reason)?;
-                self.close_task(&actor, &task, person, now, Some((closed, version)))
+                self.close_task(actor, &task, person, now, Some((closed, version)))
             }
             ActionState::Ready | ActionState::IntentRecorded => {
-                self.cancel_before_dispatch(&actor, &task, person, now, &attempt, version)
+                self.cancel_before_dispatch(actor, &task, person, now, &attempt, version)
             }
             ActionState::Dispatching | ActionState::Acknowledged | ActionState::ReconcileNeeded => {
-                self.request_cancel(&actor, &task, person, now)
+                self.request_cancel(actor, &task, person, now)
             }
             _ => Err(error(
                 ReasonCode::InputAmbiguous,

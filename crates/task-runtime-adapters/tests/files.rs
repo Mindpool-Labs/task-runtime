@@ -447,3 +447,71 @@ fn a_placement_that_names_another_endpoint_or_an_empty_string_is_refused() {
         );
     }
 }
+
+#[test]
+fn the_coordinator_section_is_optional_and_strict() {
+    let text = fs::read_to_string(config_fixture("adapters.toml"))
+        .expect("the adapters fixture is readable");
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("adapters.toml");
+    let section = "\n[coordinator]\ncoordinator_id = \"coordinator-1\"\norigin = \"https://coordinator.example\"\nkeyid = \"request-key-1\"\ntimeout_ms = 5000\ncredential_ref = \"coordinator-request-key\"\n";
+
+    write_file(&path, &text);
+    let without = config::load(&path).expect("the fixture loads without a coordinator");
+    assert!(without.coordinator.is_none());
+
+    write_file(&path, &format!("{text}{section}"));
+    let loaded = config::load(&path).expect("the coordinator section loads");
+    let coordinator = loaded.coordinator.expect("the coordinator is configured");
+    assert_eq!(coordinator.config.coordinator_id, "coordinator-1");
+    assert_eq!(coordinator.config.keyid, "request-key-1");
+    assert_eq!(coordinator.config.timeout_ms, 5_000);
+    assert_eq!(coordinator.credential_ref, "coordinator-request-key");
+
+    for (from, to) in [
+        (
+            "coordinator_id = \"coordinator-1\"",
+            "coordinator_id = \"\"",
+        ),
+        (
+            "coordinator_id = \"coordinator-1\"",
+            "coordinator_id = \"co ordinator\"",
+        ),
+        (
+            "origin = \"https://coordinator.example\"",
+            "origin = \"http://coordinator.example\"",
+        ),
+        ("keyid = \"request-key-1\"", "keyid = \"bad key\""),
+        ("timeout_ms = 5000", "timeout_ms = 0"),
+        (
+            "credential_ref = \"coordinator-request-key\"",
+            "credential_ref = \"../key\"",
+        ),
+    ] {
+        write_file(&path, &format!("{text}{}", section.replace(from, to)));
+        assert_eq!(
+            config::load(&path).err(),
+            Some(ReasonCode::InputAmbiguous),
+            "{to} must be refused"
+        );
+    }
+
+    write_file(&path, &format!("{text}{}extra = 1\n", section));
+    assert_eq!(
+        config::load(&path).err(),
+        Some(ReasonCode::InputAmbiguous),
+        "an unknown key in the coordinator section is refused"
+    );
+
+    write_file(
+        &path,
+        &format!(
+            "{text}{}",
+            section.replace("coordinator_id = \"coordinator-1\"\n", "")
+        ),
+    );
+    assert!(
+        config::load(&path).is_err(),
+        "a coordinator section without an identifier is refused"
+    );
+}

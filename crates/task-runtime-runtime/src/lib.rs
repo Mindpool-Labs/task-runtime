@@ -14,6 +14,7 @@ pub mod backup;
 mod bridge;
 mod broker;
 pub mod config;
+pub mod coordinator;
 pub mod error;
 pub mod export;
 pub mod files;

@@ -159,3 +159,59 @@ fn an_input_file_past_the_frame_bound_is_refused() {
     assert!(ran.err.contains("larger than"), "{}", ran.err);
     assert!(ran.request.is_none(), "no request is sent");
 }
+
+#[test]
+fn the_coordinator_subcommands_send_their_methods() {
+    let answer = |id: &str| format!("{{\"v\":1,\"id\":\"{id}\",\"ok\":true,\"result\":{{}}}}\n");
+    for (list, method) in [
+        (&["coordinator", "status"][..], "coordinator.status"),
+        (&["coordinator", "poll"][..], "coordinator.poll"),
+        (
+            &["coordinator", "list-credentials"][..],
+            "coordinator.credentials.list",
+        ),
+        (
+            &[
+                "coordinator",
+                "withdraw-credential",
+                "--credential-id",
+                "cred-1",
+            ][..],
+            "coordinator.credentials.withdraw",
+        ),
+    ] {
+        let ran = cli_with(list, answer);
+        assert_eq!(ran.status, 0, "{}", ran.err);
+        let request: serde_json::Value =
+            serde_json::from_str(ran.request.as_deref().expect("a request").trim())
+                .expect("a JSON request");
+        assert_eq!(request["method"], method);
+    }
+    let ran = cli_with(
+        &[
+            "coordinator",
+            "accept-credential",
+            "--credential-id",
+            "cred-1",
+            "--identity-source",
+            "source-1",
+            "--person-subject",
+            "local:operator-1",
+            "--key-algorithm",
+            "es256",
+            "--public-key",
+            "AAAA",
+            "--rp-id",
+            "relying-party.example",
+            "--origin",
+            "https://relying-party.example",
+        ],
+        answer,
+    );
+    assert_eq!(ran.status, 0, "{}", ran.err);
+    let request: serde_json::Value =
+        serde_json::from_str(ran.request.as_deref().expect("a request").trim())
+            .expect("a JSON request");
+    assert_eq!(request["method"], "coordinator.credentials.accept");
+    assert_eq!(request["params"]["key_algorithm"], "es256");
+}

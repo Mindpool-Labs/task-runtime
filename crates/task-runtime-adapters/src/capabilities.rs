@@ -34,6 +34,8 @@ pub enum Capability {
     ActionDispatch,
     /// Queries the outcome of an earlier action at its target.
     TargetStatusQuery,
+    /// Exchanges signed requests with the optional external coordinator.
+    CoordinatorExchange,
 }
 
 /// The set of capabilities one adapter declares.

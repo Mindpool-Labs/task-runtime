@@ -11,9 +11,9 @@
 //! `evidence verify` exits with the status of the verifier report instead.
 
 use crate::args::{
-    ApprovalCommand, AuthorityCommand, BackupArgs, Cli, Command, EvidenceCommand, Outcome,
-    ProfileCommand, Provenance, ReconcileCommand, RestoreCommand, TaskCommand, TriggerKind,
-    VerifyArgs,
+    ApprovalCommand, AuthorityCommand, BackupArgs, Cli, Command, CoordinatorCommand,
+    EvidenceCommand, KeyAlgorithmArg, Outcome, ProfileCommand, Provenance, ReconcileCommand,
+    RestoreCommand, TaskCommand, TriggerKind, VerifyArgs,
 };
 use crate::client::{Client, ClientError};
 use serde_json::{json, Value};
@@ -108,6 +108,38 @@ fn plan(command: Command) -> Result<Plan, Usage> {
         Command::Health => Call("health", json!({})),
         Command::Status => Call("status", json!({})),
         Command::Recover => Call("recover", json!({})),
+        Command::Coordinator(command) => match command {
+            CoordinatorCommand::Status => Call("coordinator.status", json!({})),
+            CoordinatorCommand::Poll => Call("coordinator.poll", json!({})),
+            CoordinatorCommand::ListCredentials => Call("coordinator.credentials.list", json!({})),
+            CoordinatorCommand::AcceptCredential {
+                credential_id,
+                identity_source,
+                person_subject,
+                key_algorithm,
+                public_key,
+                rp_id,
+                origin,
+            } => Call(
+                "coordinator.credentials.accept",
+                json!({
+                    "credential_id": credential_id,
+                    "identity_source": identity_source,
+                    "person_subject": person_subject,
+                    "key_algorithm": match key_algorithm {
+                        KeyAlgorithmArg::Ed25519 => "ed25519",
+                        KeyAlgorithmArg::Es256 => "es256",
+                    },
+                    "public_key": public_key,
+                    "rp_id": rp_id,
+                    "origin": origin,
+                }),
+            ),
+            CoordinatorCommand::WithdrawCredential { credential_id } => Call(
+                "coordinator.credentials.withdraw",
+                json!({"credential_id": credential_id}),
+            ),
+        },
         Command::Profile(command) => match command {
             ProfileCommand::List => Call("profile.list", json!({})),
             ProfileCommand::Show(profile) => Call(

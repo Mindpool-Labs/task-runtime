@@ -11,6 +11,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         2,
         include_str!("../migrations/0002_evidence_object_index.sql"),
     ),
+    (3, include_str!("../migrations/0003_coordinator_state.sql")),
 ];
 
 /// Applies every migration newer than the database's `user_version`.

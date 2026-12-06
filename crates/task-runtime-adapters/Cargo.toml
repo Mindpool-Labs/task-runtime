@@ -22,6 +22,8 @@ zeroize = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 tokio-rustls = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

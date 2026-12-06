@@ -7,11 +7,13 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use task_runtime_core::base64;
 use task_runtime_core::budget::Settlement;
 use task_runtime_core::error::RuntimeError;
-use task_runtime_core::local_api::{Call, ProvenancePath, RecordedOutcome};
+use task_runtime_core::local_api::{Call, CredentialAlgorithm, ProvenancePath, RecordedOutcome};
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::state::action::ActionOutcome;
+use task_runtime_runtime::coordinator::CredentialAcceptance;
 use task_runtime_runtime::error::{error, from_reason};
 use task_runtime_runtime::export::{ExportOptions, RedactionClass};
 use task_runtime_runtime::inspect::{PeerView, PendingApproval, TaskInspection};
@@ -19,7 +21,7 @@ use task_runtime_runtime::profiles::{ProfileDetail, ProfileSummary, ProvenanceCh
 use task_runtime_runtime::recovery::RecoveryReport;
 use task_runtime_runtime::runtime::{Principal, Runtime};
 use task_runtime_runtime::tasks::{CreateTaskRequest, GrantRequest};
-use task_runtime_store::QuarantineRow;
+use task_runtime_store::{CredentialRecord, CredentialState, KeyAlgorithm, QuarantineRow};
 
 /// Converts a record to JSON. A record that does not convert is an ambiguous answer.
 fn to_json<T: Serialize>(value: &T) -> Result<Value, RuntimeError> {
@@ -193,6 +195,7 @@ pub async fn handle(
                 trigger_kind: params.trigger_kind,
                 trigger_ref: params.trigger_ref,
                 retention_class: params.retention_class,
+                external_refs: Vec::new(),
             };
             let task = runtime.create_task(principal, request).await?;
             to_json(&task)
@@ -378,5 +381,73 @@ pub async fn handle(
                 "recovery": recovery_json(&report.recovery),
             }))
         }
+        Call::CoordinatorStatus(_) => {
+            let status = runtime.coordinator()?.status(principal).await?;
+            Ok(json!({
+                "cursor": status.cursor,
+                "credentials": status.credentials,
+            }))
+        }
+        Call::CoordinatorPoll(_) => {
+            let report = runtime.coordinator()?.poll_once(principal).await?;
+            Ok(json!({
+                "cursor": report.cursor,
+                "imported": report.imported,
+                "applied": report.applied,
+                "rejected": report.rejected,
+                "poll_after_seconds": report.poll_after_seconds,
+            }))
+        }
+        Call::CoordinatorCredentialsList(_) => {
+            let list = runtime.coordinator()?.list_credentials(principal).await?;
+            let items: Vec<Value> = list.iter().map(credential_json).collect();
+            Ok(json!({ "credentials": items }))
+        }
+        Call::CoordinatorCredentialsAccept(params) => {
+            let public_key = base64::url_decode(&params.public_key).map_err(from_reason)?;
+            let acceptance = CredentialAcceptance {
+                credential_id: params.credential_id,
+                identity_source: params.identity_source,
+                person_subject: params.person_subject,
+                key_algorithm: match params.key_algorithm {
+                    CredentialAlgorithm::Ed25519 => KeyAlgorithm::Ed25519,
+                    CredentialAlgorithm::Es256 => KeyAlgorithm::Es256,
+                },
+                public_key,
+                rp_id: params.rp_id,
+                origin: params.origin,
+            };
+            let record = runtime
+                .coordinator()?
+                .accept_credential(principal, &acceptance)
+                .await?;
+            Ok(credential_json(&record))
+        }
+        Call::CoordinatorCredentialsWithdraw(params) => {
+            let record = runtime
+                .coordinator()?
+                .withdraw_credential(principal, &params.credential_id)
+                .await?;
+            Ok(credential_json(&record))
+        }
     }
+}
+
+/// The JSON form of one stored coordinator credential. The public key is not part of it.
+fn credential_json(record: &CredentialRecord) -> Value {
+    let state = match record.state {
+        CredentialState::Accepted => "accepted",
+        CredentialState::Withdrawn => "withdrawn",
+    };
+    json!({
+        "credential_id": record.credential_id,
+        "identity_source": record.identity_source,
+        "person_subject": record.person_subject,
+        "accepted_by_subject": record.accepted_by_subject,
+        "key_algorithm": record.key_algorithm.as_str(),
+        "sign_count": record.sign_count,
+        "state": state,
+        "accepted_at": record.accepted_at.to_string(),
+        "withdrawn_at": record.withdrawn_at.map(|at| at.to_string()),
+    })
 }

@@ -77,6 +77,10 @@ fn the_schema_holds_every_table() {
         "policies",
         "profiles",
         "quarantines",
+        "coordinator_credentials",
+        "coordinator_cursors",
+        "coordinator_imported_items",
+        "coordinator_projection_outbox",
         "receipts",
         "reservations",
         "restore_epochs",
@@ -87,7 +91,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -97,7 +101,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 3)
+        .pragma_update(None, "user_version", 4)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -121,9 +125,14 @@ fn a_busy_timeout_sqlite_cannot_hold_is_refused() {
     ));
 }
 
-/// Puts a new database back at the schema before the second migration.
+/// Puts a new database back at the schema before the second migration. The later coordinator
+/// objects go too, so the rewind leaves the first schema.
 const DROP_THE_SECOND_MIGRATION: &str = "DROP INDEX evidence_object; \
-     DROP INDEX approvals_by_task; DROP INDEX grants_by_task; DROP INDEX placements_by_task;";
+     DROP INDEX approvals_by_task; DROP INDEX grants_by_task; DROP INDEX placements_by_task; \
+     DROP INDEX coordinator_items_by_credential; \
+     DROP TABLE coordinator_projection_outbox; DROP TABLE coordinator_pending_cancellations; \
+     DROP TABLE coordinator_consumed_decisions; DROP TABLE coordinator_imported_items; \
+     DROP TABLE coordinator_cursors; DROP TABLE coordinator_credentials;";
 
 /// The names of the indexes of a table.
 fn indexes_of(path: &std::path::Path, table: &str) -> Vec<String> {
@@ -173,7 +182,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -191,7 +200,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -241,7 +250,11 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
             "DROP INDEX evidence_object; \
              DROP INDEX approvals_by_task; DROP INDEX grants_by_task; \
              DROP INDEX placements_by_task; \
-             DROP TRIGGER evidence_append_only_update; DROP TRIGGER evidence_append_only_delete;",
+             DROP TRIGGER evidence_append_only_update; DROP TRIGGER evidence_append_only_delete; \
+             DROP INDEX coordinator_items_by_credential; \
+             DROP TABLE coordinator_projection_outbox; DROP TABLE coordinator_pending_cancellations; \
+             DROP TABLE coordinator_consumed_decisions; DROP TABLE coordinator_imported_items; \
+             DROP TABLE coordinator_cursors; DROP TABLE coordinator_credentials;",
         )
         .unwrap();
     connection
@@ -260,7 +273,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)

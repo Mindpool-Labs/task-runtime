@@ -31,7 +31,7 @@ pub const MAX_FRAME_BYTES: usize = 1 << 20;
 pub const MAX_REQUEST_ID_BYTES: usize = 64;
 
 /// The name of every method, in the order of [`Call`].
-pub const METHODS: [&str; 28] = [
+pub const METHODS: [&str; 33] = [
     "health",
     "status",
     "profile.accept",
@@ -60,6 +60,11 @@ pub const METHODS: [&str; 28] = [
     "evidence.export",
     "backup",
     "restore.begin",
+    "coordinator.status",
+    "coordinator.poll",
+    "coordinator.credentials.list",
+    "coordinator.credentials.accept",
+    "coordinator.credentials.withdraw",
 ];
 
 fn empty_object() -> Value {
@@ -194,6 +199,44 @@ pub struct ProfileAcceptParams {
     pub provenance: ProvenancePath,
     /// The idempotency key of the request.
     pub idempotency_key: String,
+}
+
+/// The signature algorithm of a coordinator credential key, as the wire names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialAlgorithm {
+    /// Ed25519, with a 32-byte key.
+    Ed25519,
+    /// ES256, with a P-256 SEC1 point.
+    Es256,
+}
+
+/// The parameters of `coordinator.credentials.accept`. The key is URL-safe base64 without padding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorCredentialAcceptParams {
+    /// The credential identifier, as the authenticator reports it.
+    pub credential_id: String,
+    /// The identity source of the person.
+    pub identity_source: String,
+    /// The subject of the person that owns the credential.
+    pub person_subject: String,
+    /// The signature algorithm of the key.
+    pub key_algorithm: CredentialAlgorithm,
+    /// The public key, in URL-safe base64 without padding.
+    pub public_key: String,
+    /// The relying party identifier of the ceremony.
+    pub rp_id: String,
+    /// The origin of the ceremony.
+    pub origin: String,
+}
+
+/// The parameters of `coordinator.credentials.withdraw`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorCredentialWithdrawParams {
+    /// The credential identifier.
+    pub credential_id: String,
 }
 
 /// The parameters of `profile.withdraw`.
@@ -494,6 +537,21 @@ pub enum Call {
     /// Begins the restore that an offline restore prepared.
     #[serde(rename = "restore.begin")]
     RestoreBegin(Empty),
+    /// Returns the feed position and the credential count of the coordinator link.
+    #[serde(rename = "coordinator.status")]
+    CoordinatorStatus(Empty),
+    /// Reads the coordinator feed once.
+    #[serde(rename = "coordinator.poll")]
+    CoordinatorPoll(Empty),
+    /// Lists the stored coordinator credentials.
+    #[serde(rename = "coordinator.credentials.list")]
+    CoordinatorCredentialsList(Empty),
+    /// Accepts one coordinator credential.
+    #[serde(rename = "coordinator.credentials.accept")]
+    CoordinatorCredentialsAccept(CoordinatorCredentialAcceptParams),
+    /// Withdraws one coordinator credential.
+    #[serde(rename = "coordinator.credentials.withdraw")]
+    CoordinatorCredentialsWithdraw(CoordinatorCredentialWithdrawParams),
 }
 
 impl Call {

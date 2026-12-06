@@ -1,0 +1,1148 @@
+//! The optional coordinator, end to end: the signed client, an in-process coordinator, and the
+//! runtime. The coordinator is a transport that verifies each request signature with the core
+//! verifier, so the tests exercise the same signing path that a deployment uses.
+
+mod support;
+
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use support::{
+    at, coordinated, coordinator_ref, create_request, fixture, plain, principal, task_id, Fixture,
+    ISSUER,
+};
+use task_runtime_adapters::reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient};
+use task_runtime_adapters::transport::{
+    HttpMethod, HttpRequest, HttpResponse, HttpTransport, Origin, TransportError,
+};
+use task_runtime_core::base64::url_encode;
+use task_runtime_core::coordinator::{
+    statement_challenge, ApprovalRequestBody, ApprovalStatementV1, AuthorityQuery,
+    CoordinatorFeedItem, FeedItemType, GrantRequestBody, ProjectionEvent, StatementDecision,
+};
+use task_runtime_core::reason::ReasonCode;
+use task_runtime_core::records::task_run::TaskRun;
+use task_runtime_core::rfc9421::{verify, RequestParts, SignedFields};
+use task_runtime_core::state::TaskState;
+use task_runtime_runtime::coordinator::{CredentialAcceptance, Preflight};
+use task_runtime_store::{
+    CancelCause, CredentialState, ImportedItem, ImportedOutcome, KeyAlgorithm,
+};
+
+const NOW: i64 = 1_700_000_000;
+const SEED: [u8; 32] = [11u8; 32];
+const CREDENTIAL_SEED: u8 = 21;
+const ORIGIN: &str = "https://relying-party.example";
+const RP: &str = "relying-party.example";
+const TENANT: &str = "org_00000000000000000000000000000001";
+const ACCEPTOR: u32 = 1009;
+const CONSOLE: u32 = 1008;
+const COORDINATOR_ADAPTER: u32 = 1010;
+
+/// An in-process coordinator. It verifies the signature of each request, and it answers from the
+/// feed, the authority script, and the projection switch that a test sets.
+struct FakeCoordinator {
+    key: VerifyingKey,
+    feed: Mutex<Vec<CoordinatorFeedItem>>,
+    authority: Mutex<VecDeque<Result<Value, (u16, String)>>>,
+    projections: Mutex<Vec<usize>>,
+    refuse_projections: Mutex<bool>,
+    poll_error: Mutex<Option<(u16, String)>>,
+    writes: Mutex<Vec<String>>,
+    replay_from_start: Mutex<bool>,
+}
+
+impl FakeCoordinator {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            key: SigningKey::from_bytes(&SEED).verifying_key(),
+            feed: Mutex::new(Vec::new()),
+            authority: Mutex::new(VecDeque::new()),
+            projections: Mutex::new(Vec::new()),
+            refuse_projections: Mutex::new(false),
+            poll_error: Mutex::new(None),
+            writes: Mutex::new(Vec::new()),
+            replay_from_start: Mutex::new(false),
+        })
+    }
+
+    fn push_item(&self, item: CoordinatorFeedItem) {
+        self.feed.lock().unwrap().push(item);
+    }
+
+    fn answer_authority(&self, answer: Result<Value, (u16, String)>) {
+        self.authority.lock().unwrap().push_back(answer);
+    }
+
+    /// Makes every poll serve the whole feed, including items at or below the cursor.
+    fn replay_from_start(&self) {
+        *self.replay_from_start.lock().unwrap() = true;
+    }
+}
+
+fn envelope(status: u16, body: Value) -> Result<HttpResponse, TransportError> {
+    Ok(HttpResponse {
+        status,
+        body: serde_json::to_vec(&body).unwrap(),
+    })
+}
+
+fn header(request: &HttpRequest, name: &str) -> String {
+    request
+        .headers()
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+fn query_value(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{name}=")).map(str::to_owned))
+}
+
+#[async_trait]
+impl HttpTransport for FakeCoordinator {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let target = request.path().to_owned();
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path.to_owned(), Some(query.to_owned())),
+            None => (target.clone(), None),
+        };
+        let method = match request.method() {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+        };
+        let body = request.body().unwrap_or(&[]);
+        let fields = SignedFields {
+            content_digest: header(&request, "Content-Digest"),
+            signature_input: header(&request, "Signature-Input"),
+            signature: header(&request, "Signature"),
+        };
+        let parts = RequestParts {
+            method,
+            authority: request.origin().host(),
+            path: &path,
+            query: query.as_deref(),
+            body,
+        };
+        if verify(&self.key, &parts, &fields, NOW + 5).is_err() {
+            return envelope(
+                401,
+                json!({"ok": false, "error": {"code": "SIGNATURE_INVALID", "retryable": false}, "meta": {}}),
+            );
+        }
+        match (method, path.as_str()) {
+            ("GET", "/v1/coordination/items") => {
+                if let Some((status, code)) = self.poll_error.lock().unwrap().clone() {
+                    return envelope(
+                        status,
+                        json!({"ok": false, "error": {"code": code, "retryable": false}, "meta": {}}),
+                    );
+                }
+                let after: u64 = query_value(query.as_deref().unwrap_or(""), "after")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let replay = *self.replay_from_start.lock().unwrap();
+                let feed = self.feed.lock().unwrap();
+                let items: Vec<&CoordinatorFeedItem> = feed
+                    .iter()
+                    .filter(|item| replay || item.feed_seq > after)
+                    .take(50)
+                    .collect();
+                let last_seq = feed.iter().map(|item| item.feed_seq).max().unwrap_or(0);
+                envelope(
+                    200,
+                    json!({"ok": true, "data": {"items": items, "last_seq": last_seq, "poll_after_seconds": 5}, "meta": {}}),
+                )
+            }
+            ("POST", "/v1/coordination/current-authority") => {
+                let answer = self
+                    .authority
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(json!({"decision": "allow", "retryable": false, "reason_code": "OK", "valid_until": null})));
+                match answer {
+                    Ok(data) => envelope(200, json!({"ok": true, "data": data, "meta": {}})),
+                    Err((status, code)) => envelope(
+                        status,
+                        json!({"ok": false, "error": {"code": code, "retryable": false}, "meta": {}}),
+                    ),
+                }
+            }
+            ("POST", "/v1/coordination/projections") => {
+                if *self.refuse_projections.lock().unwrap() {
+                    return envelope(
+                        503,
+                        json!({"ok": false, "error": {"code": "SERVICE_UNAVAILABLE", "retryable": true}, "meta": {}}),
+                    );
+                }
+                let batch: Value = serde_json::from_slice(body).unwrap();
+                let count = batch["events"].as_array().map_or(0, Vec::len);
+                self.projections.lock().unwrap().push(count);
+                envelope(200, json!({"ok": true, "data": {}, "meta": {}}))
+            }
+            ("POST", _) => {
+                self.writes.lock().unwrap().push(path.clone());
+                envelope(200, json!({"ok": true, "data": {}, "meta": {}}))
+            }
+            _ => envelope(
+                404,
+                json!({"ok": false, "error": {"code": "COORDINATOR_REFUSED", "retryable": false}, "meta": {}}),
+            ),
+        }
+    }
+}
+
+fn item(
+    feed_seq: u64,
+    item_id: &str,
+    kind: FeedItemType,
+    unit: &str,
+    payload: Value,
+) -> CoordinatorFeedItem {
+    CoordinatorFeedItem {
+        feed_seq,
+        item_id: item_id.to_owned(),
+        item_type: kind,
+        unit_id: unit.to_owned(),
+        payload,
+        created_at: 1_700_000_000,
+    }
+}
+
+/// Attaches a coordinator client that talks to the fake, and extends the role map with the
+/// coordinator and credential administrator roles.
+fn attach(fx: &Fixture, fake: &Arc<FakeCoordinator>) {
+    let config = CoordinatorConfig {
+        coordinator_id: "coordinator-1".to_owned(),
+        origin: Origin::parse("https://coordinator.example").unwrap(),
+        keyid: "request-key-1".to_owned(),
+        timeout_ms: 5_000,
+    };
+    let transport: Arc<dyn HttpTransport> = Arc::clone(fake) as Arc<dyn HttpTransport>;
+    let client = HttpCoordinatorClient::new(config, &SEED, Some(transport))
+        .unwrap()
+        .with_clock(Arc::new(|| NOW));
+    fx.h.runtime.attach_coordinator(Arc::new(client)).unwrap();
+    let base = std::fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+    let extra = format!(
+        "\n[[entries]]\nuid = {CONSOLE}\nroles = [\"credential_administrator\"]\nperson_subject = \"local:operator-8\"\norg_ids = [\"{TENANT}\"]\n\
+         \n[[entries]]\nuid = {ACCEPTOR}\nroles = [\"credential_administrator\"]\nperson_subject = \"local:operator-9\"\norg_ids = [\"{TENANT}\"]\n\
+         \n[[entries]]\nuid = {COORDINATOR_ADAPTER}\nroles = [\"coordinator_adapter\"]\nperson_subject = \"local:operator-10\"\norg_ids = [\"{TENANT}\"]\n"
+    );
+    fx.h.write_role_map(&format!("{base}{extra}"));
+}
+
+/// Builds an approval item whose assertion is signed by the test credential.
+fn signed_approval(
+    feed_seq: u64,
+    unit: &str,
+    approval: &str,
+    counter: u32,
+    flip: bool,
+) -> CoordinatorFeedItem {
+    let statement = ApprovalStatementV1 {
+        statement_kind: "ApprovalStatementV1",
+        tenant_id: TENANT.to_owned(),
+        unit_id: unit.to_owned(),
+        approval_id: approval.to_owned(),
+        decision: StatementDecision::Approve,
+        expected_core_digest: "sha-256:digest".to_owned(),
+    };
+    let challenge = statement_challenge(&statement).unwrap();
+    let client = format!(
+        "{{\"type\":\"webauthn.get\",\"challenge\":\"{challenge}\",\"origin\":\"{ORIGIN}\"}}"
+    )
+    .into_bytes();
+    let mut authenticator = Sha256::digest(RP.as_bytes()).to_vec();
+    authenticator.push(0x05);
+    authenticator.extend_from_slice(&counter.to_be_bytes());
+    let mut signed = authenticator.clone();
+    signed.extend_from_slice(&Sha256::digest(&client));
+    let mut signature = SigningKey::from_bytes(&[CREDENTIAL_SEED; 32])
+        .sign(&signed)
+        .to_bytes();
+    if flip {
+        signature[0] ^= 1;
+    }
+    item(
+        feed_seq,
+        &format!("item-{feed_seq}"),
+        FeedItemType::ApprovalDecision,
+        unit,
+        json!({
+            "tenant_id": TENANT,
+            "approval_id": approval,
+            "decision": "approve",
+            "expected_core_digest": "sha-256:digest",
+            "credential_id": "cred-1",
+            "assertion": {
+                "client_data_json": url_encode(&client),
+                "authenticator_data": url_encode(&authenticator),
+                "signature": url_encode(&signature),
+            },
+        }),
+    )
+}
+
+fn credential_key() -> Vec<u8> {
+    SigningKey::from_bytes(&[CREDENTIAL_SEED; 32])
+        .verifying_key()
+        .as_bytes()
+        .to_vec()
+}
+
+fn acceptance(person: &str) -> CredentialAcceptance {
+    CredentialAcceptance {
+        credential_id: "cred-1".to_owned(),
+        identity_source: "identity-source-1".to_owned(),
+        person_subject: person.to_owned(),
+        key_algorithm: KeyAlgorithm::Ed25519,
+        public_key: credential_key(),
+        rp_id: RP.to_owned(),
+        origin: ORIGIN.to_owned(),
+    }
+}
+
+fn state_of(fixture: &Fixture, n: u32) -> TaskState {
+    fixture
+        .h
+        .admin
+        .read(|tx| tx.get_task(&task_id(n)))
+        .unwrap()
+        .expect("the task is stored")
+        .state
+}
+
+fn reason_of(error: task_runtime_core::error::RuntimeError) -> ReasonCode {
+    error.reason_code
+}
+
+#[tokio::test]
+async fn a_poll_reads_the_feed_once_and_advances_the_cursor() {
+    let fx = plain(301).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    fake.push_item(item(
+        1,
+        "item-1",
+        FeedItemType::PolicyRevision,
+        "unit-other",
+        json!({}),
+    ));
+    fake.push_item(item(
+        2,
+        "item-2",
+        FeedItemType::CancelRequest,
+        "unit-other",
+        json!({}),
+    ));
+    let service = fx.h.runtime.coordinator().unwrap();
+    let first = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((first.cursor, first.imported, first.applied), (2, 2, 1));
+    let second = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((second.cursor, second.imported), (2, 0));
+    let status = service.status(&principal(1002)).await.unwrap();
+    assert_eq!(status.cursor, 2);
+}
+
+#[tokio::test]
+async fn a_feed_gap_stops_the_poll_and_keeps_the_cursor_at_the_last_read_item() {
+    let fx = plain(302).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    fake.push_item(item(
+        1,
+        "item-1",
+        FeedItemType::PolicyRevision,
+        "unit-other",
+        json!({}),
+    ));
+    fake.push_item(item(
+        3,
+        "item-3",
+        FeedItemType::PolicyRevision,
+        "unit-other",
+        json!({}),
+    ));
+    let service = fx.h.runtime.coordinator().unwrap();
+    let refused = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::CoordinatorUnavailable);
+    assert_eq!(service.status(&principal(1002)).await.unwrap().cursor, 1);
+}
+
+#[tokio::test]
+async fn a_cancel_request_cancels_the_running_task_it_names() {
+    let n = 303;
+    let fx = coordinated(n, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    fake.push_item(item(
+        1,
+        "item-1",
+        FeedItemType::CancelRequest,
+        task_id(n).as_str(),
+        json!({}),
+    ));
+    fx.h.runtime
+        .coordinator()
+        .unwrap()
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&fx, n), TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn an_asserted_item_verifies_and_a_forged_one_is_recorded_as_rejected() {
+    let fx = plain(304).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    created_task(&fx, 404, vec![coordinator_ref("coordinator-1")]).await;
+    let unit = task_id(404);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    fake.push_item(signed_approval(1, unit.as_str(), "appr-1", 1, false));
+    fake.push_item(signed_approval(2, unit.as_str(), "appr-2", 2, true));
+    let report = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((report.applied, report.rejected), (1, 1));
+    let stored = service.list_credentials(&principal(CONSOLE)).await.unwrap();
+    assert_eq!(stored[0].sign_count, 1);
+    assert_eq!(stored[0].state, CredentialState::Accepted);
+}
+
+#[tokio::test]
+async fn a_withdrawn_credential_cancels_the_task_whose_authority_it_backed() {
+    let n = 305;
+    let fx = coordinated(n, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    fake.push_item(signed_approval(1, task_id(n).as_str(), "appr-1", 1, false));
+    service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&fx, n), TaskState::Running);
+    let withdrawn = service
+        .withdraw_credential(&principal(CONSOLE), "cred-1")
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.state, CredentialState::Withdrawn);
+    assert_eq!(state_of(&fx, n), TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_credential_that_its_own_person_accepts_is_refused() {
+    let fx = plain(306).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    let refused = service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-9"))
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::CredentialUnaccepted);
+    assert!(service
+        .list_credentials(&principal(CONSOLE))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_credential_administrator_only_role_cannot_poll_the_feed() {
+    let fx = plain(307).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let refused =
+        fx.h.runtime
+            .coordinator()
+            .unwrap()
+            .poll_once(&principal(CONSOLE))
+            .await
+            .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::AuthRoleDenied);
+}
+
+#[tokio::test]
+async fn the_preflight_allows_pauses_and_cancels_by_the_coordinator_answer() {
+    let allowed = coordinated(308, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&allowed, &fake);
+    let query = AuthorityQuery {
+        unit_id: task_id(308).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    let service = allowed.h.runtime.coordinator().unwrap();
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(308), &query)
+            .await
+            .unwrap(),
+        Preflight::Allowed
+    );
+    assert_eq!(state_of(&allowed, 308), TaskState::Running);
+
+    let paused = coordinated(309, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&paused, &fake);
+    fake.answer_authority(Ok(
+        json!({"decision": "deny", "retryable": true, "reason_code": "LATER", "valid_until": null}),
+    ));
+    let query = AuthorityQuery {
+        unit_id: task_id(309).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    let service = paused.h.runtime.coordinator().unwrap();
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(309), &query)
+            .await
+            .unwrap(),
+        Preflight::Paused(ReasonCode::CoordinatorUnavailable)
+    );
+    assert_eq!(state_of(&paused, 309), TaskState::PausedDependency);
+
+    let cancelled = coordinated(310, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&cancelled, &fake);
+    fake.answer_authority(Ok(
+        json!({"decision": "deny", "retryable": false, "reason_code": "NO", "valid_until": null}),
+    ));
+    let query = AuthorityQuery {
+        unit_id: task_id(310).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    let service = cancelled.h.runtime.coordinator().unwrap();
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(310), &query)
+            .await
+            .unwrap(),
+        Preflight::Cancelled(ReasonCode::CoordinatorDenied)
+    );
+    assert_eq!(state_of(&cancelled, 310), TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn an_authentication_rejection_pauses_and_a_refused_tenant_cancels() {
+    let fx = coordinated(311, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    fake.answer_authority(Err((401, "SIGNATURE_INVALID".to_owned())));
+    let query = AuthorityQuery {
+        unit_id: task_id(311).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    let service = fx.h.runtime.coordinator().unwrap();
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(311), &query)
+            .await
+            .unwrap(),
+        Preflight::Paused(ReasonCode::CoordinatorAuthRejected)
+    );
+    assert_eq!(state_of(&fx, 311), TaskState::PausedDependency);
+
+    let other = coordinated(312, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&other, &fake);
+    fake.answer_authority(Err((403, "TENANT_CLOSED".to_owned())));
+    let service = other.h.runtime.coordinator().unwrap();
+    let query = AuthorityQuery {
+        unit_id: task_id(312).as_str().to_owned(),
+        ..query
+    };
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(312), &query)
+            .await
+            .unwrap(),
+        Preflight::Cancelled(ReasonCode::CoordinatorRefused)
+    );
+    assert_eq!(state_of(&other, 312), TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn projections_are_sent_in_a_batch_and_a_refused_batch_stays_queued() {
+    let fx = plain(313).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    for index in 0..3 {
+        service
+            .queue_projection(&ProjectionEvent {
+                event_id: format!("event-{index}"),
+                unit_id: task_id(313).as_str().to_owned(),
+                event_type: "task.observed".to_owned(),
+                summary: "observed".to_owned(),
+                action_id: None,
+                reconciliation_state: None,
+                content_digest: None,
+                recorded_at: 1_700_000_000,
+                metadata: None,
+            })
+            .unwrap();
+    }
+    *fake.refuse_projections.lock().unwrap() = true;
+    assert!(service
+        .flush_projections(&principal(COORDINATOR_ADAPTER))
+        .await
+        .is_err());
+    *fake.refuse_projections.lock().unwrap() = false;
+    assert_eq!(
+        service
+            .flush_projections(&principal(COORDINATOR_ADAPTER))
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        service
+            .flush_projections(&principal(COORDINATOR_ADAPTER))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(*fake.projections.lock().unwrap(), vec![3]);
+}
+
+#[tokio::test]
+async fn a_runtime_without_an_attached_client_reports_the_dependency_unavailable() {
+    let fx = plain(314).await;
+    let refused =
+        fx.h.runtime
+            .coordinator()
+            .err()
+            .expect("no client is attached");
+    assert_eq!(reason_of(refused), ReasonCode::DependencyUnavailable);
+}
+
+/// Creates one task that is not started, with the given external references.
+async fn created_task(
+    fx: &Fixture,
+    n: u32,
+    refs: Vec<task_runtime_core::records::task_run::ExternalRef>,
+) -> TaskRun {
+    let mut request = create_request(n);
+    request.external_refs = refs;
+    fx.h.runtime
+        .create_task(&principal(ISSUER), request)
+        .await
+        .expect("the task is created")
+}
+
+fn cancel_item(feed_seq: u64, unit: &str) -> CoordinatorFeedItem {
+    item(
+        feed_seq,
+        &format!("cancel-{feed_seq}"),
+        FeedItemType::CancelRequest,
+        unit,
+        json!({}),
+    )
+}
+
+#[tokio::test]
+async fn a_cancel_request_touches_only_the_task_of_its_own_coordinator() {
+    let fx = plain(315).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    created_task(&fx, 316, vec![coordinator_ref("coordinator-1")]).await;
+    created_task(&fx, 317, vec![coordinator_ref("coordinator-2")]).await;
+    fake.push_item(cancel_item(1, task_id(315).as_str()));
+    fake.push_item(cancel_item(2, task_id(317).as_str()));
+    fake.push_item(cancel_item(3, task_id(316).as_str()));
+    let report =
+        fx.h.runtime
+            .coordinator()
+            .unwrap()
+            .poll_once(&principal(COORDINATOR_ADAPTER))
+            .await
+            .unwrap();
+    assert_eq!((report.applied, report.rejected), (1, 2));
+    assert_eq!(
+        state_of(&fx, 315),
+        TaskState::Running,
+        "a local task is not cancelled"
+    );
+    assert_eq!(
+        state_of(&fx, 317),
+        TaskState::Ready,
+        "another coordinator's task is not cancelled"
+    );
+    assert_eq!(state_of(&fx, 316), TaskState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_refused_coordinator_cancels_only_its_own_open_tasks() {
+    let fx = plain(318).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    created_task(&fx, 319, vec![coordinator_ref("coordinator-1")]).await;
+    created_task(&fx, 320, vec![coordinator_ref("coordinator-2")]).await;
+    *fake.poll_error.lock().unwrap() = Some((403, "TENANT_CLOSED".to_owned()));
+    let refused =
+        fx.h.runtime
+            .coordinator()
+            .unwrap()
+            .poll_once(&principal(COORDINATOR_ADAPTER))
+            .await
+            .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::CoordinatorRefused);
+    assert_eq!(state_of(&fx, 319), TaskState::Cancelled);
+    assert_eq!(state_of(&fx, 320), TaskState::Ready);
+    assert_eq!(state_of(&fx, 318), TaskState::Running);
+}
+
+#[tokio::test]
+async fn an_unknown_error_pauses_and_cancels_nothing() {
+    let n = 321;
+    let fx = coordinated(n, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    *fake.poll_error.lock().unwrap() = Some((400, "SOMETHING_NEW".to_owned()));
+    let refused = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::CoordinatorUnavailable);
+    assert_eq!(state_of(&fx, n), TaskState::Running);
+
+    fake.answer_authority(Err((400, "SOMETHING_NEW".to_owned())));
+    let query = AuthorityQuery {
+        unit_id: task_id(n).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(n), &query)
+            .await
+            .unwrap(),
+        Preflight::Paused(ReasonCode::CoordinatorUnavailable)
+    );
+    assert_eq!(state_of(&fx, n), TaskState::PausedDependency);
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_crashed_before_its_cancel_is_drained_by_the_next_poll() {
+    let n = 322;
+    let fx = coordinated(n, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    fake.push_item(signed_approval(1, task_id(n).as_str(), "appr-1", 1, false));
+    service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&fx, n), TaskState::Running);
+
+    // The withdrawal and its pending cancellation commit together, and the process stops before
+    // the cancellation runs.
+    let now = at("2026-12-06T10:00:00.000+00:00");
+    fx.h.admin
+        .immediate(|tx| {
+            tx.withdraw_coordinator_credential("cred-1", now)?;
+            tx.enqueue_pending_cancellation(
+                "coordinator-1",
+                &task_id(n),
+                CancelCause::CredentialWithdrawn,
+                "person:operator-9",
+                now,
+            )
+        })
+        .unwrap();
+    assert_eq!(state_of(&fx, n), TaskState::Running);
+
+    service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!(state_of(&fx, n), TaskState::Cancelled);
+    assert!(fx
+        .h
+        .admin
+        .read(|tx| tx.pending_cancellations())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_withdrawn_credential_takes_no_zero_counter_statement() {
+    let fx = plain(323).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    service
+        .withdraw_credential(&principal(CONSOLE), "cred-1")
+        .await
+        .unwrap();
+    fake.push_item(signed_approval(1, "unit-other", "appr-1", 0, false));
+    let report = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((report.applied, report.rejected), (0, 1));
+}
+
+#[tokio::test]
+async fn a_zero_counter_statement_cannot_be_replayed_under_a_fresh_item() {
+    let fx = plain(324).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    created_task(&fx, 424, vec![coordinator_ref("coordinator-1")]).await;
+    let unit = task_id(424);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    let first = signed_approval(1, unit.as_str(), "appr-1", 0, false);
+    let replay = CoordinatorFeedItem {
+        feed_seq: 2,
+        item_id: "item-replay".to_owned(),
+        ..first.clone()
+    };
+    fake.push_item(first);
+    fake.push_item(replay);
+    let report = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((report.applied, report.rejected), (1, 1));
+    let stored = service.list_credentials(&principal(CONSOLE)).await.unwrap();
+    assert_eq!(stored[0].sign_count, 0);
+}
+
+#[tokio::test]
+async fn an_unsigned_decision_is_recorded_as_rejected() {
+    let fx = plain(325).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    fake.push_item(item(
+        1,
+        "item-1",
+        FeedItemType::ApprovalDecision,
+        "unit-other",
+        json!({"tenant_id": TENANT, "approval_id": "appr-1", "decision": "approve", "expected_core_digest": "sha-256:digest", "credential_id": "cred-1"}),
+    ));
+    fake.push_item(item(
+        2,
+        "item-2",
+        FeedItemType::GrantDecision,
+        "unit-other",
+        json!({"tenant_id": TENANT, "grant_request_id": "grant-1", "decision": "approve", "valid_until": null, "credential_id": "cred-1"}),
+    ));
+    let report =
+        fx.h.runtime
+            .coordinator()
+            .unwrap()
+            .poll_once(&principal(COORDINATOR_ADAPTER))
+            .await
+            .unwrap();
+    assert_eq!((report.applied, report.rejected), (0, 2));
+}
+
+#[tokio::test]
+async fn an_expired_allow_pauses_the_task_instead_of_allowing_it() {
+    let n = 326;
+    let fx = coordinated(n, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    let query = AuthorityQuery {
+        unit_id: task_id(n).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    fake.answer_authority(Ok(
+        json!({"decision": "allow", "retryable": false, "reason_code": "OK", "valid_until": 1}),
+    ));
+    assert_eq!(
+        service
+            .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(n), &query)
+            .await
+            .unwrap(),
+        Preflight::Paused(ReasonCode::CoordinatorUnavailable)
+    );
+    assert_eq!(state_of(&fx, n), TaskState::PausedDependency);
+}
+
+#[tokio::test]
+async fn a_preflight_refuses_a_task_of_another_coordinator_and_a_foreign_unit() {
+    let local = plain(327).await;
+    let fake = FakeCoordinator::new();
+    attach(&local, &fake);
+    let query = AuthorityQuery {
+        unit_id: task_id(327).as_str().to_owned(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    let refused = local
+        .h
+        .runtime
+        .coordinator()
+        .unwrap()
+        .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(327), &query)
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::CoordinatorDenied);
+    assert_eq!(state_of(&local, 327), TaskState::Running);
+
+    let owned = coordinated(328, "coordinator-1").await;
+    attach(&owned, &fake);
+    let foreign = AuthorityQuery {
+        unit_id: "unit-other".to_owned(),
+        ..query
+    };
+    let refused = owned
+        .h
+        .runtime
+        .coordinator()
+        .unwrap()
+        .preflight_authority(&principal(COORDINATOR_ADAPTER), &task_id(328), &foreign)
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(refused), ReasonCode::InputAmbiguous);
+}
+
+#[tokio::test]
+async fn requests_are_submitted_only_for_a_task_of_this_coordinator() {
+    let n = 329;
+    let fx = coordinated(n, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .submit_approval_request(
+            &principal(COORDINATOR_ADAPTER),
+            &ApprovalRequestBody {
+                approval_id: "appr-9".to_owned(),
+                unit_id: task_id(n).as_str().to_owned(),
+                core_digest: "sha-256:digest".to_owned(),
+                action_summary: "merge one change".to_owned(),
+                idempotency_key: "key-9".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .submit_grant_request(
+            &principal(COORDINATOR_ADAPTER),
+            &GrantRequestBody {
+                grant_request_id: "grant-9".to_owned(),
+                unit_id: task_id(n).as_str().to_owned(),
+                scope_summary: "read one file".to_owned(),
+                requested_ttl_seconds: 600,
+                idempotency_key: "key-10".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let foreign = service
+        .submit_grant_request(
+            &principal(COORDINATOR_ADAPTER),
+            &GrantRequestBody {
+                grant_request_id: "grant-10".to_owned(),
+                unit_id: "unit-other".to_owned(),
+                scope_summary: "read one file".to_owned(),
+                requested_ttl_seconds: 600,
+                idempotency_key: "key-11".to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(foreign), ReasonCode::CoordinatorDenied);
+    assert_eq!(
+        *fake.writes.lock().unwrap(),
+        vec![
+            "/v1/coordination/approval-requests".to_owned(),
+            "/v1/coordination/grant-requests".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_replay_below_the_cursor_needs_an_exact_stored_record() {
+    let fx = plain(326).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    fake.push_item(item(
+        1,
+        "item-1",
+        FeedItemType::PolicyRevision,
+        "unit-other",
+        json!({}),
+    ));
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    fake.replay_from_start();
+    let replay = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((replay.cursor, replay.imported), (1, 0));
+
+    // The cursor moves past item two without a stored record of it.
+    let now = at("2026-12-06T10:00:00.000+00:00");
+    fx.h.admin
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", 2, now))
+        .unwrap();
+    fake.push_item(item(
+        2,
+        "item-2",
+        FeedItemType::PolicyRevision,
+        "unit-other",
+        json!({}),
+    ));
+    let missing = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap_err();
+    assert_eq!(reason_of(missing), ReasonCode::IdempotencyConflict);
+    let status = service.status(&principal(1002)).await.unwrap();
+    assert_eq!(status.cursor, 2);
+}
+
+#[tokio::test]
+async fn a_decision_for_a_task_of_another_coordinator_or_none_is_denied() {
+    let fx = plain(327).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    created_task(&fx, 328, vec![coordinator_ref("coordinator-2")]).await;
+    created_task(&fx, 329, Vec::new()).await;
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    fake.push_item(signed_approval(
+        1,
+        task_id(328).as_str(),
+        "appr-1",
+        1,
+        false,
+    ));
+    fake.push_item(signed_approval(
+        2,
+        task_id(329).as_str(),
+        "appr-2",
+        2,
+        false,
+    ));
+    let report = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((report.applied, report.rejected), (0, 2));
+    let first =
+        fx.h.admin
+            .read(|tx| tx.find_imported_item("coordinator-1", "item-1"))
+            .unwrap()
+            .expect("the refused item is recorded");
+    assert_eq!(
+        first.reason_code.as_deref(),
+        Some(ReasonCode::CoordinatorDenied.to_string().as_str())
+    );
+    let consumed =
+        fx.h.admin
+            .read(|tx| tx.decision_consumed("coordinator-1", "ApprovalStatementV1", "appr-1"))
+            .unwrap();
+    assert!(!consumed, "a refused decision consumes nothing");
+}
+
+#[tokio::test]
+async fn a_withdrawal_queues_a_cancel_for_the_coordinator_that_published_the_unit() {
+    let fx = plain(330).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    created_task(&fx, 331, vec![coordinator_ref("coordinator-2")]).await;
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    let before = state_of(&fx, 331);
+    let now = at("2026-12-06T10:00:00.000+00:00");
+    fx.h.admin
+        .immediate(|tx| {
+            tx.record_imported_item(&ImportedItem {
+                coordinator_id: "coordinator-2".to_owned(),
+                item_id: "item-1".to_owned(),
+                feed_seq: 1,
+                item_type: "approval_decision".to_owned(),
+                unit_id: task_id(331).as_str().to_owned(),
+                payload_digest: "sha-256:aa".to_owned(),
+                credential_id: Some("cred-1".to_owned()),
+                outcome: ImportedOutcome::Applied,
+                reason_code: None,
+                imported_at: now,
+            })
+        })
+        .unwrap();
+    service
+        .withdraw_credential(&principal(CONSOLE), "cred-1")
+        .await
+        .unwrap();
+    let pending = fx.h.admin.read(|tx| tx.pending_cancellations()).unwrap();
+    assert!(
+        pending.is_empty(),
+        "withdrawal drains every affected coordinator's cancellations immediately"
+    );
+    assert_ne!(before, TaskState::Cancelled);
+    assert_eq!(
+        state_of(&fx, 331),
+        TaskState::Cancelled,
+        "another coordinator's backed task is cancelled immediately on credential withdrawal"
+    );
+}

@@ -8,6 +8,10 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::fmt;
 use std::path::PathBuf;
+use task_runtime_core::coordinator::{
+    ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage, GrantRequestBody,
+    ProjectionBatch,
+};
 use task_runtime_core::digest::Digest;
 use task_runtime_core::ids::Id;
 use task_runtime_core::instant::Instant;
@@ -480,4 +484,30 @@ pub trait TargetStatus: Send + Sync {
         attempt_id: &Id,
         credential: &Secret,
     ) -> Result<StatusResult, ReasonCode>;
+}
+
+/// The optional external coordinator: its feed, its request endpoints, and its authority check.
+///
+/// Each call sends one exchange. A failed exchange returns its reason code and changes nothing in
+/// the runtime. The runtime treats every value that comes back as a request to check, never as a
+/// decision that it applies on its own.
+#[async_trait]
+pub trait CoordinatorClient: Send + Sync {
+    /// Returns the identifier of the coordinator that this client talks to.
+    fn coordinator_id(&self) -> &str;
+    /// Returns the capabilities of this client.
+    fn capabilities(&self) -> Capabilities;
+    /// Reads the feed after a position, up to `limit` items.
+    async fn poll(&self, after: u64, limit: u32) -> Result<FeedPage, ReasonCode>;
+    /// Submits an approval request.
+    async fn submit_approval_request(&self, body: &ApprovalRequestBody) -> Result<(), ReasonCode>;
+    /// Submits a grant request.
+    async fn submit_grant_request(&self, body: &GrantRequestBody) -> Result<(), ReasonCode>;
+    /// Submits one projection batch.
+    async fn submit_projections(&self, batch: &ProjectionBatch) -> Result<(), ReasonCode>;
+    /// Asks the coordinator whether the named authority stands now.
+    async fn current_authority(
+        &self,
+        query: &AuthorityQuery,
+    ) -> Result<AuthorityDecision, ReasonCode>;
 }

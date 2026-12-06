@@ -1,0 +1,976 @@
+//! The optional external coordinator: the feed poll, the authority preflight, the projection
+//! flush, the request submissions, and the local credential administration.
+//!
+//! The runtime does not need the coordinator. Without it, every task keeps its local state, and
+//! the runtime starts no task that a preflight would have to check. The coordinator changes a task
+//! in three ways only:
+//!
+//! 1. A `cancel_request` item, or a refused coordinator, cancels the non-terminal work that names
+//!    this coordinator. A task that names another coordinator, or none, is never touched.
+//! 2. A preflight that the coordinator refuses for a retryable reason pauses the task on its
+//!    dependency. A terminal refusal cancels the task.
+//! 3. A withdrawn credential cancels the non-terminal work of every unit that the credential
+//!    backed.
+//!
+//! A decision item must carry a WebAuthn assertion that verifies under a credential that is still
+//! accepted. An item that fails the check is recorded as rejected and changes nothing. A cancel
+//! that an item asks for is written as a pending cancellation in the same transaction as the item,
+//! and the cancellation is applied after that transaction commits. A crash between the two steps
+//! leaves the pending row, and the next poll or the next start applies it.
+
+use crate::error::{error, from_reason};
+use crate::runtime::{principal_actor, Principal, Runtime};
+use std::sync::Arc;
+use task_runtime_adapters::capabilities::Capability;
+use task_runtime_adapters::traits::CoordinatorClient;
+use task_runtime_core::base64::url_decode;
+use task_runtime_core::canonical;
+use task_runtime_core::coordinator::{
+    statement_challenge, ApprovalRequestBody, ApprovalStatementV1, AuthorityQuery,
+    CoordinatorFeedItem, Decision, FeedItemType, GrantDecisionStatementV1, GrantRequestBody,
+    ProjectionBatch, ProjectionEvent, StatementDecision,
+};
+use task_runtime_core::digest::Digest;
+use task_runtime_core::error::RuntimeError;
+use task_runtime_core::ids::Id;
+use task_runtime_core::instant::Instant;
+use task_runtime_core::reason::ReasonCode;
+use task_runtime_core::records::task_run::TaskRun;
+use task_runtime_core::roles::Role;
+use task_runtime_core::state::TaskState;
+use task_runtime_core::webauthn::{verify_assertion, Assertion, CredentialKey, Expectation};
+use task_runtime_store::{
+    CancelCause, CredentialRecord, CredentialState, ImportedItem, ImportedOutcome, KeyAlgorithm,
+    StoreError, Tx,
+};
+
+/// The actor that the runtime writes into evidence for coordinator-driven changes.
+pub const COORDINATOR_ACTOR: &str = "coordinator";
+/// The number of feed items that one poll asks for.
+const POLL_LIMIT: u32 = 50;
+/// The number of projection events that one flush sends.
+const PROJECTION_BATCH: u32 = 20;
+/// The longest item identifier and unit identifier that the runtime accepts, in bytes.
+const MAX_IDENTITY_BYTES: usize = 256;
+/// The states in which a task can still be cancelled.
+const OPEN_STATES: [TaskState; 6] = [
+    TaskState::Created,
+    TaskState::Ready,
+    TaskState::Running,
+    TaskState::PausedApproval,
+    TaskState::PausedDependency,
+    TaskState::ReconcileNeeded,
+];
+
+/// The result of one poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollReport {
+    /// The feed position after the poll, as the store holds it.
+    pub cursor: u64,
+    /// The number of items that the poll read and recorded.
+    pub imported: usize,
+    /// The number of recorded items that were applied.
+    pub applied: usize,
+    /// The number of recorded items that were refused.
+    pub rejected: usize,
+    /// The number of seconds that the coordinator asks the caller to wait before the next poll.
+    pub poll_after_seconds: u64,
+}
+
+/// The outcome of one authority preflight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Preflight {
+    /// The coordinator confirmed the authority. The task may proceed.
+    Allowed,
+    /// The task paused on its dependency with this reason. A later resume may start it.
+    Paused(ReasonCode),
+    /// The task was cancelled with this reason.
+    Cancelled(ReasonCode),
+}
+
+/// The values that accept one credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialAcceptance {
+    /// The credential identifier, as the authenticator reports it.
+    pub credential_id: String,
+    /// The identity source of the person.
+    pub identity_source: String,
+    /// The subject of the person that owns the credential.
+    pub person_subject: String,
+    /// The signature algorithm of the key.
+    pub key_algorithm: KeyAlgorithm,
+    /// The public key bytes.
+    pub public_key: Vec<u8>,
+    /// The relying party identifier of the ceremony.
+    pub rp_id: String,
+    /// The origin of the ceremony.
+    pub origin: String,
+}
+
+/// The state of the coordinator link that the runtime holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorStatus {
+    /// The feed position that the runtime has read.
+    pub cursor: u64,
+    /// The number of credentials that are stored, whatever their state.
+    pub credentials: usize,
+}
+
+/// The coordinator service. It holds the runtime and one client.
+pub struct CoordinatorService {
+    runtime: Runtime,
+    client: Arc<dyn CoordinatorClient>,
+    coordinator_id: String,
+}
+
+/// The verdict of one feed item, with the write that its verdict needs.
+struct Verdict {
+    outcome: ImportedOutcome,
+    reason_code: Option<String>,
+    credential_id: Option<String>,
+    sign_count: Option<u32>,
+    /// True when the assertion reported a zero sign counter. Such a statement settles only while
+    /// the stored counter is still zero.
+    asserted_zero: bool,
+}
+
+fn accepted() -> Verdict {
+    Verdict {
+        outcome: ImportedOutcome::Applied,
+        reason_code: None,
+        credential_id: None,
+        sign_count: None,
+        asserted_zero: false,
+    }
+}
+
+fn refused(reason: ReasonCode) -> Verdict {
+    Verdict {
+        outcome: ImportedOutcome::Rejected,
+        reason_code: Some(reason.to_string()),
+        credential_id: None,
+        sign_count: None,
+        asserted_zero: false,
+    }
+}
+
+/// Returns true when the task names the coordinator and names no other one.
+///
+/// A task with no coordinator reference, or with a reference to another coordinator, is not in
+/// the scope of this coordinator.
+fn names_coordinator(task: &TaskRun, coordinator_id: &str) -> bool {
+    let mut named = false;
+    for reference in &task.external_refs {
+        match reference.coordinator_id.as_deref() {
+            Some(id) if id == coordinator_id => named = true,
+            Some(_) => return false,
+            None => {}
+        }
+    }
+    named
+}
+
+fn text<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn decision_of(payload: &serde_json::Value) -> Option<StatementDecision> {
+    match text(payload, "decision")? {
+        "approve" => Some(StatementDecision::Approve),
+        "reject" => Some(StatementDecision::Reject),
+        _ => None,
+    }
+}
+
+fn credential_key(record: &CredentialRecord) -> Result<CredentialKey, ReasonCode> {
+    match record.key_algorithm {
+        KeyAlgorithm::Ed25519 => CredentialKey::ed25519(&record.public_key),
+        KeyAlgorithm::Es256 => CredentialKey::es256(&record.public_key),
+    }
+}
+
+/// Returns the digest of the canonical payload of an item, in the `sha-256:` form.
+fn payload_digest(item: &CoordinatorFeedItem) -> Result<String, RuntimeError> {
+    let payload = canonical::bytes(&item.payload).map_err(from_reason)?;
+    Ok(Digest::sha256(&payload).to_string())
+}
+
+/// Refuses an item whose identifiers are empty or too long. Nothing is written for such an item.
+fn validate_identity(item: &CoordinatorFeedItem) -> Result<(), RuntimeError> {
+    let usable = |value: &str| (1..=MAX_IDENTITY_BYTES).contains(&value.len());
+    if usable(&item.item_id) && usable(&item.unit_id) {
+        Ok(())
+    } else {
+        Err(from_reason(ReasonCode::InputAmbiguous))
+    }
+}
+
+/// Returns true when a stored item has the same feed position, kind, unit, and payload digest.
+fn same_identity(stored: &ImportedItem, item: &CoordinatorFeedItem, digest: &str) -> bool {
+    stored.feed_seq == item.feed_seq
+        && stored.item_type == item_type_text(item.item_type)
+        && stored.unit_id == item.unit_id
+        && stored.payload_digest == digest
+}
+
+/// Returns true when a preflight verdict that carries `valid_until` has run out at `now`.
+fn expired(valid_until: u64, now: i64) -> bool {
+    i64::try_from(valid_until).is_ok_and(|until| until <= now)
+}
+
+impl CoordinatorService {
+    /// Builds the service. The client must declare the coordinator exchange capability. The
+    /// service names the coordinator that the client reports.
+    pub fn new(runtime: Runtime, client: Arc<dyn CoordinatorClient>) -> Result<Self, RuntimeError> {
+        client
+            .capabilities()
+            .require(Capability::CoordinatorExchange)
+            .map_err(from_reason)?;
+        let coordinator_id = client.coordinator_id().to_owned();
+        Ok(Self {
+            runtime,
+            client,
+            coordinator_id,
+        })
+    }
+
+    /// Returns the identifier of the coordinator that this service talks to.
+    pub fn coordinator_id(&self) -> &str {
+        &self.coordinator_id
+    }
+
+    /// Applies every pending cancellation of this coordinator, and returns how many tasks it
+    /// cancelled. A pending row whose task is missing, terminal, or outside the scope of its
+    /// coordinator is removed without a cancel. A cancel that fails keeps its row for the next drain.
+    pub fn drain_pending_cancellations(&self) -> Result<usize, RuntimeError> {
+        self.drain_cancellations_for(Some(&self.coordinator_id))
+    }
+
+    fn drain_cancellations_for(
+        &self,
+        coordinator_filter: Option<&str>,
+    ) -> Result<usize, RuntimeError> {
+        let pending = self.runtime.read(|tx| tx.pending_cancellations())?;
+        let mut cancelled = 0;
+        for row in pending {
+            if let Some(expected) = coordinator_filter {
+                if row.coordinator_id != expected {
+                    continue;
+                }
+            }
+            if let Ok(task_id) = Id::parse(&row.task_id) {
+                let task = self.runtime.read(|tx| tx.get_task(&task_id))?;
+                if let Some(task) = task {
+                    if names_coordinator(&task, &row.coordinator_id) && !task.state.is_terminal() {
+                        self.runtime
+                            .cancel_authorized(&row.actor, task, row.actor.clone())?;
+                        cancelled += 1;
+                    }
+                }
+            }
+            self.runtime
+                .immediate(|tx| tx.complete_pending_cancellation(&row.task_id))?;
+        }
+        Ok(cancelled)
+    }
+
+    /// Reads the feed once, after the stored cursor, and records each item in order.
+    ///
+    /// The poll first applies any pending cancellation that an earlier crash left. A refused
+    /// coordinator cancels the open tasks that name it, and the call returns the refusal. A gap in
+    /// the feed positions stops the poll as unavailable, and the cursor stays where the last
+    /// recorded item left it.
+    pub async fn poll_once(&self, principal: &Principal) -> Result<PollReport, RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CoordinatorAdapter)
+            .await?;
+        self.drain_pending_cancellations()?;
+        let start = self
+            .runtime
+            .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
+        let page = match self.client.poll(start, POLL_LIMIT).await {
+            Ok(page) => page,
+            Err(ReasonCode::CoordinatorRefused) => {
+                self.schedule_open_tasks(CancelCause::CoordinatorRefused)?;
+                return Err(from_reason(ReasonCode::CoordinatorRefused));
+            }
+            Err(reason) => return Err(from_reason(reason)),
+        };
+        let mut report = PollReport {
+            cursor: start,
+            imported: 0,
+            applied: 0,
+            rejected: 0,
+            poll_after_seconds: page.poll_after_seconds,
+        };
+        let mut cursor = start;
+        for item in &page.items {
+            if item.feed_seq <= cursor {
+                self.check_already_read(item)?;
+                continue;
+            }
+            if item.feed_seq != cursor + 1 {
+                return Err(from_reason(ReasonCode::CoordinatorUnavailable));
+            }
+            match self.import(item)? {
+                ImportedOutcome::Applied => report.applied += 1,
+                ImportedOutcome::Rejected => report.rejected += 1,
+            }
+            report.imported += 1;
+            cursor = item.feed_seq;
+        }
+        report.cursor = self
+            .runtime
+            .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
+        Ok(report)
+    }
+
+    /// Checks one item that is at or below the cursor. The runtime must hold an exact record of
+    /// the item: the same identifier, feed position, kind, unit, and payload digest. A missing
+    /// record is not a replay, so the poll stops with `IDEMPOTENCY_CONFLICT` in that case too.
+    fn check_already_read(&self, item: &CoordinatorFeedItem) -> Result<(), RuntimeError> {
+        validate_identity(item)?;
+        let digest = payload_digest(item)?;
+        let stored = self
+            .runtime
+            .read(|tx| tx.find_imported_item(&self.coordinator_id, &item.item_id))?;
+        match stored {
+            Some(stored) if same_identity(&stored, item, &digest) => Ok(()),
+            _ => Err(from_reason(ReasonCode::IdempotencyConflict)),
+        }
+    }
+
+    /// Checks one task with the coordinator before it starts, or while it runs.
+    ///
+    /// The task must name this coordinator, and the query must name the task as its unit. An
+    /// allowed decision returns `Allowed`, unless its `valid_until` has passed, which pauses the
+    /// task. A retryable refusal, a rejected signature, or a failure that is not a refusal pauses
+    /// the task on its dependency. A terminal refusal cancels the task.
+    pub async fn preflight_authority(
+        &self,
+        principal: &Principal,
+        task_id: &Id,
+        query: &AuthorityQuery,
+    ) -> Result<Preflight, RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CoordinatorAdapter)
+            .await?;
+        let task = self.runtime.load_task(task_id)?;
+        if !names_coordinator(&task, &self.coordinator_id) {
+            return Err(from_reason(ReasonCode::CoordinatorDenied));
+        }
+        if query.unit_id != task_id.as_str() {
+            return Err(from_reason(ReasonCode::InputAmbiguous));
+        }
+        let answer = self.client.current_authority(query).await;
+        let now = self.runtime.time()?.instant.unix_seconds();
+        match answer {
+            Ok(decision) if decision.decision == Decision::Allow => {
+                if decision
+                    .valid_until
+                    .is_some_and(|until| expired(until, now))
+                {
+                    self.pause(&task, ReasonCode::CoordinatorUnavailable)?;
+                    return Ok(Preflight::Paused(ReasonCode::CoordinatorUnavailable));
+                }
+                Ok(Preflight::Allowed)
+            }
+            Ok(decision) if decision.retryable => {
+                self.pause(&task, ReasonCode::CoordinatorUnavailable)?;
+                Ok(Preflight::Paused(ReasonCode::CoordinatorUnavailable))
+            }
+            Ok(_) => {
+                self.schedule_cancel(
+                    std::slice::from_ref(&task.task_id),
+                    CancelCause::PreflightRefused,
+                )?;
+                Ok(Preflight::Cancelled(ReasonCode::CoordinatorDenied))
+            }
+            Err(ReasonCode::CoordinatorAuthRejected) => {
+                self.pause(&task, ReasonCode::CoordinatorAuthRejected)?;
+                Ok(Preflight::Paused(ReasonCode::CoordinatorAuthRejected))
+            }
+            Err(ReasonCode::CoordinatorRefused) => {
+                self.schedule_cancel(
+                    std::slice::from_ref(&task.task_id),
+                    CancelCause::CoordinatorRefused,
+                )?;
+                Ok(Preflight::Cancelled(ReasonCode::CoordinatorRefused))
+            }
+            Err(_) => {
+                self.pause(&task, ReasonCode::CoordinatorUnavailable)?;
+                Ok(Preflight::Paused(ReasonCode::CoordinatorUnavailable))
+            }
+        }
+    }
+
+    /// Queues one projection event for the coordinator. The event is checked first, and then it
+    /// joins the outbox. A repeated event with the same bytes is accepted once.
+    pub fn queue_projection(&self, event: &ProjectionEvent) -> Result<(), RuntimeError> {
+        event.validate().map_err(from_reason)?;
+        let bytes = canonical::bytes(event).map_err(from_reason)?;
+        let now = self.runtime.time()?.instant;
+        self.runtime.immediate(|tx| {
+            tx.enqueue_projection_event(
+                &self.coordinator_id,
+                &event.event_id,
+                &event.unit_id,
+                &bytes,
+                now,
+            )
+        })
+    }
+
+    /// Sends up to twenty queued projection events in one batch, and removes them when the
+    /// coordinator accepts the batch. A refused batch leaves every event queued. Returns the
+    /// number of events sent.
+    pub async fn flush_projections(&self, principal: &Principal) -> Result<usize, RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CoordinatorAdapter)
+            .await?;
+        let rows = self
+            .runtime
+            .read(|tx| tx.queued_projection_events(&self.coordinator_id, PROJECTION_BATCH))?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let events = rows
+            .iter()
+            .map(|row| serde_json::from_slice::<ProjectionEvent>(&row.event_json))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| from_reason(ReasonCode::InputAmbiguous))?;
+        let batch = ProjectionBatch::new(events).map_err(from_reason)?;
+        self.client
+            .submit_projections(&batch)
+            .await
+            .map_err(from_reason)?;
+        let seqs: Vec<u64> = rows.iter().map(|row| row.outbox_seq).collect();
+        self.runtime
+            .immediate(|tx| tx.remove_sent_projection_events(&self.coordinator_id, &seqs))?;
+        Ok(seqs.len())
+    }
+
+    /// Submits an approval request for a task that names this coordinator.
+    pub async fn submit_approval_request(
+        &self,
+        principal: &Principal,
+        body: &ApprovalRequestBody,
+    ) -> Result<(), RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CoordinatorAdapter)
+            .await?;
+        self.require_coordinated_unit(&body.unit_id)?;
+        self.client
+            .submit_approval_request(body)
+            .await
+            .map_err(from_reason)
+    }
+
+    /// Submits a grant request for a task that names this coordinator.
+    pub async fn submit_grant_request(
+        &self,
+        principal: &Principal,
+        body: &GrantRequestBody,
+    ) -> Result<(), RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CoordinatorAdapter)
+            .await?;
+        self.require_coordinated_unit(&body.unit_id)?;
+        self.client
+            .submit_grant_request(body)
+            .await
+            .map_err(from_reason)
+    }
+
+    /// Accepts one credential for the caller's identity source. The accepting subject is the
+    /// person subject of the caller, read from the same role-map snapshot that checks the caller's
+    /// role. The store refuses a credential that the same person accepts for themselves.
+    pub async fn accept_credential(
+        &self,
+        principal: &Principal,
+        acceptance: &CredentialAcceptance,
+    ) -> Result<CredentialRecord, RuntimeError> {
+        let accepted_by = self.administrator_subject(principal).await?;
+        match acceptance.key_algorithm {
+            KeyAlgorithm::Ed25519 => CredentialKey::ed25519(&acceptance.public_key),
+            KeyAlgorithm::Es256 => CredentialKey::es256(&acceptance.public_key),
+        }
+        .map_err(from_reason)?;
+        let now = self.runtime.time()?.instant;
+        let record = CredentialRecord {
+            credential_id: acceptance.credential_id.clone(),
+            identity_source: acceptance.identity_source.clone(),
+            person_subject: acceptance.person_subject.clone(),
+            accepted_by_subject: accepted_by,
+            key_algorithm: acceptance.key_algorithm,
+            public_key: acceptance.public_key.clone(),
+            rp_id: acceptance.rp_id.clone(),
+            origin: acceptance.origin.clone(),
+            sign_count: 0,
+            state: CredentialState::Accepted,
+            accepted_at: now,
+            withdrawn_at: None,
+        };
+        self.runtime
+            .immediate(|tx| tx.insert_coordinator_credential(&record))?;
+        Ok(record)
+    }
+
+    /// Withdraws one credential. In the same transaction, the open work of every unit that the
+    /// credential backed is recorded for cancellation. The cancellation is applied right after the
+    /// commit, or by the next drain. A repeated withdrawal changes nothing more.
+    pub async fn withdraw_credential(
+        &self,
+        principal: &Principal,
+        credential_id: &str,
+    ) -> Result<CredentialRecord, RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CredentialAdministrator)
+            .await?;
+        let now = self.runtime.time()?.instant;
+        let actor = principal_actor(principal);
+        let record = self.runtime.immediate(|tx| {
+            let record = tx.withdraw_coordinator_credential(credential_id, now)?;
+            for (coordinator_id, unit) in tx.units_backed_by_credential(credential_id)? {
+                let Ok(task_id) = Id::parse(&unit) else {
+                    continue;
+                };
+                if let Some(task) = tx.get_task(&task_id)? {
+                    if names_coordinator(&task, &coordinator_id) && !task.state.is_terminal() {
+                        tx.enqueue_pending_cancellation(
+                            &coordinator_id,
+                            &task_id,
+                            CancelCause::CredentialWithdrawn,
+                            &actor,
+                            now,
+                        )?;
+                    }
+                }
+            }
+            Ok(record)
+        })?;
+        self.drain_cancellations_for(None)?;
+        Ok(record)
+    }
+
+    /// Returns every stored credential. The caller must hold the credential administrator role.
+    pub async fn list_credentials(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<CredentialRecord>, RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::CredentialAdministrator)
+            .await?;
+        self.runtime.read(|tx| tx.list_coordinator_credentials())
+    }
+
+    /// Returns the feed position and the credential count. The caller must hold the runtime
+    /// administrator role.
+    pub async fn status(&self, principal: &Principal) -> Result<CoordinatorStatus, RuntimeError> {
+        self.runtime
+            .map_peer(principal, Role::RuntimeAdministrator)
+            .await?;
+        self.runtime.read(|tx| {
+            Ok(CoordinatorStatus {
+                cursor: tx.coordinator_cursor(&self.coordinator_id)?,
+                credentials: tx.list_coordinator_credentials()?.len(),
+            })
+        })
+    }
+
+    /// Records one new feed item and returns its verdict.
+    ///
+    /// The item is checked before any write. Inside one transaction, the function checks the
+    /// stored identity, settles the verdict, records the item, and advances the cursor. A cancel
+    /// that the verdict needs is recorded in the same transaction. The cancellation is applied
+    /// after the commit.
+    fn import(&self, item: &CoordinatorFeedItem) -> Result<ImportedOutcome, RuntimeError> {
+        validate_identity(item)?;
+        let judged = self.judge(item)?;
+        let digest = payload_digest(item)?;
+        let now = self.runtime.time()?.instant;
+        let outcome = self.runtime.immediate(|tx| {
+            if let Some(stored) = tx.find_imported_item(&self.coordinator_id, &item.item_id)? {
+                if !same_identity(&stored, item, &digest) {
+                    return Err(StoreError::Reason(ReasonCode::IdempotencyConflict));
+                }
+                let current = tx.coordinator_cursor(&self.coordinator_id)?;
+                if item.feed_seq > current {
+                    if item.feed_seq != current + 1 {
+                        return Err(StoreError::Reason(ReasonCode::CoordinatorUnavailable));
+                    }
+                    tx.advance_coordinator_cursor(&self.coordinator_id, item.feed_seq, now)?;
+                }
+                return Ok(stored.outcome);
+            }
+            let current = tx.coordinator_cursor(&self.coordinator_id)?;
+            if item.feed_seq <= current {
+                return Err(StoreError::Reason(ReasonCode::IdempotencyConflict));
+            }
+            if item.feed_seq != current + 1 {
+                return Err(StoreError::Reason(ReasonCode::CoordinatorUnavailable));
+            }
+            let verdict = self.settle(tx, item, judged, now)?;
+            let record = ImportedItem {
+                coordinator_id: self.coordinator_id.clone(),
+                item_id: item.item_id.clone(),
+                feed_seq: item.feed_seq,
+                item_type: item_type_text(item.item_type).to_owned(),
+                unit_id: item.unit_id.clone(),
+                payload_digest: digest.clone(),
+                credential_id: verdict.credential_id.clone(),
+                outcome: verdict.outcome,
+                reason_code: verdict.reason_code.clone(),
+                imported_at: now,
+            };
+            tx.record_imported_item(&record)?;
+            if let (Some(credential), Some(count)) = (&verdict.credential_id, verdict.sign_count) {
+                tx.record_coordinator_sign_count(credential, count)?;
+            }
+            tx.advance_coordinator_cursor(&self.coordinator_id, item.feed_seq, now)?;
+            Ok(verdict.outcome)
+        })?;
+        self.drain_pending_cancellations()?;
+        Ok(outcome)
+    }
+
+    /// Settles the verdict of a new item inside the import transaction.
+    ///
+    /// The credential must be accepted at the time of the write, even when its counter is zero.
+    /// A decision that a statement already settled is refused. A cancel request is recorded only
+    /// for a task that names this coordinator.
+    fn settle(
+        &self,
+        tx: &mut Tx<'_>,
+        item: &CoordinatorFeedItem,
+        judged: Verdict,
+        now: Instant,
+    ) -> Result<Verdict, StoreError> {
+        let mut verdict = judged;
+        if verdict.outcome != ImportedOutcome::Applied {
+            return Ok(verdict);
+        }
+        if let Some(credential) = verdict.credential_id.clone() {
+            match tx.get_coordinator_credential(&credential)? {
+                Some(record) if record.state == CredentialState::Accepted => {}
+                Some(_) => return Ok(refused(ReasonCode::CredentialWithdrawn)),
+                None => return Ok(refused(ReasonCode::CredentialUnaccepted)),
+            }
+            if verdict.asserted_zero && !tx.credential_counter_is_zero(&credential)? {
+                return Ok(refused(ReasonCode::StaleStateVersion));
+            }
+        }
+        match item.item_type {
+            FeedItemType::CancelRequest => {
+                let Ok(task_id) = Id::parse(&item.unit_id) else {
+                    return Ok(refused(ReasonCode::CoordinatorDenied));
+                };
+                match tx.get_task(&task_id)? {
+                    Some(task) if names_coordinator(&task, &self.coordinator_id) => {
+                        if !task.state.is_terminal() {
+                            tx.enqueue_pending_cancellation(
+                                &self.coordinator_id,
+                                &task_id,
+                                CancelCause::CancelRequest,
+                                COORDINATOR_ACTOR,
+                                now,
+                            )?;
+                        }
+                    }
+                    _ => verdict = refused(ReasonCode::CoordinatorDenied),
+                }
+            }
+            FeedItemType::ApprovalDecision | FeedItemType::GrantDecision => {
+                let statement_kind = statement_kind_of(item.item_type);
+                let decision_id = decision_id_of(item);
+                let Some(decision_id) = decision_id else {
+                    return Ok(refused(ReasonCode::StatementInvalid));
+                };
+                let Ok(unit) = Id::parse(&item.unit_id) else {
+                    return Ok(refused(ReasonCode::CoordinatorDenied));
+                };
+                let Some(task) = tx.get_task(&unit)? else {
+                    return Ok(refused(ReasonCode::CoordinatorDenied));
+                };
+                if !names_coordinator(&task, &self.coordinator_id) {
+                    return Ok(refused(ReasonCode::CoordinatorDenied));
+                }
+                let settled = tx.consume_decision(
+                    &self.coordinator_id,
+                    statement_kind,
+                    decision_id,
+                    &item.item_id,
+                    now,
+                )?;
+                if !settled {
+                    return Ok(refused(ReasonCode::StatementInvalid));
+                }
+            }
+            FeedItemType::PolicyRevision => {}
+        }
+        Ok(verdict)
+    }
+
+    /// Checks the assertion of one item, when it carries one. A decision item must carry one.
+    fn judge(&self, item: &CoordinatorFeedItem) -> Result<Verdict, RuntimeError> {
+        let is_decision = matches!(
+            item.item_type,
+            FeedItemType::ApprovalDecision | FeedItemType::GrantDecision
+        );
+        let Some(assertion) = item.payload.get("assertion") else {
+            return Ok(if is_decision {
+                refused(ReasonCode::StatementInvalid)
+            } else {
+                accepted()
+            });
+        };
+        let Some(credential_id) = text(&item.payload, "credential_id") else {
+            return Ok(refused(ReasonCode::StatementInvalid));
+        };
+        let stored = self
+            .runtime
+            .read(|tx| tx.get_coordinator_credential(credential_id))?;
+        let Some(record) = stored else {
+            return Ok(refused(ReasonCode::CredentialUnaccepted));
+        };
+        if record.state != CredentialState::Accepted {
+            return Ok(refused(ReasonCode::CredentialWithdrawn));
+        }
+        let challenge = match statement_for(item) {
+            Some(challenge) => challenge,
+            None => return Ok(refused(ReasonCode::StatementInvalid)),
+        };
+        let Ok(challenge_text) = challenge else {
+            return Ok(refused(ReasonCode::StatementInvalid));
+        };
+        let Ok(key) = credential_key(&record) else {
+            return Ok(refused(ReasonCode::CredentialUntrusted));
+        };
+        let decoded = (
+            text(assertion, "client_data_json").and_then(|value| url_decode(value).ok()),
+            text(assertion, "authenticator_data").and_then(|value| url_decode(value).ok()),
+            text(assertion, "signature").and_then(|value| url_decode(value).ok()),
+        );
+        let (Some(client), Some(authenticator), Some(signature)) = decoded else {
+            return Ok(refused(ReasonCode::StatementInvalid));
+        };
+        let expectation = Expectation {
+            rp_id: &record.rp_id,
+            origin: &record.origin,
+            challenge: &challenge_text,
+        };
+        let parts = Assertion {
+            client_data_json: &client,
+            authenticator_data: &authenticator,
+            signature: &signature,
+        };
+        match verify_assertion(&key, &expectation, &parts, record.sign_count) {
+            Ok(count) => Ok(Verdict {
+                outcome: ImportedOutcome::Applied,
+                reason_code: None,
+                credential_id: Some(record.credential_id.clone()),
+                sign_count: (count > record.sign_count).then_some(count),
+                asserted_zero: count == 0,
+            }),
+            Err(reason) => Ok(refused(reason)),
+        }
+    }
+
+    /// Checks that the caller holds the credential administrator role, and returns the person
+    /// subject of the caller. Both come from one role-map snapshot.
+    async fn administrator_subject(&self, principal: &Principal) -> Result<String, RuntimeError> {
+        let map = self
+            .runtime
+            .inner
+            .adapters
+            .identity
+            .role_map()
+            .await
+            .map_err(from_reason)?;
+        let entry = map
+            .entry(principal.uid)
+            .ok_or_else(|| error(ReasonCode::AuthPeerUnmapped, "the peer maps to no role"))?;
+        if !entry.roles.contains(&Role::CredentialAdministrator) {
+            return Err(error(ReasonCode::AuthRoleDenied, "the peer lacks the role"));
+        }
+        entry
+            .person_subject
+            .clone()
+            .ok_or_else(|| from_reason(ReasonCode::CredentialUnaccepted))
+    }
+
+    /// Refuses a unit that the runtime does not hold for this coordinator.
+    fn require_coordinated_unit(&self, unit: &str) -> Result<(), RuntimeError> {
+        let task_id = Id::parse(unit).map_err(|_| from_reason(ReasonCode::CoordinatorDenied))?;
+        match self.runtime.read(|tx| tx.get_task(&task_id))? {
+            Some(task) if names_coordinator(&task, &self.coordinator_id) => Ok(()),
+            _ => Err(from_reason(ReasonCode::CoordinatorDenied)),
+        }
+    }
+
+    /// Records a cancellation for each listed task that is open and names this coordinator, and
+    /// then applies the pending cancellations.
+    fn schedule_cancel(&self, tasks: &[Id], cause: CancelCause) -> Result<(), RuntimeError> {
+        let now = self.runtime.time()?.instant;
+        self.runtime.immediate(|tx| {
+            for task_id in tasks {
+                if let Some(task) = tx.get_task(task_id)? {
+                    if names_coordinator(&task, &self.coordinator_id) && !task.state.is_terminal() {
+                        tx.enqueue_pending_cancellation(
+                            &self.coordinator_id,
+                            task_id,
+                            cause,
+                            COORDINATOR_ACTOR,
+                            now,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.drain_pending_cancellations()?;
+        Ok(())
+    }
+
+    /// Records a cancellation for every open task that names this coordinator.
+    fn schedule_open_tasks(&self, cause: CancelCause) -> Result<(), RuntimeError> {
+        let open = self
+            .runtime
+            .read(|tx| tx.list_tasks_in_states(&OPEN_STATES))?;
+        let ids: Vec<Id> = open
+            .into_iter()
+            .filter(|task| names_coordinator(task, &self.coordinator_id))
+            .map(|task| task.task_id)
+            .collect();
+        self.schedule_cancel(&ids, cause)
+    }
+
+    fn pause(&self, task: &TaskRun, reason: ReasonCode) -> Result<(), RuntimeError> {
+        let now = self.runtime.time()?.instant;
+        self.runtime.pause_on_dependency(task, reason, now)
+    }
+}
+
+fn item_type_text(kind: FeedItemType) -> &'static str {
+    match kind {
+        FeedItemType::ApprovalDecision => "approval_decision",
+        FeedItemType::GrantDecision => "grant_decision",
+        FeedItemType::CancelRequest => "cancel_request",
+        FeedItemType::PolicyRevision => "policy_revision",
+    }
+}
+
+/// Returns the statement kind that a decision item signs. The kind is part of the replay key.
+fn statement_kind_of(kind: FeedItemType) -> &'static str {
+    match kind {
+        FeedItemType::GrantDecision => "GrantDecisionStatementV1",
+        _ => "ApprovalStatementV1",
+    }
+}
+
+/// Returns the identifier of the decision that a decision item settles.
+fn decision_id_of(item: &CoordinatorFeedItem) -> Option<&str> {
+    match item.item_type {
+        FeedItemType::ApprovalDecision => text(&item.payload, "approval_id"),
+        FeedItemType::GrantDecision => text(&item.payload, "grant_request_id"),
+        _ => None,
+    }
+}
+
+/// Builds the canonical statement of an item and returns its WebAuthn challenge.
+fn statement_for(item: &CoordinatorFeedItem) -> Option<Result<String, ReasonCode>> {
+    let payload = &item.payload;
+    let decision = decision_of(payload)?;
+    let tenant = text(payload, "tenant_id")?.to_owned();
+    match item.item_type {
+        FeedItemType::ApprovalDecision => {
+            let statement = ApprovalStatementV1 {
+                statement_kind: "ApprovalStatementV1",
+                tenant_id: tenant,
+                unit_id: item.unit_id.clone(),
+                approval_id: text(payload, "approval_id")?.to_owned(),
+                decision,
+                expected_core_digest: text(payload, "expected_core_digest")?.to_owned(),
+            };
+            Some(statement_challenge(&statement))
+        }
+        FeedItemType::GrantDecision => {
+            let valid_until = match payload.get("valid_until") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_u64()?),
+            };
+            let statement = GrantDecisionStatementV1 {
+                statement_kind: "GrantDecisionStatementV1",
+                tenant_id: tenant,
+                unit_id: item.unit_id.clone(),
+                grant_request_id: text(payload, "grant_request_id")?.to_owned(),
+                decision,
+                valid_until,
+            };
+            Some(statement_challenge(&statement))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_item_types_have_their_wire_names() {
+        assert_eq!(
+            item_type_text(FeedItemType::CancelRequest),
+            "cancel_request"
+        );
+        assert_eq!(
+            item_type_text(FeedItemType::PolicyRevision),
+            "policy_revision"
+        );
+    }
+
+    #[test]
+    fn an_item_without_a_statement_kind_has_no_challenge() {
+        let item = CoordinatorFeedItem {
+            feed_seq: 1,
+            item_id: "item-1".to_owned(),
+            item_type: FeedItemType::PolicyRevision,
+            unit_id: "unit-1".to_owned(),
+            payload: serde_json::json!({}),
+            created_at: 1,
+        };
+        assert!(statement_for(&item).is_none());
+    }
+
+    #[test]
+    fn a_verdict_that_has_run_out_is_expired_and_a_later_one_is_not() {
+        assert!(expired(10, 10));
+        assert!(expired(9, 10));
+        assert!(!expired(11, 10));
+        assert!(!expired(u64::MAX, 10));
+    }
+
+    #[test]
+    fn a_decision_replays_under_its_statement_kind_and_identifier() {
+        let approval = CoordinatorFeedItem {
+            feed_seq: 1,
+            item_id: "item-1".to_owned(),
+            item_type: FeedItemType::ApprovalDecision,
+            unit_id: "unit-1".to_owned(),
+            payload: serde_json::json!({"approval_id": "appr-1"}),
+            created_at: 1,
+        };
+        assert_eq!(decision_id_of(&approval), Some("appr-1"));
+        assert_eq!(statement_kind_of(approval.item_type), "ApprovalStatementV1");
+        let grant = CoordinatorFeedItem {
+            item_type: FeedItemType::GrantDecision,
+            payload: serde_json::json!({"grant_request_id": "grant-1"}),
+            ..approval
+        };
+        assert_eq!(decision_id_of(&grant), Some("grant-1"));
+        assert_eq!(
+            statement_kind_of(grant.item_type),
+            "GrantDecisionStatementV1"
+        );
+    }
+}

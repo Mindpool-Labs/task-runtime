@@ -1,11 +1,13 @@
 //! The settings of the reference adapters, and the loader of the adapters file.
 
+use crate::reference::coordinator::{valid_coordinator_id, CoordinatorConfig};
 use crate::reference::secrets::valid_reference;
 use crate::reference::target_merge_change::validate_config;
 use crate::transport::Origin;
 use serde::Deserialize;
 use std::path::Path;
 use task_runtime_core::reason::ReasonCode;
+use task_runtime_core::rfc9421::SignatureParams;
 
 /// The settings of the merge-change adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +77,17 @@ pub struct AdapterConfigs {
     pub inference_openai: InferenceConfig,
     /// The settings of the static placement adapter.
     pub placement_static: PlacementConfig,
+    /// The settings of the optional external coordinator. Without them, the runtime has none.
+    pub coordinator: Option<CoordinatorSettings>,
+}
+
+/// The settings of the coordinator client, and the name of the secret that holds its request key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorSettings {
+    /// The client settings.
+    pub config: CoordinatorConfig,
+    /// The name of the secret whose value is the 32-byte Ed25519 request key seed.
+    pub credential_ref: String,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +96,18 @@ struct AdaptersFile {
     merge_change: MergeChangeFile,
     inference_openai: InferenceFile,
     placement_static: PlacementFile,
+    #[serde(default)]
+    coordinator: Option<CoordinatorFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoordinatorFile {
+    coordinator_id: String,
+    origin: String,
+    keyid: String,
+    timeout_ms: u64,
+    credential_ref: String,
 }
 
 #[derive(Deserialize)]
@@ -153,10 +178,35 @@ pub fn load(path: &Path) -> Result<AdapterConfigs, ReasonCode> {
     {
         return Err(ReasonCode::InputAmbiguous);
     }
+    let coordinator = match file.coordinator {
+        None => None,
+        Some(section) => {
+            if !valid_coordinator_id(&section.coordinator_id)
+                || !(1..=120_000).contains(&section.timeout_ms)
+            {
+                return Err(ReasonCode::InputAmbiguous);
+            }
+            let config = CoordinatorConfig {
+                coordinator_id: section.coordinator_id,
+                origin: Origin::parse(&section.origin)?,
+                keyid: section.keyid,
+                timeout_ms: section.timeout_ms,
+            };
+            // The signature parameters check the key identifier and the window, and an unusable
+            // key identifier is refused here, not on the first exchange.
+            SignatureParams::new(&config.keyid, 0, 1, "0123456789abcdef")?;
+            require_credential(&section.credential_ref)?;
+            Some(CoordinatorSettings {
+                config,
+                credential_ref: section.credential_ref,
+            })
+        }
+    };
     Ok(AdapterConfigs {
         merge_change,
         inference_openai: inference,
         placement_static: placement,
+        coordinator,
     })
 }
 

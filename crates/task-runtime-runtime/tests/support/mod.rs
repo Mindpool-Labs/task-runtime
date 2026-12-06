@@ -142,6 +142,7 @@ pub fn create_request(n: u32) -> task_runtime_runtime::tasks::CreateTaskRequest 
         trigger_kind: task_runtime_core::records::task_run::TriggerKind::Person,
         trigger_ref: "person:operator-1".to_owned(),
         retention_class: "default".to_owned(),
+        external_refs: Vec::new(),
     }
 }
 
@@ -1628,8 +1629,21 @@ pub async fn started_with(
     n: u32,
     grant: task_runtime_runtime::tasks::GrantRequest,
 ) -> (Lane, Run) {
+    started_with_refs(h, lanes, n, grant, Vec::new()).await
+}
+
+/// Creates and starts one task with the given external references.
+pub async fn started_with_refs(
+    h: &Harness,
+    lanes: &LaneWorkspace,
+    n: u32,
+    grant: task_runtime_runtime::tasks::GrantRequest,
+    external_refs: Vec<task_runtime_core::records::task_run::ExternalRef>,
+) -> (Lane, Run) {
+    let mut request = create_request(n);
+    request.external_refs = external_refs;
     h.runtime
-        .create_task(&principal(ISSUER), create_request(n))
+        .create_task(&principal(ISSUER), request)
         .await
         .expect("the task is created");
     h.runtime
@@ -1801,9 +1815,20 @@ pub struct Fixture {
 /// task exists, and a grant change applies to the grant that the task receives.
 pub async fn world(
     n: u32,
+    setup: Setup,
+    policy: Option<fn(&mut Value)>,
+    grant: Option<fn(&mut GrantRequest)>,
+) -> Fixture {
+    world_with(n, setup, policy, grant, Vec::new()).await
+}
+
+/// Builds the fixture of [`world`] and starts the task with the given external references.
+pub async fn world_with(
+    n: u32,
     mut setup: Setup,
     policy: Option<fn(&mut Value)>,
     grant: Option<fn(&mut GrantRequest)>,
+    external_refs: Vec<task_runtime_core::records::task_run::ExternalRef>,
 ) -> Fixture {
     let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
     setup.workspace =
@@ -1816,7 +1841,7 @@ pub async fn world(
     if let Some(change) = grant {
         change(&mut request);
     }
-    let (lane, run) = started_with(&h, &lanes, n, request).await;
+    let (lane, run) = started_with_refs(&h, &lanes, n, request, external_refs).await;
     Fixture {
         h,
         lanes,
@@ -1828,6 +1853,27 @@ pub async fn world(
 
 pub async fn plain(n: u32) -> Fixture {
     world(n, Setup::default(), None, None).await
+}
+
+/// A started task that names one coordinator. The coordinator may cancel it or check it.
+pub async fn coordinated(n: u32, coordinator_id: &str) -> Fixture {
+    world_with(
+        n,
+        Setup::default(),
+        None,
+        None,
+        vec![coordinator_ref(coordinator_id)],
+    )
+    .await
+}
+
+/// The external reference that names a coordinator.
+pub fn coordinator_ref(coordinator_id: &str) -> task_runtime_core::records::task_run::ExternalRef {
+    task_runtime_core::records::task_run::ExternalRef {
+        kind: "coordination".to_owned(),
+        coordinator_id: Some(coordinator_id.to_owned()),
+        proposal_ref: None,
+    }
 }
 
 impl Fixture {

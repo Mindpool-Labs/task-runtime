@@ -37,6 +37,9 @@ pub enum Command {
     /// Execution profiles.
     #[command(subcommand)]
     Profile(ProfileCommand),
+    /// The optional external coordinator.
+    #[command(subcommand)]
+    Coordinator(CoordinatorCommand),
     /// Tasks.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -77,6 +80,56 @@ pub enum Provenance {
     Administrator,
     /// Verify the publisher signature against the trust source.
     Publisher,
+}
+
+/// The signature algorithm of a coordinator credential key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum KeyAlgorithmArg {
+    /// Ed25519, with a 32-byte key.
+    Ed25519,
+    /// ES256, with a P-256 SEC1 point.
+    Es256,
+}
+
+/// A coordinator subcommand.
+#[derive(Debug, Subcommand)]
+pub enum CoordinatorCommand {
+    /// Shows the feed position and the number of stored credentials.
+    Status,
+    /// Reads the coordinator feed once.
+    Poll,
+    /// Lists the stored credentials.
+    ListCredentials,
+    /// Accepts one credential. The public key is URL-safe base64 without padding.
+    AcceptCredential {
+        /// The credential identifier.
+        #[arg(long)]
+        credential_id: String,
+        /// The identity source of the person.
+        #[arg(long)]
+        identity_source: String,
+        /// The subject of the person that owns the credential.
+        #[arg(long)]
+        person_subject: String,
+        /// The signature algorithm of the key.
+        #[arg(long, value_enum)]
+        key_algorithm: KeyAlgorithmArg,
+        /// The public key, in URL-safe base64 without padding.
+        #[arg(long)]
+        public_key: String,
+        /// The relying party identifier of the ceremony.
+        #[arg(long)]
+        rp_id: String,
+        /// The origin of the ceremony.
+        #[arg(long)]
+        origin: String,
+    },
+    /// Withdraws one credential. Its non-terminal work is cancelled.
+    WithdrawCredential {
+        /// The credential identifier.
+        #[arg(long)]
+        credential_id: String,
+    },
 }
 
 /// A profile subcommand.

@@ -1,0 +1,415 @@
+//! The HTTP client of the optional external coordinator.
+//!
+//! Every exchange is signed with the RFC 9421 profile of the core crate, and it carries the
+//! `Content-Digest`, `Signature-Input`, and `Signature` headers. The client sends each request
+//! through the transport that the caller supplies. Without a transport it declares no capability
+//! and sends nothing.
+
+use crate::capabilities::{Capabilities, Capability};
+use crate::traits::CoordinatorClient;
+use crate::transport::{
+    HttpMethod, HttpRequest, HttpResponse, HttpTransport, Origin, TransportError,
+};
+use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use task_runtime_core::base64::url_encode;
+use task_runtime_core::coordinator::{
+    read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage,
+    GrantRequestBody, ProjectionBatch, GRANT_TTL_RANGE,
+};
+use task_runtime_core::reason::ReasonCode;
+use task_runtime_core::rfc9421::{sign, RequestParts, SignatureParams};
+use task_runtime_core::strict_json;
+
+const MAX_TIMEOUT_MS: u64 = 120_000;
+const MAX_RESPONSE_BYTES: u64 = 1_048_576;
+const WINDOW_SECONDS: i64 = 60;
+const MAX_POLL_LIMIT: u32 = 50;
+
+/// Returns the current Unix time in seconds. A clock before the epoch reads as zero.
+pub fn system_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// The source of the Unix time that each signature window starts from.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Returns true when the text is a coordinator identifier: 1 to 128 characters of `A-Z`, `a-z`,
+/// `0-9`, `.`, `_`, and `-`.
+pub fn valid_coordinator_id(text: &str) -> bool {
+    (1..=128).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// The settings of the coordinator client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorConfig {
+    /// The identifier of the coordinator. A task names it to bind its work to this coordinator.
+    pub coordinator_id: String,
+    /// The HTTPS origin of the coordinator.
+    pub origin: Origin,
+    /// The key identifier that the coordinator uses to find the request key.
+    pub keyid: String,
+    /// The timeout of one exchange, in milliseconds, from 1 to 120000.
+    pub timeout_ms: u64,
+}
+
+/// The HTTP coordinator client.
+pub struct HttpCoordinatorClient {
+    config: CoordinatorConfig,
+    key: SigningKey,
+    transport: Option<Arc<dyn HttpTransport>>,
+    clock: Clock,
+}
+
+impl HttpCoordinatorClient {
+    /// Builds the client from its settings, its Ed25519 request key seed, and its transport.
+    ///
+    /// The coordinator identifier must pass [`valid_coordinator_id`], the key identifier must be
+    /// a valid signature key identifier, and the timeout must be from 1 to 120000 milliseconds.
+    /// Otherwise the call is `INPUT_AMBIGUOUS`.
+    pub fn new(
+        config: CoordinatorConfig,
+        seed: &[u8; 32],
+        transport: Option<Arc<dyn HttpTransport>>,
+    ) -> Result<Self, ReasonCode> {
+        if !(1..=MAX_TIMEOUT_MS).contains(&config.timeout_ms)
+            || !valid_coordinator_id(&config.coordinator_id)
+        {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        SignatureParams::new(&config.keyid, 0, 1, "0123456789abcdef")?;
+        Ok(Self {
+            config,
+            key: SigningKey::from_bytes(seed),
+            transport,
+            clock: Arc::new(system_unix_seconds),
+        })
+    }
+
+    /// Replaces the clock. A test uses it to fix the signature window.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Sends one signed exchange and returns the response, or the reason it failed.
+    async fn exchange(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        query: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<HttpResponse, ReasonCode> {
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or(ReasonCode::DependencyUnavailable)?;
+        let now = (self.clock)();
+        let nonce = random_nonce();
+        let params = SignatureParams::new(&self.config.keyid, now, now + WINDOW_SECONDS, &nonce)?;
+        let method_text = match method {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+        };
+        let empty = Vec::new();
+        let signed_body = body.as_deref().unwrap_or(&empty);
+        let parts = RequestParts {
+            method: method_text,
+            authority: self.config.origin.host(),
+            path,
+            query,
+            body: signed_body,
+        };
+        let fields = sign(&self.key, &parts, &params)?;
+        let target = match query {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        };
+        let mut request = HttpRequest::new(
+            method,
+            self.config.origin.clone(),
+            target,
+            body,
+            self.config.timeout_ms,
+            MAX_RESPONSE_BYTES,
+        )
+        .with_header("Content-Digest", &fields.content_digest)?
+        .with_header("Signature-Input", &fields.signature_input)?
+        .with_header("Signature", &fields.signature)?;
+        if method == HttpMethod::Post {
+            request = request.with_header("Content-Type", "application/json")?;
+        }
+        transport.send(request).await.map_err(|error| match error {
+            TransportError::Timeout | TransportError::Transport => {
+                ReasonCode::CoordinatorUnavailable
+            }
+        })
+    }
+
+    /// Sends a write and reads its envelope, which must carry data.
+    async fn write(&self, path: &str, body: Vec<u8>) -> Result<(), ReasonCode> {
+        let response = self
+            .exchange(HttpMethod::Post, path, None, Some(body))
+            .await?;
+        read_envelope::<Value>(response.status, &response.body).map(|_| ())
+    }
+}
+
+/// Returns a fresh nonce of 24 random bytes, in the URL-safe alphabet with no padding.
+fn random_nonce() -> String {
+    use rand::RngExt;
+    let mut bytes = [0u8; 24];
+    rand::rng().fill(&mut bytes);
+    url_encode(&bytes)
+}
+
+#[async_trait]
+impl CoordinatorClient for HttpCoordinatorClient {
+    fn coordinator_id(&self) -> &str {
+        &self.config.coordinator_id
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        if self.transport.is_some() {
+            Capabilities::of(&[Capability::CoordinatorExchange])
+        } else {
+            Capabilities::none()
+        }
+    }
+
+    async fn poll(&self, after: u64, limit: u32) -> Result<FeedPage, ReasonCode> {
+        if !(1..=MAX_POLL_LIMIT).contains(&limit) {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        let query = format!("after={after}&limit={limit}");
+        let response = self
+            .exchange(
+                HttpMethod::Get,
+                "/v1/coordination/items",
+                Some(&query),
+                None,
+            )
+            .await?;
+        read_envelope(response.status, &response.body)
+    }
+
+    async fn submit_approval_request(&self, body: &ApprovalRequestBody) -> Result<(), ReasonCode> {
+        self.write(
+            "/v1/coordination/approval-requests",
+            strict_json::to_vec(body),
+        )
+        .await
+    }
+
+    async fn submit_grant_request(&self, body: &GrantRequestBody) -> Result<(), ReasonCode> {
+        if !GRANT_TTL_RANGE.contains(&body.requested_ttl_seconds) {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        self.write("/v1/coordination/grant-requests", strict_json::to_vec(body))
+            .await
+    }
+
+    async fn submit_projections(&self, batch: &ProjectionBatch) -> Result<(), ReasonCode> {
+        self.write("/v1/coordination/projections", strict_json::to_vec(batch))
+            .await
+    }
+
+    async fn current_authority(
+        &self,
+        query: &AuthorityQuery,
+    ) -> Result<AuthorityDecision, ReasonCode> {
+        let response = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/current-authority",
+                None,
+                Some(strict_json::to_vec(query)),
+            )
+            .await?;
+        read_envelope(response.status, &response.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::transport::ScriptedTransport;
+    use crate::transport::HttpResponse;
+    use ed25519_dalek::VerifyingKey;
+    use task_runtime_core::coordinator::{Decision, FeedItemType};
+    use task_runtime_core::rfc9421::{verify, RequestParts, SignedFields};
+
+    const SEED: [u8; 32] = [11u8; 32];
+
+    fn config() -> CoordinatorConfig {
+        CoordinatorConfig {
+            coordinator_id: "coordinator-1".to_owned(),
+            origin: Origin::parse("https://coordinator.example").unwrap(),
+            keyid: "request-key-1".to_owned(),
+            timeout_ms: 5_000,
+        }
+    }
+
+    fn client(
+        script: Vec<Result<HttpResponse, TransportError>>,
+    ) -> (HttpCoordinatorClient, Arc<ScriptedTransport>) {
+        let transport = Arc::new(ScriptedTransport::new(script));
+        let shared: Arc<dyn HttpTransport> = transport.clone();
+        let client = HttpCoordinatorClient::new(config(), &SEED, Some(shared))
+            .unwrap()
+            .with_clock(Arc::new(|| 1_700_000_000));
+        (client, transport)
+    }
+
+    fn ok(status: u16, body: &str) -> Result<HttpResponse, TransportError> {
+        Ok(HttpResponse {
+            status,
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    fn verifying() -> VerifyingKey {
+        SigningKey::from_bytes(&SEED).verifying_key()
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_poll_is_a_signed_get_that_verifies_under_the_request_key() {
+        let page = r#"{"ok":true,"data":{"items":[{"feed_seq":1,"item_id":"item-1","item_type":"cancel_request","unit_id":"unit-1","payload":{},"created_at":1700000000}],"last_seq":1,"poll_after_seconds":5},"meta":{}}"#;
+        let (client, transport) = client(vec![ok(200, page)]);
+        let result = client.poll(0, 50).await.unwrap();
+        assert_eq!(result.items[0].item_type, FeedItemType::CancelRequest);
+        let sent = transport.requests();
+        assert_eq!(sent[0].method, HttpMethod::Get);
+        assert_eq!(sent[0].path, "/v1/coordination/items?after=0&limit=50");
+        assert_eq!(sent[0].body, None);
+        let fields = SignedFields {
+            content_digest: header(&sent[0].headers, "Content-Digest").to_owned(),
+            signature_input: header(&sent[0].headers, "Signature-Input").to_owned(),
+            signature: header(&sent[0].headers, "Signature").to_owned(),
+        };
+        let parts = RequestParts {
+            method: "GET",
+            authority: "coordinator.example",
+            path: "/v1/coordination/items",
+            query: Some("after=0&limit=50"),
+            body: &[],
+        };
+        let params = verify(&verifying(), &parts, &fields, 1_700_000_001).unwrap();
+        assert_eq!(params.keyid(), "request-key-1");
+        assert!(!sent[0].authorization_present);
+    }
+
+    #[tokio::test]
+    async fn a_grant_request_carries_a_digest_of_its_exact_body() {
+        let (client, transport) = client(vec![ok(200, r#"{"ok":true,"data":{},"meta":{}}"#)]);
+        let body = GrantRequestBody {
+            grant_request_id: "grant-1".to_owned(),
+            unit_id: "unit-1".to_owned(),
+            scope_summary: "read one file".to_owned(),
+            requested_ttl_seconds: 600,
+            idempotency_key: "key-1".to_owned(),
+        };
+        client.submit_grant_request(&body).await.unwrap();
+        let sent = transport.requests();
+        assert_eq!(sent[0].path, "/v1/coordination/grant-requests");
+        let bytes = sent[0].body.clone().unwrap();
+        assert_eq!(
+            header(&sent[0].headers, "Content-Digest"),
+            task_runtime_core::rfc9421::content_digest(&bytes)
+        );
+        assert_eq!(header(&sent[0].headers, "Content-Type"), "application/json");
+    }
+
+    #[tokio::test]
+    async fn an_out_of_range_grant_lifetime_is_refused_before_any_exchange() {
+        let (client, transport) = client(vec![]);
+        let body = GrantRequestBody {
+            grant_request_id: "grant-1".to_owned(),
+            unit_id: "unit-1".to_owned(),
+            scope_summary: "x".to_owned(),
+            requested_ttl_seconds: 59,
+            idempotency_key: "key-1".to_owned(),
+        };
+        assert_eq!(
+            client.submit_grant_request(&body).await,
+            Err(ReasonCode::InputAmbiguous)
+        );
+        assert!(transport.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_authority_check_reads_the_decision_and_maps_refusals() {
+        let allow = r#"{"ok":true,"data":{"decision":"allow","retryable":false,"reason_code":"OK","valid_until":null},"meta":{}}"#;
+        let (client, _) = client(vec![
+            ok(200, allow),
+            ok(
+                403,
+                r#"{"ok":false,"error":{"code":"TENANT_CLOSED","retryable":false},"meta":{}}"#,
+            ),
+            Err(TransportError::Timeout),
+        ]);
+        let query = AuthorityQuery {
+            unit_id: "unit-1".to_owned(),
+            grant_request_id: None,
+            approval_id: None,
+            core_digest: None,
+        };
+        let decision = client.current_authority(&query).await.unwrap();
+        assert_eq!(decision.decision, Decision::Allow);
+        assert_eq!(
+            client.current_authority(&query).await.unwrap_err(),
+            ReasonCode::CoordinatorRefused
+        );
+        assert_eq!(
+            client.current_authority(&query).await.unwrap_err(),
+            ReasonCode::CoordinatorUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_transport_declares_nothing_and_sends_nothing() {
+        let client = HttpCoordinatorClient::new(config(), &SEED, None).unwrap();
+        assert!(!client.capabilities().has(Capability::CoordinatorExchange));
+        assert_eq!(
+            client.poll(0, 1).await.unwrap_err(),
+            ReasonCode::DependencyUnavailable
+        );
+    }
+
+    #[test]
+    fn a_timeout_outside_the_bound_is_refused() {
+        let mut bad = config();
+        bad.timeout_ms = 0;
+        assert!(HttpCoordinatorClient::new(bad, &SEED, None).is_err());
+    }
+
+    #[test]
+    fn an_unusable_coordinator_identifier_is_refused() {
+        let mut bad = config();
+        bad.coordinator_id = String::new();
+        assert!(HttpCoordinatorClient::new(bad, &SEED, None).is_err());
+        let mut spaced = config();
+        spaced.coordinator_id = "coordinator 1".to_owned();
+        assert!(HttpCoordinatorClient::new(spaced, &SEED, None).is_err());
+        let client = HttpCoordinatorClient::new(config(), &SEED, None).unwrap();
+        assert_eq!(client.coordinator_id(), "coordinator-1");
+    }
+}

@@ -11,6 +11,7 @@
 mod approval_requests;
 mod backup;
 mod budget;
+mod coordinator;
 mod dispatch;
 mod evidence;
 mod fault;
@@ -27,6 +28,10 @@ mod writer;
 pub use approval_requests::ApprovalRequest;
 pub use backup::{database_identity, latest_schema, stored_schema, DatabaseIdentity};
 pub use budget::{ReservationOwner, StoredLedger, StoredReservation};
+pub use coordinator::{
+    CancelCause, CredentialRecord, CredentialState, ImportResult, ImportedItem, ImportedOutcome,
+    KeyAlgorithm, OutboxRow, PendingCancellation, OUTBOX_MAX_BYTES, OUTBOX_MAX_ROWS,
+};
 pub use dispatch::{
     ApprovalUse, IntentOutcome, IntentRequest, MarkerOutcome, MarkerRequest, NoEffectRequest,
     ReceiptRequest, RecoveryDisposition, RecoveryItem, Reply, TaskUpdate,

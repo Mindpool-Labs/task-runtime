@@ -4,10 +4,14 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Strict base64 for the standard and URL-safe alphabets.
+pub mod base64;
 /// Integer budget reservation and settlement arithmetic.
 pub mod budget;
 /// RFC 8785 canonical JSON for typed runtime values.
 pub mod canonical;
+/// Wire forms of the optional external coordinator.
+pub mod coordinator;
 /// SHA-256 digest parsing and formatting.
 pub mod digest;
 /// Safe runtime error records.
@@ -24,6 +28,8 @@ pub mod profile;
 pub mod reason;
 /// Versioned runtime record contracts.
 pub mod records;
+/// RFC 9421 HTTP message signatures for the coordinator request profile.
+pub mod rfc9421;
 /// The roles of an authenticated local peer.
 pub mod roles;
 /// Schema version compatibility.
@@ -32,3 +38,5 @@ pub mod schema;
 pub mod state;
 /// Strict JSON reading and plain JSON writing.
 pub mod strict_json;
+/// Offline verification of WebAuthn assertions over canonical statements.
+pub mod webauthn;

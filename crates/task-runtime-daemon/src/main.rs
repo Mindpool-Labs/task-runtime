@@ -55,6 +55,10 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     let runtime = config
         .build_runtime()
         .map_err(|failure| failure.to_string())?;
+    config
+        .attach_coordinator(&runtime)
+        .await
+        .map_err(|failure| failure.to_string())?;
     let report = runtime
         .recover()
         .await
@@ -65,6 +69,12 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         manual = report.manual.len(),
         "recovery finished"
     );
+    if let Ok(service) = runtime.coordinator() {
+        let applied = service
+            .drain_pending_cancellations()
+            .map_err(|failure| format!("the coordinator drain failed: {}", failure.reason_code))?;
+        tracing::info!(applied, "pending coordinator cancellations applied");
+    }
     let listener =
         bind(&config.socket_path, config.socket_mode).map_err(|failure| failure.to_string())?;
     tracing::info!(socket = %config.socket_path.display(), "serving");

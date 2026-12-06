@@ -411,6 +411,41 @@ impl DaemonConfig {
         Runtime::new(store, adapters, self.runtime.clone(), lock)
             .map_err(|failure| build(failure.message))
     }
+
+    /// Attaches the coordinator client when the adapters file configures one.
+    ///
+    /// The request key is the secret of the configured name, and it must hold exactly 32 bytes.
+    /// Without a configured coordinator, the call changes nothing.
+    pub async fn attach_coordinator(&self, runtime: &Runtime) -> Result<(), ConfigError> {
+        use task_runtime_adapters::traits::SecretSource as _;
+        let Some(settings) = &self.adapters.coordinator else {
+            return Ok(());
+        };
+        let build = |text: String| ConfigError::Build(text);
+        let source = FileSecretSource {
+            dir: self.sources.secrets_dir.clone(),
+        };
+        let secret = source
+            .resolve(&settings.credential_ref)
+            .await
+            .map_err(|reason| build(format!("the coordinator key is refused: {reason}")))?;
+        let seed: [u8; 32] = secret
+            .expose()
+            .try_into()
+            .map_err(|_| build("the coordinator key is not 32 bytes".to_owned()))?;
+        let transport = task_runtime_adapters::reference::http_transport::RustlsHttpTransport::new(
+        )
+        .map_err(|reason| build(format!("the coordinator transport is refused: {reason}")))?;
+        let client = task_runtime_adapters::reference::coordinator::HttpCoordinatorClient::new(
+            settings.config.clone(),
+            &seed,
+            Some(Arc::new(transport)),
+        )
+        .map_err(|reason| build(format!("the coordinator client is refused: {reason}")))?;
+        runtime
+            .attach_coordinator(Arc::new(client))
+            .map_err(|failure| build(failure.message))
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +527,34 @@ runtime_identity = {{ id = "runtime-a", version = "1.0.0", digest = "sha-256:{ze
             DaemonConfig::parse(&loose, Path::new("/etc")),
             Err(ConfigError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn a_configured_coordinator_section_reaches_the_daemon_config() {
+        let plain = DaemonConfig::parse(&sample(""), Path::new("/etc")).unwrap();
+        assert!(
+            plain.adapters.coordinator.is_none(),
+            "no section, no coordinator"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let text = std::fs::read_to_string(fixtures().join("config/adapters.toml")).unwrap();
+        let section = "\n[coordinator]\ncoordinator_id = \"coordinator-1\"\norigin = \"https://coordinator.example\"\nkeyid = \"request-key-1\"\ntimeout_ms = 5000\ncredential_ref = \"coordinator-request-key\"\n";
+        let adapters = dir.path().join("adapters.toml");
+        std::fs::write(&adapters, format!("{text}{section}")).unwrap();
+        let fixture_adapters = fixtures().join("config/adapters.toml");
+        let daemon = sample("").replace(
+            &fixture_adapters.display().to_string(),
+            &adapters.display().to_string(),
+        );
+        let config = DaemonConfig::parse(&daemon, Path::new("/etc")).unwrap();
+        let coordinator = config
+            .adapters
+            .coordinator
+            .expect("the coordinator is configured");
+        assert_eq!(coordinator.config.coordinator_id, "coordinator-1");
+        assert_eq!(coordinator.config.keyid, "request-key-1");
+        assert_eq!(coordinator.credential_ref, "coordinator-request-key");
     }
 
     #[test]

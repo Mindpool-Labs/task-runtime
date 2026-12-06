@@ -93,6 +93,9 @@ pub(crate) struct Inner {
     pub(crate) claims: Mutex<()>,
     /// Holds the lock of the state directory until the last clone of the runtime drops.
     pub(crate) _lock: StateDirLock,
+    /// The optional external coordinator client. It is set once, before the runtime serves.
+    pub(crate) coordinator:
+        std::sync::OnceLock<Arc<dyn task_runtime_adapters::traits::CoordinatorClient>>,
 }
 
 /// The runtime. Clones share one store, one set of adapters, and one set of run loops.
@@ -221,8 +224,33 @@ impl Runtime {
                 last_reading: Mutex::new(None),
                 claims: Mutex::new(()),
                 _lock: lock,
+                coordinator: std::sync::OnceLock::new(),
             }),
         })
+    }
+
+    /// Attaches the optional coordinator client. The first attachment stays, and a second one is
+    /// refused with `INPUT_AMBIGUOUS`.
+    pub fn attach_coordinator(
+        &self,
+        client: Arc<dyn task_runtime_adapters::traits::CoordinatorClient>,
+    ) -> Result<(), RuntimeError> {
+        self.inner.coordinator.set(client).map_err(|_| {
+            error(
+                ReasonCode::InputAmbiguous,
+                "a coordinator is already attached",
+            )
+        })
+    }
+
+    /// Returns the coordinator service. Without an attached client it is `DEPENDENCY_UNAVAILABLE`.
+    pub fn coordinator(&self) -> Result<crate::coordinator::CoordinatorService, RuntimeError> {
+        let client = self
+            .inner
+            .coordinator
+            .get()
+            .ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
+        crate::coordinator::CoordinatorService::new(self.clone(), Arc::clone(client))
     }
 
     /// Sets the fault point of the store that this runtime writes to, or clears it. The point stays

@@ -3,8 +3,8 @@
 use clap::Parser;
 use std::path::Path;
 use task_runtime_cli::args::{
-    ApprovalCommand, Cli, Command, EvidenceCommand, ProfileCommand, Provenance, ReconcileCommand,
-    RestoreCommand, TaskCommand, DEFAULT_SOCKET,
+    ApprovalCommand, Cli, Command, CoordinatorCommand, EvidenceCommand, KeyAlgorithmArg,
+    ProfileCommand, Provenance, ReconcileCommand, RestoreCommand, TaskCommand, DEFAULT_SOCKET,
 };
 
 fn parse(list: &[&str]) -> Cli {
@@ -148,4 +148,104 @@ fn evidence_reconcile_and_restore_subcommands_parse() {
         parse(&["backup", "/var/backups/one"]).command,
         Command::Backup(_)
     ));
+}
+
+#[test]
+fn the_coordinator_subcommands_parse_their_flags() {
+    assert!(matches!(
+        parse(&["coordinator", "status"]).command,
+        Command::Coordinator(CoordinatorCommand::Status)
+    ));
+    assert!(matches!(
+        parse(&["coordinator", "poll"]).command,
+        Command::Coordinator(CoordinatorCommand::Poll)
+    ));
+    assert!(matches!(
+        parse(&["coordinator", "list-credentials"]).command,
+        Command::Coordinator(CoordinatorCommand::ListCredentials)
+    ));
+    match parse(&[
+        "coordinator",
+        "accept-credential",
+        "--credential-id",
+        "cred-1",
+        "--identity-source",
+        "source-1",
+        "--person-subject",
+        "local:operator-1",
+        "--key-algorithm",
+        "es256",
+        "--public-key",
+        "AAAA",
+        "--rp-id",
+        "relying-party.example",
+        "--origin",
+        "https://relying-party.example",
+    ])
+    .command
+    {
+        Command::Coordinator(CoordinatorCommand::AcceptCredential {
+            credential_id,
+            key_algorithm,
+            ..
+        }) => {
+            assert_eq!(credential_id, "cred-1");
+            assert_eq!(key_algorithm, KeyAlgorithmArg::Es256);
+        }
+        other => panic!("the accept subcommand did not parse: {other:?}"),
+    }
+    match parse(&[
+        "coordinator",
+        "withdraw-credential",
+        "--credential-id",
+        "cred-1",
+    ])
+    .command
+    {
+        Command::Coordinator(CoordinatorCommand::WithdrawCredential { credential_id }) => {
+            assert_eq!(credential_id, "cred-1");
+        }
+        other => panic!("the withdraw subcommand did not parse: {other:?}"),
+    }
+}
+
+#[test]
+fn a_coordinator_subcommand_with_a_missing_or_unknown_flag_is_refused() {
+    let missing = Cli::try_parse_from([
+        "task-runtime",
+        "coordinator",
+        "accept-credential",
+        "--credential-id",
+        "cred-1",
+    ]);
+    assert!(missing.is_err(), "the accept subcommand needs its flags");
+    let unknown = Cli::try_parse_from([
+        "task-runtime",
+        "coordinator",
+        "withdraw-credential",
+        "--credential-id",
+        "cred-1",
+        "--force",
+    ]);
+    assert!(unknown.is_err(), "an unknown flag is refused");
+    let algorithm = Cli::try_parse_from([
+        "task-runtime",
+        "coordinator",
+        "accept-credential",
+        "--credential-id",
+        "cred-1",
+        "--identity-source",
+        "source-1",
+        "--person-subject",
+        "local:operator-1",
+        "--key-algorithm",
+        "rsa",
+        "--public-key",
+        "AAAA",
+        "--rp-id",
+        "relying-party.example",
+        "--origin",
+        "https://relying-party.example",
+    ]);
+    assert!(algorithm.is_err(), "only ed25519 and es256 are algorithms");
 }
