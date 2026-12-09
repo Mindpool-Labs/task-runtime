@@ -40,3 +40,5 @@ pub mod state;
 pub mod strict_json;
 /// Offline verification of WebAuthn assertions over canonical statements.
 pub mod webauthn;
+/// Workspace coordination feed, takeover descriptors, direct HPKE ingress, and inference receipts.
+pub mod workspace_coord;

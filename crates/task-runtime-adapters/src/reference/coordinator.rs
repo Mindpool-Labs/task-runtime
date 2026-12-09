@@ -23,6 +23,7 @@ use task_runtime_core::coordinator::{
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::rfc9421::{sign, RequestParts, SignatureParams};
 use task_runtime_core::strict_json;
+use task_runtime_core::workspace_coord::{PublishTakeoverDescriptorBody, WorkspaceFeedPage};
 
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const MAX_RESPONSE_BYTES: u64 = 1_048_576;
@@ -238,6 +239,40 @@ impl CoordinatorClient for HttpCoordinatorClient {
             .await?;
         read_envelope(response.status, &response.body)
     }
+
+    async fn poll_workspace_items(
+        &self,
+        after: u64,
+        limit: u32,
+    ) -> Result<WorkspaceFeedPage, ReasonCode> {
+        if !(1..=MAX_POLL_LIMIT).contains(&limit) {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        let query = format!("after={after}&limit={limit}");
+        let response = self
+            .exchange(
+                HttpMethod::Get,
+                "/v1/coordination/workspace-items",
+                Some(&query),
+                None,
+            )
+            .await?;
+        read_envelope(response.status, &response.body)
+    }
+
+    async fn publish_takeover_descriptor(
+        &self,
+        body: &PublishTakeoverDescriptorBody,
+    ) -> Result<(), ReasonCode> {
+        if body.signed_descriptor.len() < 32 || body.signed_descriptor.len() > 1024 {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        self.write(
+            "/v1/coordination/takeover-descriptors",
+            strict_json::to_vec(body),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -411,5 +446,36 @@ mod tests {
         assert!(HttpCoordinatorClient::new(spaced, &SEED, None).is_err());
         let client = HttpCoordinatorClient::new(config(), &SEED, None).unwrap();
         assert_eq!(client.coordinator_id(), "coordinator-1");
+    }
+
+    #[tokio::test]
+    async fn workspace_feed_poll_and_takeover_descriptor_publish_are_rfc9421_signed() {
+        let page = r#"{"ok":true,"data":{"items":[{"feed_seq":2,"item_id":"wi-1","item_type":"takeover_request","unit_id":"unit-1","payload":{"takeover_request_id":"tk_01"},"created_at":1700000000}],"last_seq":2,"poll_after_seconds":5},"meta":{}}"#;
+        let (client, transport) = client(vec![
+            ok(200, page),
+            ok(200, r#"{"ok":true,"data":{},"meta":{}}"#),
+        ]);
+        let feed = client.poll_workspace_items(0, 25).await.unwrap();
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(
+            feed.items[0].item_type,
+            task_runtime_core::workspace_coord::WorkspaceFeedItemType::TakeoverRequest
+        );
+        let body = PublishTakeoverDescriptorBody {
+            workspace_task_id: "wt-1".to_owned(),
+            unit_id: "unit-1".to_owned(),
+            takeover_request_id: "tk_01".to_owned(),
+            signed_descriptor: "a".repeat(64),
+            expires_at: 1_700_000_060,
+        };
+        client.publish_takeover_descriptor(&body).await.unwrap();
+        let sent = transport.requests();
+        assert_eq!(
+            sent[0].path,
+            "/v1/coordination/workspace-items?after=0&limit=25"
+        );
+        assert_eq!(sent[1].path, "/v1/coordination/takeover-descriptors");
+        assert!(!sent[0].authorization_present);
+        assert!(!sent[1].authorization_present);
     }
 }
