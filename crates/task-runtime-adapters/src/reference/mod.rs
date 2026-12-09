@@ -19,6 +19,7 @@ pub mod policy;
 pub mod profile_source;
 pub mod revocation;
 pub mod secrets;
+pub mod target_browser;
 pub mod target_merge_change;
 pub mod target_open_pr;
 pub mod target_push_branch;

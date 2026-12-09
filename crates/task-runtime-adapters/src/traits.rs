@@ -26,6 +26,7 @@ use task_runtime_core::records::policy::PolicyRecord;
 use task_runtime_core::records::BoundedValue;
 use task_runtime_core::roles::Role;
 use task_runtime_core::schema::SchemaVersion;
+use task_runtime_core::workspace_coord::{PublishTakeoverDescriptorBody, WorkspaceFeedPage};
 use zeroize::Zeroizing;
 
 /// One entry of the role map: the roles and organizations granted to one local user.
@@ -510,4 +511,15 @@ pub trait CoordinatorClient: Send + Sync {
         &self,
         query: &AuthorityQuery,
     ) -> Result<AuthorityDecision, ReasonCode>;
+    /// Reads the workspace coordination feed after a position, up to `limit` items.
+    async fn poll_workspace_items(
+        &self,
+        after: u64,
+        limit: u32,
+    ) -> Result<WorkspaceFeedPage, ReasonCode>;
+    /// Publishes an opaque signed browser takeover descriptor for an authorized request.
+    async fn publish_takeover_descriptor(
+        &self,
+        body: &PublishTakeoverDescriptorBody,
+    ) -> Result<(), ReasonCode>;
 }
