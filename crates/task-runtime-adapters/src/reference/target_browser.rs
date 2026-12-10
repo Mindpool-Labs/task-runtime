@@ -157,6 +157,23 @@ impl BrowserAction {
                 }
                 BrowserOperationKind::Navigate
             }
+            "browser_snapshot"
+            | "browser_screenshot"
+            | "browser_scroll"
+            | "browser_wait"
+            | "browser_click"
+            | "browser_fill" => {
+                if action != method {
+                    return Err(ReasonCode::InputAmbiguous);
+                }
+                BrowserOperationKind::Inspect
+            }
+            "browser_submit" | "browser_upload" => {
+                if action != method {
+                    return Err(ReasonCode::InputAmbiguous);
+                }
+                BrowserOperationKind::SideEffect
+            }
             "browser_action" => classify_browser_action(action)?,
             _ => return Err(ReasonCode::InputAmbiguous),
         };
@@ -200,6 +217,29 @@ impl ActionAdapter for BrowserAction {
                     return Err(ReasonCode::InputAmbiguous);
                 }
                 ("navigate", "")
+            }
+            "browser_snapshot"
+            | "browser_screenshot"
+            | "browser_scroll"
+            | "browser_wait"
+            | "browser_click"
+            | "browser_fill"
+            | "browser_submit"
+            | "browser_upload" => {
+                let selector = match object.get("selector") {
+                    Some(Value::String(s)) => s.as_str(),
+                    None => "",
+                    _ => return Err(ReasonCode::InputAmbiguous),
+                };
+                let allowed_keys = if object.contains_key("selector") {
+                    3
+                } else {
+                    2
+                };
+                if object.len() != allowed_keys {
+                    return Err(ReasonCode::InputAmbiguous);
+                }
+                (method, selector)
             }
             "browser_action" => {
                 let action_name = text_member(object, "action")?;
@@ -334,17 +374,19 @@ fn extract_https_origin(url: &str) -> Result<String, ReasonCode> {
     let rest = url
         .strip_prefix("https://")
         .ok_or(ReasonCode::InputAmbiguous)?;
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .ok_or(ReasonCode::InputAmbiguous)?;
-    if authority.contains('@') {
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') || authority.contains('?') || authority.contains('#') {
         return Err(ReasonCode::InputAmbiguous);
     }
     let origin = format!("https://{authority}");
     if !task_runtime_core::workspace_coord::is_valid_https_origin(&origin) {
         return Err(ReasonCode::InputAmbiguous);
     }
+    let path_only = path_and_query.split(['?', '#']).next().unwrap_or("/");
+    let _ = task_runtime_core::browser_authority::normalize_canonical_path(path_only)?;
     Ok(origin)
 }
 

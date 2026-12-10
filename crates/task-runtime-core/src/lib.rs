@@ -6,6 +6,8 @@
 
 /// Strict base64 for the standard and URL-safe alphabets.
 pub mod base64;
+/// Customer-local browser mutation authority, FIDO2 challenge binding, and takeover state machine.
+pub mod browser_authority;
 /// Integer budget reservation and settlement arithmetic.
 pub mod budget;
 /// RFC 8785 canonical JSON for typed runtime values.
