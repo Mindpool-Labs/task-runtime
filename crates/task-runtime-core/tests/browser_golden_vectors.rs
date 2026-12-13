@@ -20,8 +20,8 @@ fn golden_v1_mutation_commitment_matches_ne_protocol_verbatim() {
         method: "POST".to_owned(),
         canonical_origin: "https://tickets.example.gov".to_owned(),
         exact_canonical_path: "/api/v1/tickets/close".to_owned(),
-        canonical_query_sha256:
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+        canonical_query_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            .to_owned(),
         content_type: "application/json".to_owned(),
         allowlisted_headers_sha256: "11".repeat(32),
         selected_credential_id: Some("portal-oidc".to_owned()),
@@ -31,8 +31,7 @@ fn golden_v1_mutation_commitment_matches_ne_protocol_verbatim() {
 
     let digest = compute_mutation_commitment_v1_hex(&input).expect("golden commitment computes");
     assert_eq!(
-        digest,
-        "269afa179fb699e5a04e6d008d93cbc74cde33882bdd64769711b3df184b82b5",
+        digest, "269afa179fb699e5a04e6d008d93cbc74cde33882bdd64769711b3df184b82b5",
         "must match ne-protocol::browser_tool::compute_mutation_commitment_v1_hex byte-for-byte"
     );
 }
@@ -47,8 +46,14 @@ fn golden_all_nine_canonical_browser_tools_match_static_classes() {
         ("browser_wait", CanonicalBrowserToolClass::Read),
         ("browser_click", CanonicalBrowserToolClass::Read),
         ("browser_fill", CanonicalBrowserToolClass::Read),
-        ("browser_submit", CanonicalBrowserToolClass::MutatingSideEffect),
-        ("browser_upload", CanonicalBrowserToolClass::MutatingSideEffect),
+        (
+            "browser_submit",
+            CanonicalBrowserToolClass::MutatingSideEffect,
+        ),
+        (
+            "browser_upload",
+            CanonicalBrowserToolClass::MutatingSideEffect,
+        ),
     ];
     for (tool, class) in expected {
         assert_eq!(classify_canonical_browser_tool(tool), Some(class));

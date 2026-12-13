@@ -8,6 +8,7 @@
 pub mod base64;
 /// Customer-local browser mutation authority, FIDO2 challenge binding, and takeover state machine.
 pub mod browser_authority;
+pub mod browser_guard_v1;
 /// Integer budget reservation and settlement arithmetic.
 pub mod budget;
 /// RFC 8785 canonical JSON for typed runtime values.

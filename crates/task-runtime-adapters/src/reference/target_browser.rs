@@ -157,12 +157,8 @@ impl BrowserAction {
                 }
                 BrowserOperationKind::Navigate
             }
-            "browser_snapshot"
-            | "browser_screenshot"
-            | "browser_scroll"
-            | "browser_wait"
-            | "browser_click"
-            | "browser_fill" => {
+            "browser_snapshot" | "browser_screenshot" | "browser_scroll" | "browser_wait"
+            | "browser_click" | "browser_fill" => {
                 if action != method {
                     return Err(ReasonCode::InputAmbiguous);
                 }
@@ -218,14 +214,8 @@ impl ActionAdapter for BrowserAction {
                 }
                 ("navigate", "")
             }
-            "browser_snapshot"
-            | "browser_screenshot"
-            | "browser_scroll"
-            | "browser_wait"
-            | "browser_click"
-            | "browser_fill"
-            | "browser_submit"
-            | "browser_upload" => {
+            "browser_snapshot" | "browser_screenshot" | "browser_scroll" | "browser_wait"
+            | "browser_click" | "browser_fill" | "browser_submit" | "browser_upload" => {
                 let selector = match object.get("selector") {
                     Some(Value::String(s)) => s.as_str(),
                     None => "",

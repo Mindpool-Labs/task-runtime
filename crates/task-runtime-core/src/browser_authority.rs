@@ -48,13 +48,10 @@ pub enum CanonicalBrowserToolClass {
 #[must_use]
 pub fn classify_canonical_browser_tool(tool: &str) -> Option<CanonicalBrowserToolClass> {
     match tool {
-        "browser_navigate"
-        | "browser_snapshot"
-        | "browser_screenshot"
-        | "browser_scroll"
-        | "browser_wait"
-        | "browser_click"
-        | "browser_fill" => Some(CanonicalBrowserToolClass::Read),
+        "browser_navigate" | "browser_snapshot" | "browser_screenshot" | "browser_scroll"
+        | "browser_wait" | "browser_click" | "browser_fill" => {
+            Some(CanonicalBrowserToolClass::Read)
+        }
         "browser_submit" | "browser_upload" => Some(CanonicalBrowserToolClass::MutatingSideEffect),
         _ => None,
     }
@@ -93,9 +90,7 @@ pub fn normalize_canonical_path(raw: &str) -> Result<String, ReasonCode> {
                 {
                     return Err(ReasonCode::InputAmbiguous);
                 }
-                if decoded.is_ascii_alphanumeric()
-                    || matches!(decoded, b'-' | b'.' | b'_' | b'~')
-                {
+                if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
                     return Err(ReasonCode::InputAmbiguous);
                 }
                 i += 3;
@@ -231,7 +226,8 @@ pub fn verify_hardware_assertion(
     {
         return Err(ReasonCode::ApprovalRequired);
     }
-    let sig_bytes = standard_decode(&envelope.signature_base64).map_err(|_| ReasonCode::ApprovalRequired)?;
+    let sig_bytes =
+        standard_decode(&envelope.signature_base64).map_err(|_| ReasonCode::ApprovalRequired)?;
     let sig = Signature::from_slice(&sig_bytes).map_err(|_| ReasonCode::ApprovalRequired)?;
     let msg = envelope.signing_bytes();
     enrolled_verifying_key
@@ -429,7 +425,8 @@ impl HeldMutationChallengeStore {
             challenge_hex,
             expires_at_unix: req.expires_at_unix,
         };
-        self.by_approval.insert(req.approval_id, req.capture_id.clone());
+        self.by_approval
+            .insert(req.approval_id, req.capture_id.clone());
         self.by_capture.insert(req.capture_id, record.clone());
         Ok(record)
     }
@@ -447,7 +444,10 @@ impl HeldMutationChallengeStore {
         if now_unix >= rec.expires_at_unix {
             return None;
         }
-        if constant_time_eq(rec.authorized_principal_id.as_bytes(), principal_id.as_bytes()) {
+        if constant_time_eq(
+            rec.authorized_principal_id.as_bytes(),
+            principal_id.as_bytes(),
+        ) {
             Some(rec)
         } else {
             None
@@ -474,7 +474,10 @@ impl HeldMutationChallengeStore {
             || assertion.unit_id != unit_id
             || now_unix >= assertion.exp_unix
             || now_unix >= rec.expires_at_unix
-            || !constant_time_eq(rec.commitment_v1_hex.as_bytes(), commitment_v1_hex.as_bytes())
+            || !constant_time_eq(
+                rec.commitment_v1_hex.as_bytes(),
+                commitment_v1_hex.as_bytes(),
+            )
             || !constant_time_eq(
                 rec.authorized_principal_id.as_bytes(),
                 assertion.principal_id.as_bytes(),
@@ -700,7 +703,10 @@ impl TakeoverAuthorityManager {
     /// Return whether agent tool dispatch is currently fenced for `unit_id`.
     #[must_use]
     pub fn is_agent_fenced(&self, unit_id: &str) -> bool {
-        !matches!(self.units.get(unit_id), None | Some(TakeoverUnitState::Idle))
+        !matches!(
+            self.units.get(unit_id),
+            None | Some(TakeoverUnitState::Idle)
+        )
     }
 
     /// Return the current takeover state for `unit_id`.
@@ -735,7 +741,10 @@ impl TakeoverAuthorityManager {
         {
             return Err(ReasonCode::ApprovalDigestMismatch);
         }
-        if self.consumed_hardware_challenges.contains_key(&assertion.challenge) {
+        if self
+            .consumed_hardware_challenges
+            .contains_key(&assertion.challenge)
+        {
             return Err(ReasonCode::ApprovalConsumed);
         }
         if self.consumed_hardware_challenges.len() >= MAX_JTI_CACHE_ENTRIES {
@@ -834,8 +843,7 @@ impl TakeoverAuthorityManager {
 
         let human_intent_secret = random_hex(16)?;
         let lease_exp = ctx.now_unix.saturating_add(lease_duration_secs);
-        let lease_token =
-            sign_lease_token(signing_key, &enclave_id, &ctx.unit_id, &jti, lease_exp);
+        let lease_token = sign_lease_token(signing_key, &enclave_id, &ctx.unit_id, &jti, lease_exp);
 
         self.units.insert(
             ctx.unit_id.clone(),
@@ -1196,7 +1204,10 @@ mod tests {
 
         // Active lease expiry reaps unconditionally into TornDown.
         let reaped = mgr.reap_expired_leases(now + 906);
-        assert_eq!(reaped, vec![("unit-1".to_owned(), "enc-human-1".to_owned())]);
+        assert_eq!(
+            reaped,
+            vec![("unit-1".to_owned(), "enc-human-1".to_owned())]
+        );
         assert!(mgr.is_agent_fenced("unit-1"));
 
         // Authenticated supervisor destruction confirmation clears TornDown -> Idle.
