@@ -241,6 +241,42 @@ impl Store {
     }
 }
 
+impl Tx<'_> {
+    /// Reads the durable host policy and reservations of one run.
+    pub fn governed_run(&self, id: &Id, epoch: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT state FROM governed_runs WHERE task_id=? AND epoch=?",
+                (
+                    id.as_str(),
+                    i64::try_from(epoch).map_err(|_| ReasonCode::InputAmbiguous)?,
+                ),
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// Lists runs for recovery before dispatch opens.
+    pub fn governed_keys(&self) -> Result<Vec<(String, u64)>, StoreError> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT task_id,epoch FROM governed_runs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    /// Persists a run inside the transaction that records its evidence.
+    pub fn put_governed_run(
+        &mut self,
+        id: &Id,
+        epoch: u64,
+        state: &[u8],
+    ) -> Result<(), StoreError> {
+        self.writable()?.execute("INSERT INTO governed_runs VALUES(?,?,?) ON CONFLICT(task_id,epoch) DO UPDATE SET state=excluded.state",(id.as_str(),i64::try_from(epoch).map_err(|_|ReasonCode::InputAmbiguous)?,state))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

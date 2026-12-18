@@ -39,6 +39,10 @@ impl Instant {
         Self(self.0.saturating_add(Duration::seconds(bounded)))
     }
 
+    /// Milliseconds since the Unix epoch, or zero before that epoch.
+    pub fn unix_ms(self) -> u64 {
+        u64::try_from(self.0.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+    }
     /// Returns the whole seconds since the Unix epoch, rounded down.
     pub fn unix_seconds(self) -> i64 {
         self.0.unix_timestamp()

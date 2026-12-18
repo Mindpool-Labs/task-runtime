@@ -155,6 +155,7 @@ impl Runtime {
         let selected = self.drainable()?;
         let mut work = Vec::with_capacity(selected.len());
         for (task, lease) in &selected {
+            let _guard = self.handoff(&task.task_id).lock_owned().await;
             let now = self.time_or(lease.issued_at);
             let requested = if lease.drain_state == DrainState::None && !ended(task) {
                 self.record_drain_request(&lease.lease_id, generation, now)
@@ -358,6 +359,13 @@ impl Runtime {
                 lease.lifecycle_generation = lease.lifecycle_generation.max(generation);
             }
             tx.update_lease(&lease, version)?;
+            crate::governance::close_run(
+                tx,
+                &lease.task_id,
+                lease.run_epoch,
+                now,
+                Some(lease.not_after.unix_ms()),
+            )?;
             chain(
                 tx,
                 "lease.drain-requested",

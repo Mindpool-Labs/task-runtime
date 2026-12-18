@@ -178,3 +178,85 @@ The bridge uses these codes:
 - `OUTCOME_UNKNOWN`: an inference request may have reached the endpoint.
 - `GRANT_MISSING`, `GRANT_EXPIRED`, `GRANT_REVOKED`, `POLICY_CHANGED`: no grant of the task
   covers a proposed action, or the policy changed.
+
+## Extended bridge v0.3
+
+The host selects v0.3 with `Runtime::start_task_v03`. This stores the policy before
+the channel opens. For an already admitted run, `Runtime::enable_v03` installs the
+policy once. A governed run cannot resume through the legacy entry point.
+The host supplies the admitted model identities, endpoint clearance, budget, and workflow
+permissions. A guest cannot select this mode or set a task, parent, run epoch, or call class.
+A v0.2 response never includes interrupts. The host omits an empty queue in both modes.
+
+### Delivery and receipt
+
+Both successful and refused v0.3 responses can have a top-level `pending_interrupts` array.
+Each entry contains `run_epoch`, `interrupt_seq`, `event_id`, and `interrupt`.
+The last member follows [the interrupt schema](../schemas/bridge-interrupt-v1.schema.json).
+The runtime repeats pending entries with the same identifiers until receipt. Use the sequence
+of each entry separately. Delivery order can differ from sequence order.
+
+| Request | Additional members | Result |
+|---|---|---|
+| `poll_interrupts` | None | Empty object. Pending entries travel on the envelope. |
+| `ack_interrupt` | `interrupt_seq` | Empty object. Repeated receipt is safe. |
+| `request_critic` | `authorization_id`, `files`, optional `role` equal to `critic` | `child_id` |
+
+Poll or acknowledge a new sequence at most once per 100 milliseconds. Earlier requests return `BUDGET_UNAVAILABLE`.
+A repeated acknowledgement succeeds without writing evidence.
+A receipt removes only that sequence from the host-bound run. It grants no permission.
+A batch contains at most eight entries, ordered by halt, drain, directive, then advisory.
+The queue holds 64 entries. Ordinary traffic stops at 61 so a halt, a drain, and a scope
+reduction can always be stored. Equal pending watermarks share one sequence.
+
+| Kind | Severity | Payload and deadline rules |
+|---|---|---|
+| `budget_watermark` | `advisory` | `unit` is `operations` or `tokens`. Counts are `budget_used_ppm` and `remaining_units`. Omit the deadline, including null. |
+| `lease_expiring` | `drain` | Supply `lease_expires_at_ms`. The required top-level `effective_deadline_ms` cannot be later. |
+| `approver_directive` | `directive` | Supply `directive_code`, `applied_policy_generation`, and optionally `pending_operation_digest`. Approval and denial refer to a specific operation. A narrower scope increments the generation and closes dispatch for this run. |
+| `browser_guard_intercept` | `directive` | Only the matching `guard_reason_code` and `allowed_alternative_code` are accepted. Page content is forbidden. |
+| `policy_revoked` | `halt` | Supply `revocation_reason_code` and `revoked_generation`. The host closes dispatch immediately, before it stops workspaces. |
+
+The host stores the event and the new authority state in one SQLite transaction.
+A task lock orders that commit against each broker send, model send, and child launch.
+The adapter accepts work on the first poll after the durable claim. The host releases
+the lock while it waits for the result. A timeout or missing terminal result leaves the
+reservation held. For v0.3, `get_action` reports an unknown outcome as `outcome_uncertain`.
+The host projects only identifiers and closed status codes. It withholds provider fields,
+credentials, and target response bodies from every inference destination.
+
+### Reviews and model placement
+
+A host-issued authorization binds the parent, epoch, generation, step, lease, and both
+budget units. Only a root with a hard cap and delegation permission can redeem it.
+A retry with the same bundle returns the existing live child. Another parent cannot
+consume the authorization. Writable subagents are refused.
+
+The `files` object maps allowlisted relative paths to UTF-8 strings. The maximum is
+128 files and 262144 content bytes, subject to the line limit. Each name is at most
+100 bytes. Components use ASCII letters, digits, dot, underscore, and hyphen. Empty
+components, dot, double dot, and file-directory collisions are refused. The host builds
+a USTAR image of regular files and hashes all sectors. The enclave adapter needs a
+host-owned image store configured with `with_data_root`. The create request carries
+`data_drive.image_digest` as 64 lowercase hexadecimal digits. The secondary drive is
+read-only. The host never mounts a guest file system.
+
+A Critic inherits the profile, admission, labels, obligations, and denials. Its depth is
+one and its action list is empty. It can use only capable endpoints common to its role
+and parent. Its channel calls `critic_inference` with the host-held child handle.
+At most two reviews can be active. The default lifetime limit is eight. An active
+child share is unavailable to the parent. After termination and final call settlement,
+the host charges actual usage once and returns the unused share. Accounting after
+revocation cannot restore dispatch authority.
+
+The host invokes `compact` synchronously. The task, admitted profile, compaction grant,
+and feasible supply list must all permit the same verified local owned endpoint.
+The host registry supplies the endpoint and model pair. The placement estimate must also name the `owned` tier.
+An empty intersection returns `COMPACTION_DENIED`. The default limit is 150000 parts
+per million of each original unit. A compaction query does not advance placement.
+Primary placement uses schema version 2. A changed or shortened message prefix
+increments `prefix_epoch` on dispatch. An append preserves the epoch.
+
+The signed export includes host decisions, interrupt sequences, review bindings, call
+claims, prefix epochs, and settlements. Offline verification checks the signature,
+hash links, parent and child bindings, generations, and call bounds without a live service.

@@ -94,6 +94,25 @@ impl Runtime {
         principal: &Principal,
         task_id: &Id,
     ) -> Result<Started, RuntimeError> {
+        self.start_with_policy(principal, task_id, None).await
+    }
+    /// Installs host authority in the admission transaction before opening the channel.
+    pub async fn start_task_v03(
+        &self,
+        principal: &Principal,
+        task_id: &Id,
+        policy: crate::governance::RunPolicy,
+    ) -> Result<Started, RuntimeError> {
+        self.dispatch_open()?;
+        self.start_with_policy(principal, task_id, Some(policy))
+            .await
+    }
+    async fn start_with_policy(
+        &self,
+        principal: &Principal,
+        task_id: &Id,
+        run_policy: Option<crate::governance::RunPolicy>,
+    ) -> Result<Started, RuntimeError> {
         self.refuse_while_restoring()?;
         self.map_peer(principal, Role::Issuer).await?;
         let task = self.load_task(task_id)?;
@@ -106,7 +125,8 @@ impl Runtime {
             return Err(from_reason(reason));
         }
         let actor = principal_actor(principal);
-        self.begin_run(RunEntry::Start, &actor, task).await
+        self.begin_run(RunEntry::Start, &actor, task, run_policy)
+            .await
     }
 
     /// Runs the steps that a start and a resume share, from the profile onward: the profile and its
@@ -120,6 +140,7 @@ impl Runtime {
         entry: RunEntry,
         actor: &str,
         task: TaskRun,
+        run_policy: Option<crate::governance::RunPolicy>,
     ) -> Result<Started, RuntimeError> {
         let task_id = &task.task_id.clone();
         let contract = self.contract(&task.workflow_id, task.workflow_version)?;
@@ -283,6 +304,9 @@ impl Runtime {
                     return Err(StoreError::Reason(reason));
                 }
             }
+            if entry == RunEntry::Resume && tx.governed_run(task_id, task.run_epoch)?.is_some() {
+                return Err(ReasonCode::GrantRevoked.into());
+            }
             tx.insert_admission_evidence(&admission)?;
             chain(
                 tx,
@@ -318,7 +342,11 @@ impl Runtime {
                 None,
                 now,
                 None,
-            )
+            )?;
+            if let Some(policy) = run_policy {
+                self.install_policy(tx, task_id, running.run_epoch, policy, now)?;
+            }
+            Ok(())
         })?;
 
         // The lifecycle is read again after the commit, so a drain that began since the first read

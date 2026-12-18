@@ -17,10 +17,12 @@ use task_runtime_conformance::verifier::verify;
 /// One named change to a document.
 type Edit = Box<dyn Fn(&mut Value)>;
 
-const NAMES: [&str; 3] = [
+const NAMES: [&str; 5] = [
     "evidence-bundle-manifest-v1.schema.json",
     "verifier-report-v1.schema.json",
     "conformance-report-v1.schema.json",
+    "bridge-interrupt-v1.schema.json",
+    "sub-grant-v1.schema.json",
 ];
 
 fn committed_manifests() -> Vec<PathBuf> {
@@ -458,4 +460,18 @@ fn a_consumed_report_must_agree_with_its_cases() {
             String::from_utf8_lossy(malformed)
         );
     }
+}
+
+#[test]
+fn review_and_interrupt_fixtures_are_closed() {
+    let mut grant: Value =
+        serde_json::from_str(include_str!("../../../fixtures/critic-grant.json")).unwrap();
+    let mut event: Value =
+        serde_json::from_str(include_str!("../../../fixtures/bridge-watermark.json")).unwrap();
+    assert_eq!(validate(&load(NAMES[3]), &event), Vec::<String>::new());
+    assert_eq!(validate(&load(NAMES[4]), &grant), Vec::<String>::new());
+    event["effective_deadline_ms"] = json!(0);
+    grant["allowed_action_classes"] = json!(["write"]);
+    assert!(!validate(&load(NAMES[3]), &event).is_empty());
+    assert!(!validate(&load(NAMES[4]), &grant).is_empty());
 }

@@ -15,6 +15,7 @@
 mod bundle;
 mod chain;
 mod dispatch;
+mod governance;
 pub mod report;
 mod signature;
 mod trust;

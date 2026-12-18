@@ -79,9 +79,13 @@ pub(crate) struct RunSlot {
     pub(crate) anchor_ms: u64,
 }
 
+type RunLocks = BTreeMap<(Id, u8), std::sync::Weak<tokio::sync::Mutex<()>>>;
+
 /// The shared state of one runtime.
 pub(crate) struct Inner {
     pub(crate) store: Store,
+    pub(crate) handoffs: Mutex<RunLocks>,
+    pub(crate) recovery_required: std::sync::atomic::AtomicBool,
     pub(crate) adapters: Adapters,
     pub(crate) config: RuntimeConfig,
     pub(crate) runs: Mutex<BTreeMap<Id, RunSlot>>,
@@ -215,8 +219,12 @@ impl Runtime {
             adapters.observations.capabilities(),
             Capability::AdmissionEvidence,
         )?;
+        let recovering = store
+            .read(|tx| Ok(!tx.governed_keys()?.is_empty()))
+            .map_err(from_store)?;
         Ok(Self {
             inner: Arc::new(Inner {
+                recovery_required: std::sync::atomic::AtomicBool::new(recovering),
                 store,
                 adapters,
                 config,
@@ -224,6 +232,7 @@ impl Runtime {
                 last_reading: Mutex::new(None),
                 claims: Mutex::new(()),
                 _lock: lock,
+                handoffs: Mutex::default(),
                 coordinator: std::sync::OnceLock::new(),
             }),
         })

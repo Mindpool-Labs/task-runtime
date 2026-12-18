@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "budget_watermark"
+        },
+        "severity": {
+          "const": "advisory"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "enum": [
+                "operations",
+                "tokens"
+              ]
+            },
+            "budget_used_ppm": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "remaining_units": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "unit",
+            "budget_used_ppm",
+            "remaining_units"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "severity",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "lease_expiring"
+        },
+        "severity": {
+          "const": "drain"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "lease_expires_at_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "lease_expires_at_ms"
+          ]
+        },
+        "effective_deadline_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "severity",
+        "payload",
+        "effective_deadline_ms"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "approver_directive"
+        },
+        "severity": {
+          "const": "directive"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "directive_code": {
+              "enum": [
+                "operation_approved",
+                "operation_denied",
+                "scope_narrowed"
+              ]
+            },
+            "pending_operation_digest": {
+              "type": "string",
+              "pattern": "^sha-256:[0-9a-f]{64}$"
+            },
+            "applied_policy_generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "directive_code",
+            "applied_policy_generation"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "severity",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "browser_guard_intercept"
+        },
+        "severity": {
+          "const": "directive"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "guard_reason_code": {
+              "enum": [
+                "origin_not_allowed",
+                "method_not_allowed",
+                "navigation_blocked",
+                "download_blocked",
+                "form_submit_requires_approval",
+                "mutation_requires_approval",
+                "credential_boundary_blocked",
+                "dom_injection_suspected",
+                "budget_exhausted",
+                "grant_expired",
+                "grant_revoked",
+                "takeover_active",
+                "input_ambiguous",
+                "invalid_signature",
+                "invalid_grant",
+                "invalid_approval",
+                "deadline_expired",
+                "replay",
+                "invalid_ledger",
+                "ledger_full",
+                "background_request_denied",
+                "uninspectable_request_body",
+                "read_only",
+                "action_denied",
+                "stale_element",
+                "invalid_request"
+              ]
+            },
+            "allowed_alternative_code": {
+              "enum": [
+                "read_only_snapshot",
+                "request_operator_approval",
+                "use_allowlisted_origin",
+                "wait_for_takeover_end",
+                "abort_action",
+                "none"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "guard_reason_code",
+            "allowed_alternative_code"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "severity",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "policy_revoked"
+        },
+        "severity": {
+          "const": "halt"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "revocation_reason_code": {
+              "enum": [
+                "policy_changed",
+                "grant_revoked",
+                "operator_revoked",
+                "lease_expired"
+              ]
+            },
+            "revoked_generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "revocation_reason_code",
+            "revoked_generation"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "severity",
+        "payload"
+      ]
+    }
+  ],
+  "$id": "https://task-runtime.invalid/schemas/bridge-interrupt-v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "kind": {},
+    "severity": {},
+    "payload": {},
+    "effective_deadline_ms": {}
+  }
+}

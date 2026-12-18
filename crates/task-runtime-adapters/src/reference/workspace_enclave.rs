@@ -360,6 +360,8 @@ fn deadline_after(timeout_ms: u32) -> tokio::time::Instant {
 /// both allow lists are empty. The request has no member that can change it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateWorkspaceRequest {
+    /// Optional digest of the secondary read-only block image.
+    pub data_drive: Option<Digest>,
     /// The identifier that the workspace takes.
     pub workspace_id: String,
     /// The SHA-256 digest of the guest kernel.
@@ -559,6 +561,8 @@ struct NetworkWire {
 
 #[derive(Serialize)]
 struct CreateWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_drive: Option<serde_json::Value>,
     workspace_id: &'a str,
     kernel_sha256: &'a str,
     rootfs_sha256: &'a str,
@@ -1301,7 +1305,7 @@ impl HttpEnclaveClient {
                 .send(method, path, "application/json", body.as_deref())
                 .await?;
             let body = read_body(&mut io, head.framing, rest, MAX_JSON_BODY_BYTES).await?;
-            if (200..300).contains(&head.status) {
+            if (200..300).contains(&head.status) || (method == "DELETE" && head.status == 404) {
                 Ok(body)
             } else {
                 Err(ReasonCode::DependencyUnavailable)
@@ -1323,6 +1327,10 @@ impl EnclaveClient for HttpEnclaveClient {
             return Err(CreateError::Refused(ReasonCode::InputAmbiguous));
         }
         let wire = CreateWire {
+            data_drive: request
+                .data_drive
+                .as_ref()
+                .map(|d| json!({"image_digest":&d.to_string()[8..]})),
             workspace_id: &request.workspace_id,
             kernel_sha256: &request.kernel_sha256,
             rootfs_sha256: &request.rootfs_sha256,
@@ -1935,6 +1943,7 @@ impl Drop for Teardown {
 /// The workspace directory of the spec names a host path, and the guest has no access to it, so
 /// the adapter does not use it.
 pub struct EnclaveWorkspace {
+    data_root: Option<PathBuf>,
     config: EnclaveWorkspaceConfig,
     client: Arc<dyn EnclaveClient>,
     clock: Arc<dyn TrustedTime>,
@@ -1954,8 +1963,19 @@ impl EnclaveWorkspace {
             config,
             client,
             clock,
+            data_root: None,
             bridge: None,
         })
+    }
+
+    /// Selects the host-owned enclave image store for read-only review drives.
+    pub fn with_data_root(mut self, root: PathBuf) -> Result<Self, ReasonCode> {
+        if !root.is_absolute() || !root.is_dir() || root.canonicalize().ok().as_ref() != Some(&root)
+        {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        self.data_root = Some(root);
+        Ok(self)
     }
 
     /// Sets the bridge that each started workspace opens for its outbound lines.
@@ -1977,6 +1997,64 @@ impl EnclaveWorkspace {
 
 #[async_trait]
 impl WorkspaceAdapter for EnclaveWorkspace {
+    async fn launch_critic(&self, drive: crate::traits::ReadOnlyDrive) -> Result<(), ReasonCode> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = self
+            .data_root
+            .as_ref()
+            .ok_or(ReasonCode::DependencyUnavailable)?;
+        if Digest::sha256(&drive.bytes) != drive.snapshot_sha256 {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        let hex = hex::encode(Sha256::digest(&drive.bytes));
+        let path = root.join(format!("data-{hex}.img"));
+        let staging = root.join(format!(".{}.tmp", drive.child_id));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&staging)
+            .map_err(|_| ReasonCode::DependencyUnavailable)?;
+        let publish = (|| -> std::io::Result<()> {
+            file.write_all(&drive.bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match std::fs::hard_link(&staging, &path) {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !path.symlink_metadata()?.is_file() || std::fs::read(&path)? != drive.bytes {
+                        return Err(err);
+                    }
+                }
+                other => other?,
+            }
+            Ok(())
+        })();
+        std::fs::remove_file(staging).map_err(|_| ReasonCode::DependencyUnavailable)?;
+        publish.map_err(|_| ReasonCode::DependencyUnavailable)?;
+        let request = CreateWorkspaceRequest {
+            data_drive: Some(drive.snapshot_sha256),
+            workspace_id: drive.child_id.to_string(),
+            kernel_sha256: self.config.kernel_sha256.clone(),
+            rootfs_sha256: self.config.rootfs_sha256.clone(),
+            rootfs_read_only: true,
+            vcpu_count: self.config.vcpu_count,
+            mem_size_mib: self.config.mem_size_mib,
+            guest_vsock_cid: self.config.guest_vsock_cid,
+        };
+        let created = self
+            .client
+            .create_workspace(&request)
+            .await
+            .map_err(CreateError::reason)?;
+        if created.workspace_id != request.workspace_id {
+            return Err(ReasonCode::DependencyUnavailable);
+        }
+        Ok(())
+    }
+    async fn stop_critic(&self, child: &Id) -> Result<(), ReasonCode> {
+        self.client.destroy_workspace(child.as_str(), 0).await
+    }
     fn capabilities(&self) -> Capabilities {
         Capabilities::of(&[Capability::WorkspaceStart])
     }
@@ -2002,6 +2080,7 @@ impl WorkspaceAdapter for EnclaveWorkspace {
 
         let workspace_id = fresh_workspace_id(&spec.task_id, spec.run_epoch);
         let request = CreateWorkspaceRequest {
+            data_drive: None,
             workspace_id: workspace_id.clone(),
             kernel_sha256: self.config.kernel_sha256.clone(),
             rootfs_sha256: self.config.rootfs_sha256.clone(),

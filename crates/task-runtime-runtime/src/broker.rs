@@ -266,6 +266,7 @@ impl Runtime {
             ));
         }
 
+        self.dispatch_open()?;
         let prepared = match self.prepare(&task, &attempt).await {
             Ok(prepared) => prepared,
             Err(halt) => return Err(self.close_ready(&attempt, version, halt)),
@@ -870,7 +871,14 @@ impl Runtime {
     ) -> Result<ActionReceipt, RuntimeError> {
         let answer = self.send(marked, prepared).await;
         match self.record_answer(marked, &answer) {
-            Ok(receipt) => Ok(receipt),
+            Ok(receipt) => {
+                if answer.outcome != OutcomeState::Unknown
+                    && self.governed(&marked.task_id, marked.run_epoch)?
+                {
+                    self.settle_effect(marked, answer.outcome == OutcomeState::KnownNoEffect)?;
+                }
+                Ok(receipt)
+            }
             // The answer could not be recorded. The target may have acted, so the attempt goes to
             // reconciliation. One try is made, and a second failure leaves the attempt as it is
             // for recovery.
@@ -906,10 +914,14 @@ impl Runtime {
             Ok(credential) => credential,
             Err(reason) => return Answer::not_sent(reason),
         };
+        let _guard = self.handoff(&marked.task_id).lock_owned().await;
         // The lease is checked again after the credential read, so a bound that passed while the
         // credential was read stops the send.
         let refusal = match self.time() {
             Ok(reading) => match self.load_task(&marked.task_id) {
+                Ok(task) if !task.grant_ids.contains(&marked.grant_ref.id) => {
+                    return Answer::not_sent(ReasonCode::GrantRevoked)
+                }
                 Ok(task) => self.require_live_lease(&task, &reading).err(),
                 Err(failure) => Some(failure),
             },
@@ -918,16 +930,26 @@ impl Runtime {
         if let Some(refusal) = refusal {
             return Answer::not_sent(refusal.reason_code);
         }
+        match self.governed(&marked.task_id, marked.run_epoch) {
+            Ok(true) => {
+                if let Err(e) = self.claim_effect(marked) {
+                    return Answer::not_sent(e.reason_code);
+                }
+            }
+            Err(e) => return Answer::not_sent(e.reason_code),
+            Ok(false) => {}
+        }
         Answer::of(
-            prepared
-                .adapter
-                .dispatch(
+            crate::governance::handoff_once(
+                _guard,
+                prepared.adapter.dispatch(
                     &resolved,
                     &marked.operation_id,
                     &marked.attempt_id,
                     &credential,
-                )
-                .await,
+                ),
+            )
+            .await,
         )
     }
 

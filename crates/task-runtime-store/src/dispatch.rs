@@ -450,6 +450,28 @@ fn intent(tx: &mut Tx<'_>, req: &IntentRequest) -> Result<IntentOutcome, StoreEr
         Some(_) => return Err(ReasonCode::IdempotencyConflict.into()),
     };
 
+    let digest = task_runtime_core::digest::Digest::sha256(&task_runtime_core::canonical::bytes(
+        &serde_json::json!([
+            attempt.adapter_id,
+            attempt.adapter_version,
+            attempt.method,
+            attempt.normalized_target,
+            attempt.canonical_parameters
+        ]),
+    )?);
+    let binding = rusqlite::params![
+        attempt.operation_id.as_str(),
+        digest.to_string(),
+        attempt.normalized_target,
+        attempt.claim_id.as_str()
+    ];
+    tx.writable()?.execute(
+        "INSERT OR IGNORE INTO operation_bindings VALUES (?1,?2,?3,?4)",
+        binding,
+    )?;
+    if !tx.connection.query_row("SELECT EXISTS(SELECT 1 FROM operation_bindings WHERE operation_id=?1 AND canonical_request_digest=?2 AND target_id=?3 AND claim_id=?4)",binding,|r|r.get::<_,bool>(0))?{
+        return Err(ReasonCode::IdempotencyConflict.into());
+    }
     let consumed = if let ApprovalPlan::Consume(approval, approval_version) = &plan {
         let mut next = approval.as_ref().clone();
         next.state = ApprovalState::Consumed;

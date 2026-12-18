@@ -19,7 +19,8 @@ pub fn load(name: &str) -> Value {
         .expect("the schema is JSON")
 }
 
-const KNOWN: [&str; 20] = [
+const KNOWN: [&str; 21] = [
+    "oneOf",
     "$schema",
     "$id",
     "$defs",
@@ -195,6 +196,11 @@ pub fn check_schema(schema: &Value) -> Result<(), String> {
                         walk(child, &format!("{at}/{keyword}/{name}"))?;
                     }
                 }
+                "oneOf" => {
+                    for item in value.as_array().ok_or("expected branches")? {
+                        walk(item, at)?;
+                    }
+                }
                 "items" => walk(value, &format!("{at}/items"))?,
                 "additionalProperties" if value != &Value::Bool(false) => {
                     return Err(format!("{at}: additionalProperties must be false"));
@@ -222,6 +228,20 @@ pub fn validate(schema: &Value, instance: &Value) -> Vec<String> {
 }
 
 fn node(root: &Value, schema: &Value, value: &Value, at: &str, errors: &mut Vec<String>) {
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+        if branches
+            .iter()
+            .filter(|s| {
+                let mut e = Vec::new();
+                node(root, s, value, at, &mut e);
+                e.is_empty()
+            })
+            .count()
+            != 1
+        {
+            errors.push(format!("{at}: expected one matching branch"))
+        }
+    }
     let fail = |text: String| format!("{at}: {text}");
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         match resolve(root, reference) {

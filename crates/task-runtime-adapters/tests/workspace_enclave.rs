@@ -649,6 +649,7 @@ async fn the_http_client_creates_a_zero_egress_workspace_with_the_bearer_credent
 
     let created = client
         .create_workspace(&CreateWorkspaceRequest {
+            data_drive: None,
             workspace_id: "ws-1".to_owned(),
             kernel_sha256: KERNEL.to_owned(),
             rootfs_sha256: ROOTFS.to_owned(),
@@ -697,6 +698,7 @@ async fn the_http_client_refuses_error_statuses_oversized_responses_and_bad_fram
         let target = request.request_line().split(' ').nth(1).unwrap_or("");
         let path = target.split('?').next().unwrap_or("");
         Some(match path {
+            "/v1/workspaces/gone" => json_response("404 Not Found", &json!({})),
             "/v1/workspaces/conflict" => json_response("409 Conflict", &json!({"error": {}})),
             "/v1/workspaces/big-head" => {
                 let filler = "a".repeat(17 * 1024);
@@ -722,6 +724,7 @@ async fn the_http_client_refuses_error_statuses_oversized_responses_and_bad_fram
     }));
     let client = http_client(server.endpoint(), 2_000);
     assert_eq!(client.destroy_workspace("ok", 0).await, Ok(()));
+    assert_eq!(client.destroy_workspace("gone", 0).await, Ok(()));
     for workspace_id in [
         "conflict",
         "big-head",
@@ -1501,6 +1504,7 @@ async fn a_create_that_names_another_workspace_destroys_only_the_requested_one()
 
 fn create_request(workspace_id: &str) -> CreateWorkspaceRequest {
     CreateWorkspaceRequest {
+        data_drive: None,
         workspace_id: workspace_id.to_owned(),
         kernel_sha256: KERNEL.to_owned(),
         rootfs_sha256: ROOTFS.to_owned(),
@@ -2014,4 +2018,38 @@ async fn the_admission_source_refuses_another_instance_before_any_call() {
         .expect("the bound instance is read");
     assert_eq!(observations.len(), 2);
     assert_eq!(*calls.lock().expect("lock"), 1);
+}
+
+#[tokio::test]
+async fn critic_create_binds_the_published_read_only_image() {
+    use std::os::unix::fs::PermissionsExt;
+    use task_runtime_adapters::traits::ReadOnlyDrive;
+    let root = TempDir::new().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let client = Arc::new(FakeClient::new(None));
+    let adapter = workspace(&client, 100).with_data_root(dir.clone()).unwrap();
+    let child = id("critic_00112233445566778899aabbccddeeff");
+    let bytes = vec![0; 1024];
+    let digest = Digest::sha256(&bytes);
+    let mut drive = ReadOnlyDrive {
+        child_id: child.clone(),
+        snapshot_sha256: digest.clone(),
+        bytes,
+    };
+    drive.bytes[0] = 1;
+    assert!(adapter.launch_critic(drive.clone()).await.is_err());
+    assert_eq!(client.creates(), 0);
+    drive.bytes[0] = 0;
+    adapter.launch_critic(drive).await.unwrap();
+    let request = client.calls.lock().unwrap().creates[0].clone();
+    assert_eq!(request.data_drive.as_ref(), Some(&digest));
+    assert!(request.rootfs_read_only);
+    let image = dir.join(format!("data-{}.img", &digest.to_string()[8..]));
+    assert_eq!(
+        image.metadata().unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(Digest::sha256(&std::fs::read(image).unwrap()), digest);
+    adapter.stop_critic(&child).await.unwrap();
+    assert_eq!(client.destroys(), vec![(child.to_string(), 0)]);
 }

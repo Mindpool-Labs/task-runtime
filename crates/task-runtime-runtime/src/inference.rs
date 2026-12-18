@@ -4,6 +4,7 @@
 use crate::actions::not_running;
 use crate::authority::{entries_of, zero_units};
 use crate::error::{error, from_reason};
+use crate::governance::{CallClass, Units};
 use crate::ids::mint;
 use crate::runtime::{chain, principal_actor, Principal, Runtime};
 use serde_json::{json, Map, Value};
@@ -171,6 +172,33 @@ impl Runtime {
         run_epoch: u64,
         request: BridgeInferenceRequest,
     ) -> Result<InferenceAnswer, RuntimeError> {
+        self.model_proxy(task_id, run_epoch, request, CallClass::Primary)
+            .await
+    }
+
+    pub(crate) async fn model_proxy(
+        &self,
+        task_id: &Id,
+        run_epoch: u64,
+        request: BridgeInferenceRequest,
+        class: CallClass<'_>,
+    ) -> Result<InferenceAnswer, RuntimeError> {
+        self.dispatch_open()?;
+        let governed = self.governed(task_id, run_epoch)?;
+        let _compaction = if matches!(class, CallClass::Compaction) {
+            Some(
+                self.run_lock(task_id, 2)
+                    .try_lock_owned()
+                    .map_err(|_| from_reason(ReasonCode::CompactionDenied))?,
+            )
+        } else {
+            None
+        };
+        let prefix_guard = if governed && matches!(class, CallClass::Primary) {
+            Some(self.run_lock(task_id, 1).lock_owned().await)
+        } else {
+            None
+        };
         self.refuse_while_restoring()?;
         let task = self.load_task(task_id)?;
         if task.state != TaskState::Running || task.run_epoch != run_epoch {
@@ -183,22 +211,34 @@ impl Runtime {
         let now = reading.instant;
         self.require_live_lease(&task, &reading)?;
         let placement = self
-            .inner
-            .adapters
-            .placement
-            .place(PlacementRequest {
-                placement_ref_id: mint("plc").map_err(from_reason)?,
-                task_id: task.task_id.clone(),
-                action_or_inference_id: inference_id.clone(),
-                now,
-            })
-            .await
-            .map_err(from_reason)?;
+            .model_placement(
+                PlacementRequest {
+                    placement_ref_id: mint("plc").map_err(from_reason)?,
+                    task_id: task_id.clone(),
+                    action_or_inference_id: inference_id.clone(),
+                    now,
+                },
+                &request,
+                run_epoch,
+                class,
+            )
+            .await?;
         let model_ref = placement
             .model_ref
             .clone()
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the placement names no model"))?;
 
+        if matches!(class, CallClass::Compaction)
+            && (placement.estimate.as_value()["tier"] != "owned"
+                || self
+                    .inner
+                    .adapters
+                    .placement
+                    .supply_tier(&placement.endpoint_ref, &model_ref)
+                    != Some(task_runtime_adapters::traits::SupplyTier::Owned))
+        {
+            return Err(from_reason(ReasonCode::CompactionDenied));
+        }
         let policy = self
             .inner
             .adapters
@@ -337,6 +377,15 @@ impl Runtime {
                 return Err(from_reason(refusal));
             }
         };
+        let guard = self.handoff(task_id).lock_owned().await;
+        let current = self.load_task(task_id)?;
+        if current.run_epoch != run_epoch
+            || !current.grant_ids.contains(&grant.grant_id)
+            || self.governed(task_id, run_epoch)? != governed
+        {
+            self.settle_inference(&settling, &zeros, 0, None)?;
+            return Err(from_reason(ReasonCode::GrantRevoked));
+        }
         // The lease is checked again just before the send, so a bound that passed while the
         // request waited for its credential stops the send.
         let refusal = match self.time() {
@@ -347,6 +396,13 @@ impl Runtime {
             self.settle_inference(&settling, &zeros, 0, None)?;
             return Err(refusal);
         }
+        if governed {
+            if let Err(e) = self.claim_model(run_epoch, &placement, &request, class) {
+                self.settle_inference(&settling, &zeros, 0, None)?;
+                return Err(e);
+            }
+        }
+        drop(prefix_guard);
         let chat = InferenceRequest {
             endpoint_ref: placement.endpoint_ref.clone(),
             model_ref,
@@ -355,13 +411,12 @@ impl Runtime {
             max_prompt_units: request.max_prompt_units,
             context_digest: digest,
         };
-        match self
-            .inner
-            .adapters
-            .inference
-            .complete(&chat, &credential)
-            .await
-        {
+        let response = crate::governance::handoff_once(
+            guard,
+            self.inner.adapters.inference.complete(&chat, &credential),
+        )
+        .await;
+        match response {
             Ok(result) => {
                 let units = result.units_used();
                 let details = json!({
@@ -420,6 +475,23 @@ impl Runtime {
         let settlement = settlement_of(zeros, tokens)?;
         let now = self.time_or(settling.fallback);
         self.immediate(|tx| {
+            let (row, _) = tx
+                .get_inference(settling.inference_id)?
+                .ok_or(ReasonCode::InputAmbiguous)?;
+            crate::governance::settle_bound(
+                tx,
+                &row.task_id,
+                row.run_epoch,
+                settling.inference_id.as_str(),
+                Units {
+                    operations: u64::from(details.is_some()),
+                    tokens,
+                },
+                now,
+                (details.is_none() && tokens==0).then(||("governance.model",json!({
+                    "call_id":row.inference_id,"endpoint":row.endpoint_ref,"model":row.model_ref,"not_sent":true
+                }))),
+            )?;
             tx.settle(settling.reservation_id, &settlement, now)?;
             chain_settlement(tx, settling, now, details)
         })
@@ -488,6 +560,23 @@ impl Runtime {
             if stored.state != InferenceState::Unknown {
                 return Err(StoreError::Reason(ReasonCode::InputAmbiguous));
             }
+            let tokens = named
+                .iter()
+                .find(|e| e.unit == TOKEN_UNIT)
+                .ok_or(ReasonCode::InputAmbiguous)?
+                .amount;
+            crate::governance::settle_bound(
+                tx,
+                &row.task_id,
+                row.run_epoch,
+                inference_id.as_str(),
+                Units {
+                    operations: 1,
+                    tokens,
+                },
+                now,
+                None,
+            )?;
             tx.settle(&row.reservation_id, &settlement, now)?;
             chain_settlement(tx, &settling, now, None)
         })

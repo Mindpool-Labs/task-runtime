@@ -383,6 +383,7 @@ fn references_are_sound(loaded: &Loaded) -> Check {
 /// Checks the chain: each row, the links, the listing, the redaction, and every binding.
 pub fn check(loaded: &Loaded, rows: &[Row]) -> Axis {
     let result = rows_are_sound(rows)
+        .and_then(|()| super::governance::check(loaded, rows))
         .and_then(|()| listing_is_sound(loaded, rows))
         .and_then(|()| redaction_is_sound(loaded))
         .and_then(|()| bindings_are_sound(loaded, rows))
@@ -494,6 +495,39 @@ mod tests {
 
     fn failure(check: Check) -> String {
         check.expect_err("the check fails")
+    }
+
+    #[test]
+    fn governed_dispatch_without_effect_claim_fails_replay() {
+        use task_runtime_core::records::BoundedValue;
+        let (loaded, mut rows) = load();
+        let action = loaded
+            .records
+            .iter()
+            .find_map(|r| match &r.parsed {
+                Parsed::Action(a) => Some(a),
+                _ => None,
+            })
+            .unwrap();
+        let parent = rows
+            .iter_mut()
+            .find(|r| r.entry.kind == "action.intent-recorded")
+            .unwrap();
+        parent.entry.kind = "governance.parent".into();
+        parent.entry.object = ObjectRef::new(
+            ObjectKind::Tasks,
+            vec![KeyPart::Text(action.task_id.to_string())],
+        )
+        .unwrap();
+        parent.entry.details=Some(BoundedValue::new(serde_json::json!({
+          "run_epoch":action.run_epoch,"generation":1,"authorized":{"operations":2,"tokens":10},
+          "policy":{"workflow_step":"review","policy_generation":1,"authorized":{"operations":2,"tokens":10},
+          "budget_mode":"hard_cap","allow_critic_delegation":false,"admitted_profile_models":{},
+          "allowed_model_supplies":[],"critic_role_supplies":[],"labels":[],"obligations":[],"denials":[],"workspace_paths":[]}
+        })).unwrap());
+        assert!(super::super::governance::check(&loaded, &rows)
+            .unwrap_err()
+            .contains("missing governance.effect"));
     }
 
     #[test]

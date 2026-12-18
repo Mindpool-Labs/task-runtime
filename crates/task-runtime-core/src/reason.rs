@@ -40,6 +40,9 @@ pub enum Retry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReasonCode {
+    /// No authorized local compaction supply is available.
+    #[error("COMPACTION_DENIED")]
+    CompactionDenied,
     /// The peer has no local principal mapping.
     #[error("AUTH_PEER_UNMAPPED")]
     AuthPeerUnmapped,
@@ -242,9 +245,10 @@ impl ReasonCode {
             | Self::ApprovalExpired
             | Self::ApprovalDigestMismatch
             | Self::ApprovalConsumed => Retry::ExactApproval,
-            Self::BudgetUnavailable | Self::PriceUnknown | Self::UsageBoundUnenforceable => {
-                Retry::AfterPolicyOrBoundChange
-            }
+            Self::CompactionDenied
+            | Self::BudgetUnavailable
+            | Self::PriceUnknown
+            | Self::UsageBoundUnenforceable => Retry::AfterPolicyOrBoundChange,
             Self::DependencyUnavailable | Self::TargetAuthorizationUnavailable => {
                 Retry::AfterDependencyCheck
             }
@@ -295,7 +299,7 @@ impl ReasonCode {
             | Self::ApprovalConsumed => {
                 "Pause for the exact required approval or read the existing bound claim."
             }
-            Self::BudgetUnavailable | Self::PriceUnknown | Self::UsageBoundUnenforceable => {
+            Self::CompactionDenied | Self::BudgetUnavailable | Self::PriceUnknown | Self::UsageBoundUnenforceable => {
                 "Retry only after policy or enforceable bound changes."
             }
             Self::DependencyUnavailable | Self::TargetAuthorizationUnavailable => {

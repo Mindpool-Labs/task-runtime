@@ -34,7 +34,10 @@ use task_runtime_store::{InferenceState, KeyPart, ObjectKind, ObjectRef, StoreEr
 use tokio::sync::Notify;
 
 /// The operations of the bridge, each with the members it accepts besides `op` and `id`.
-const OPERATIONS: [(&str, &[&str]); 6] = [
+const OPERATIONS: [(&str, &[&str]); 9] = [
+    ("poll_interrupts", &[]),
+    ("ack_interrupt", &["interrupt_seq"]),
+    ("request_critic", &["authorization_id", "files", "role"]),
     ("get_task_context", &[]),
     (
         "request_inference",
@@ -60,6 +63,17 @@ enum Ended {
     Signaled,
     /// The channel ended, or it failed, before the harness finished.
     Closed,
+}
+
+/// Only host-generated identifiers and closed status codes are public at every destination.
+/// No target-controlled receipt field participates in this projection.
+#[derive(serde::Serialize)]
+struct HostProjectedResult<'a> {
+    action_id: &'a Id,
+    attempt_id: &'a Id,
+    state: ActionState,
+    outcome_state: Option<task_runtime_core::records::action_receipt::OutcomeState>,
+    outcome_reason_code: Option<ReasonCode>,
 }
 
 /// The answer to one request line.
@@ -150,6 +164,16 @@ fn unsigned_member(members: &Map<String, Value>, name: &str) -> Result<u64, Runt
     })
 }
 
+fn host_identity(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(name, v)| {
+            matches!(name.as_str(), "task_id" | "parent_task_id" | "run_epoch") || host_identity(v)
+        }),
+        Value::Array(items) => items.iter().any(host_identity),
+        _ => false,
+    }
+}
+
 /// Reads a wire value through the strict reader, so that an unlisted member is refused.
 fn typed<T: DeserializeOwned>(value: &Value) -> Result<T, RuntimeError> {
     let bytes = strict_json::to_vec(value);
@@ -199,11 +223,14 @@ fn ended_record(task: &TaskRun, state: TaskState, now: Instant) -> TaskRun {
 }
 
 /// Serializes one answer line.
-fn response_bytes(reply: &Reply) -> Vec<u8> {
-    let body = match &reply.outcome {
+fn response_bytes(reply: &Reply, pending: Vec<Value>) -> Vec<u8> {
+    let mut body = match &reply.outcome {
         Ok(result) => json!({"id": reply.id, "ok": true, "result": result}),
         Err(refusal) => json!({"id": reply.id, "ok": false, "error": refusal}),
     };
+    if !pending.is_empty() {
+        body["pending_interrupts"] = Value::Array(pending);
+    }
     strict_json::to_vec(&body)
 }
 
@@ -229,9 +256,11 @@ impl Runtime {
         };
         // The run keeps its entry until its workspace has stopped, so a stop that is still in
         // progress counts as a run that is still there.
-        let stopped = handle.stop().await;
+        let (stopped, children) =
+            tokio::join!(handle.stop(), self.stop_children(&task_id, run_epoch));
         self.forget_run(&task_id, &notify);
         stopped.map_err(from_reason)?;
+        children?;
         outcome?;
         self.load_task(&task_id)
     }
@@ -247,6 +276,7 @@ impl Runtime {
         let max_bytes = self.inner.config.bridge_max_line_bytes;
         loop {
             let line = tokio::select! {
+                biased;
                 _ = notify.notified() => return Ended::Signaled,
                 read = handle.channel().recv() => read,
             };
@@ -254,6 +284,8 @@ impl Runtime {
                 Ok(Some(line)) => line,
                 Ok(None) | Err(_) => return Ended::Closed,
             };
+            // Once handed off, a request must finish settlement or child cleanup.
+            // Only channel I/O can be cancelled by a stop.
             let reply = self.reply(task_id, run_epoch, &line, max_bytes).await;
             // A request that ended the task, such as a finish, has stopped the lease already. The
             // run signals itself before it writes, so a harness that never reads the reply does
@@ -265,11 +297,13 @@ impl Runtime {
             {
                 notify.notify_one();
             }
-            // Only the write of the reply races the signal. A request that is being handled runs
-            // to its end and records its result. A harness that stopped reading its input must
+            // A harness that stopped reading its input must
             // not keep the run from its stop, so a signal that arrives while the write is
             // blocked ends the loop. A write that is ready wins over a signal that is waiting.
-            let bytes = response_bytes(&reply);
+            let Ok(pending) = self.pending_interrupts(task_id, run_epoch) else {
+                return Ended::Closed;
+            };
+            let bytes = response_bytes(&reply, pending);
             let sent = tokio::select! {
                 biased;
                 sent = handle.channel().send(&bytes) => sent,
@@ -321,6 +355,9 @@ impl Runtime {
             );
         };
         let id = json!(request_id);
+        if host_identity(&value) {
+            return Reply::refused(id, from_reason(ReasonCode::UnknownSecurityField));
+        }
         let Some(op) = members.get("op").and_then(Value::as_str) else {
             return Reply::refused(
                 id,
@@ -364,6 +401,29 @@ impl Runtime {
         members: &Map<String, Value>,
     ) -> Result<(Value, bool), RuntimeError> {
         match op {
+            "poll_interrupts" => Ok((self.receipt(task_id, run_epoch, None)?, false)),
+            "ack_interrupt" => Ok((
+                self.receipt(
+                    task_id,
+                    run_epoch,
+                    Some(unsigned_member(members, "interrupt_seq")?),
+                )?,
+                false,
+            )),
+            "request_critic" => {
+                if members.get("role").is_some_and(|r| r != "critic") {
+                    return Err(from_reason(ReasonCode::AuthRoleDenied));
+                }
+                let child = self
+                    .request_critic(
+                        task_id,
+                        run_epoch,
+                        &text_member(members, "authorization_id")?,
+                        typed(member(members, "files")?)?,
+                    )
+                    .await?;
+                Ok((json!({"child_id":child}), false))
+            }
             "get_task_context" => Ok((self.task_context(task_id)?, false)),
             "request_inference" => {
                 let request = inference_request(members)?;
@@ -448,15 +508,17 @@ impl Runtime {
         let receipt = self
             .read(|tx| tx.get_receipt_for(&attempt.action_id, &attempt.attempt_id))?
             .map(|(receipt, _)| receipt);
-        Ok(json!({
-            "action_id": attempt.action_id.as_str(),
-            "attempt_id": attempt.attempt_id.as_str(),
-            "state": attempt.state,
-            "outcome_state": receipt.as_ref().map(|receipt| &receipt.outcome_state),
-            "outcome_reason_code": receipt
-                .as_ref()
-                .and_then(|receipt| receipt.outcome_reason_code.as_ref()),
-        }))
+        let mut projected = json!(HostProjectedResult {
+            action_id: &attempt.action_id,
+            attempt_id: &attempt.attempt_id,
+            state: attempt.state,
+            outcome_state: receipt.as_ref().map(|r| r.outcome_state),
+            outcome_reason_code: receipt.as_ref().and_then(|r| r.outcome_reason_code)
+        });
+        if projected["outcome_state"] == "unknown" && self.governed(task_id, attempt.run_epoch)? {
+            projected["outcome_state"] = json!("outcome_uncertain");
+        }
+        Ok(projected)
     }
 
     /// Records a checkpoint as a context reference of the task. The task must be running at the

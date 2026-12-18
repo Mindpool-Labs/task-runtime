@@ -355,6 +355,11 @@ impl Runtime {
             .store
             .fault(FaultPoint::AfterReceiptCommit)
             .map_err(from_store)?;
+        if receipt.outcome_state != OutcomeState::Unknown
+            && self.governed(&attempt.task_id, attempt.run_epoch)?
+        {
+            self.settle_effect(attempt, false)?;
+        }
         self.finish_after_receipt(
             actor,
             attempt,

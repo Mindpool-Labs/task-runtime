@@ -376,6 +376,7 @@ impl task_runtime_adapters::traits::WorkspaceAdapter for RecordingWorkspace {
 /// Options that change the fixture adapters for one test.
 #[derive(Default)]
 pub struct Setup {
+    pub owned_placement: bool,
     pub profile_mutation: Option<fn(&mut Value)>,
     pub observations: Option<Vec<Observation>>,
     pub drain: bool,
@@ -696,7 +697,11 @@ impl Harness {
                 .workspace
                 .unwrap_or_else(|| Arc::clone(&workspace) as Arc<dyn WorkspaceAdapter>),
             observations,
-            placement: Arc::new(StaticPlacement::new(PlacementConfig {
+            placement: Arc::new((if setup.owned_placement {
+                StaticPlacement::verified_owned
+            } else {
+                StaticPlacement::new
+            })(PlacementConfig {
                 endpoint_ref: "inference/local-1".to_owned(),
                 model_ref: "model/local-1".to_owned(),
                 placement_source_revision: "1".to_owned(),
@@ -989,6 +994,7 @@ pub struct Lane {
 /// and the test takes the lanes in the order of the starts. A channel stays open until the test
 /// drops its lane, so a run waits for the test.
 pub struct LaneWorkspace {
+    pub fail_stop: Mutex<Option<Id>>,
     instance: InstanceIdentity,
     lanes: Mutex<std::collections::VecDeque<Lane>>,
     stops: Arc<std::sync::atomic::AtomicUsize>,
@@ -1002,6 +1008,7 @@ impl LaneWorkspace {
     pub fn new(instance: InstanceIdentity) -> Self {
         Self {
             instance,
+            fail_stop: Mutex::default(),
             lanes: Mutex::new(std::collections::VecDeque::new()),
             stops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             send_gate: None,
@@ -1045,6 +1052,26 @@ impl LaneWorkspace {
 
 #[async_trait]
 impl WorkspaceAdapter for LaneWorkspace {
+    async fn launch_critic(
+        &self,
+        drive: task_runtime_adapters::traits::ReadOnlyDrive,
+    ) -> Result<(), ReasonCode> {
+        assert_eq!(
+            drive.snapshot_sha256,
+            task_runtime_core::digest::Digest::sha256(&drive.bytes)
+        );
+        assert_eq!(&drive.bytes[..11], b"src/main.rs");
+        assert_eq!(drive.bytes[156], b'0');
+        assert_eq!(&drive.bytes[512..518], b"review");
+        Ok(())
+    }
+    async fn stop_critic(&self, id: &Id) -> Result<(), ReasonCode> {
+        if self.fail_stop.lock().unwrap().as_ref() == Some(id) {
+            return Err(ReasonCode::DependencyUnavailable);
+        }
+        Ok(())
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities::of(&[task_runtime_adapters::capabilities::Capability::WorkspaceStart])
     }

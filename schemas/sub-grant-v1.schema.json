@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://task-runtime.invalid/schemas/sub-grant-v1.schema.json",
+  "type": "object",
+  "properties": {
+    "child_id": {
+      "type": "string",
+      "pattern": "^[a-z]+_[0-9a-f]{32}$"
+    },
+    "authorization": {
+      "type": "object",
+      "properties": {
+        "parent_task_id": {
+          "type": "string",
+          "pattern": "^[a-z]+_[0-9a-f]{32}$"
+        },
+        "parent_run_epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "parent_policy_generation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "workflow_step": {
+          "type": "string"
+        },
+        "budget_cap": {
+          "type": "object",
+          "properties": {
+            "operations": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "required": [
+            "operations",
+            "tokens"
+          ],
+          "additionalProperties": false
+        },
+        "lease_expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "parent_task_id",
+        "parent_run_epoch",
+        "parent_policy_generation",
+        "workflow_step",
+        "budget_cap",
+        "lease_expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "profile_digest": {
+      "type": "string",
+      "pattern": "^sha-256:[0-9a-f]{64}$"
+    },
+    "admission_id": {
+      "type": "string",
+      "pattern": "^[a-z]+_[0-9a-f]{32}$"
+    },
+    "snapshot_sha256": {
+      "type": "string",
+      "pattern": "^sha-256:[0-9a-f]{64}$"
+    },
+    "delegation_depth": {
+      "const": 1
+    },
+    "allowed_action_classes": {
+      "const": []
+    },
+    "allowed_model_supplies": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "obligations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denials": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "child_id",
+    "authorization",
+    "profile_digest",
+    "admission_id",
+    "snapshot_sha256",
+    "delegation_depth",
+    "allowed_action_classes",
+    "allowed_model_supplies",
+    "labels",
+    "obligations",
+    "denials"
+  ],
+  "additionalProperties": false
+}

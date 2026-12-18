@@ -398,6 +398,14 @@ pub trait WorkspaceHandle: Send {
 /// Starts workspaces.
 #[async_trait]
 pub trait WorkspaceAdapter: Send + Sync {
+    /// Launches an isolated Critic with a read-only data drive. Unsupported hosts refuse.
+    async fn launch_critic(&self, _drive: ReadOnlyDrive) -> Result<(), ReasonCode> {
+        Err(ReasonCode::DependencyUnavailable)
+    }
+    /// Stops a Critic by its stable handle, including after a host restart.
+    async fn stop_critic(&self, _child: &Id) -> Result<(), ReasonCode> {
+        Err(ReasonCode::DependencyUnavailable)
+    }
     /// Returns the capabilities of this adapter.
     fn capabilities(&self) -> Capabilities;
     /// Returns the instance that a workspace of this adapter runs on. The identity is known
@@ -407,9 +415,38 @@ pub trait WorkspaceAdapter: Send + Sync {
     async fn start(&self, spec: WorkspaceSpec) -> Result<Box<dyn WorkspaceHandle>, ReasonCode>;
 }
 
+/// Supply classification from the host endpoint registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupplyTier {
+    /// Host-verified owned endpoint.
+    Owned,
+    /// Registered without proof of local ownership.
+    External,
+}
+
 /// Chooses placements.
 #[async_trait]
 pub trait PlacementAdapter: Send + Sync {
+    /// Looks up the exact endpoint and model in the host registry. Unknown pairs fail closed.
+    fn supply_tier(&self, _endpoint: &str, _model: &str) -> Option<SupplyTier> {
+        None
+    }
+
+    /// Queries feasible endpoint identities without advancing workflow placement.
+    async fn feasible(
+        &self,
+        _request: PlacementRequest,
+    ) -> Result<Vec<PlacementDecisionRef>, ReasonCode> {
+        Err(ReasonCode::DependencyUnavailable)
+    }
+    /// Selects a primary or review endpoint from a bounded set.
+    async fn place_v2(
+        &self,
+        _req: PlacementRequest,
+        _bounds: PlacementV2,
+    ) -> Result<PlacementDecisionRef, ReasonCode> {
+        Err(ReasonCode::DependencyUnavailable)
+    }
     /// Returns the capabilities of this adapter.
     fn capabilities(&self) -> Capabilities;
     /// Returns the placement decision for one request.
@@ -522,4 +559,28 @@ pub trait CoordinatorClient: Send + Sync {
         &self,
         body: &PublishTakeoverDescriptorBody,
     ) -> Result<(), ReasonCode>;
+}
+
+/// A secondary read-only drive built from regular files supplied as bytes.
+#[derive(Clone, Debug)]
+pub struct ReadOnlyDrive {
+    /// Child identity used for launch and teardown.
+    pub child_id: Id,
+    /// Digest of the complete USTAR block image.
+    pub snapshot_sha256: task_runtime_core::digest::Digest,
+    /// Sector-aligned regular files with UTF-8 text. No guest disk is mounted.
+    pub bytes: Vec<u8>,
+}
+
+/// A host placement request with a verified prefix generation.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlacementV2 {
+    /// Wire version, always two.
+    pub schema_version: u8,
+    /// Monotonic replacement count.
+    pub prefix_epoch: u64,
+    /// Authorized endpoint identities.
+    pub endpoints: Vec<String>,
+    /// A host review signal, set only for a Critic.
+    pub review_requested: bool,
 }

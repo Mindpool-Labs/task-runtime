@@ -18,6 +18,7 @@ pub mod coordinator;
 pub mod error;
 pub mod export;
 pub mod files;
+pub mod governance;
 pub mod ids;
 pub mod inference;
 pub mod inspect;

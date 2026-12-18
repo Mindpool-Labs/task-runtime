@@ -100,12 +100,16 @@ impl Runtime {
     /// The recovery without the restore check, for the start of a restore.
     pub(crate) async fn recover_unchecked(&self) -> Result<RecoveryReport, RuntimeError> {
         let mut report = RecoveryReport::default();
+        self.recover_governance(&mut report).await?;
         self.recover_open_attempts(&mut report)?;
         self.mark_reserved_inference_unknown()?;
         self.pause_orphaned_tasks(&mut report)?;
         self.reconcile_open_attempts(&mut report).await?;
         self.clear_resolved_quarantines()?;
         self.stop_leases_of_idle_tasks(&mut report)?;
+        self.inner
+            .recovery_required
+            .store(false, std::sync::atomic::Ordering::Release);
         Ok(report)
     }
 
@@ -116,11 +120,15 @@ impl Runtime {
     /// clears the in-flight quarantines that resolved, and stops the leases of idle tasks.
     pub(crate) async fn recover_restored(&self) -> Result<RecoveryReport, RuntimeError> {
         let mut report = RecoveryReport::default();
+        self.recover_governance(&mut report).await?;
         self.mark_reserved_inference_unknown()?;
         self.pause_orphaned_tasks(&mut report)?;
         self.reconcile_open_attempts(&mut report).await?;
         self.clear_resolved_quarantines()?;
         self.stop_leases_of_idle_tasks(&mut report)?;
+        self.inner
+            .recovery_required
+            .store(false, std::sync::atomic::Ordering::Release);
         Ok(report)
     }
 

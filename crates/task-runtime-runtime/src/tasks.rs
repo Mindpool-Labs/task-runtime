@@ -548,6 +548,7 @@ impl Runtime {
         let task = self.load_task(task_id)?;
         self.authorize(principal, Role::Issuer, &task.org_id)
             .await?;
+        let _guard = self.handoff(task_id).lock_owned().await;
         if task.state.is_terminal() || !task.grant_ids.contains(grant_id) {
             return Err(error(
                 ReasonCode::InputAmbiguous,
@@ -560,7 +561,7 @@ impl Runtime {
         next.state_version = task.state_version + 1;
         next.updated_at = now;
         let actor = principal_actor(principal);
-        self.immediate(|tx| {
+        let closed = self.immediate(|tx| {
             tx.update_task(&next, task.state_version)?;
             chain(
                 tx,
@@ -570,8 +571,14 @@ impl Runtime {
                 None,
                 now,
                 None,
-            )
+            )?;
+            crate::governance::close_run(tx, task_id, next.run_epoch, now, None)
         })?;
+        drop(_guard);
+        if closed {
+            self.signal_run(task_id);
+            self.stop_children(task_id, next.run_epoch).await?;
+        }
         Ok(next)
     }
 
@@ -844,7 +851,7 @@ impl Runtime {
             return Err(refusal);
         }
         self.check_grants_alive(&task).await?;
-        self.begin_run(crate::admission::RunEntry::Resume, &actor, task)
+        self.begin_run(crate::admission::RunEntry::Resume, &actor, task, None)
             .await
     }
 

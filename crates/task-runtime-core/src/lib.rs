@@ -23,6 +23,7 @@ pub mod error;
 pub mod ids;
 /// Canonical UTC instants.
 pub mod instant;
+pub mod interrupt;
 /// The wire form of the local API of the daemon.
 pub mod local_api;
 /// Execution assurance profile parsing, acceptance, admission, leases, and dispatch checks.
