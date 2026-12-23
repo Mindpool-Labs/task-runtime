@@ -29,6 +29,11 @@ rust-version = "1.98"
 # The outbound HTTP transport uses rustls with the ring provider. Certificate roots come from
 # the operating system store only, so no bundled root set (and no MPL-2.0 or CDLA-licensed
 # root data) enters the dependency tree.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+rustix = { version = "1", features = ["process", "fs"] }
+subtle = "2.6"
 async-trait = "0.1.92"
 clap = { version = "4.6.7", features = ["derive"] }
 curve25519-dalek = "5.1.0"

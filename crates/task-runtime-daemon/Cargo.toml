@@ -8,6 +8,19 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+rustix = { workspace = true }
+subtle = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-store = { path = "../task-runtime-store" }
 task-runtime-adapters = { path = "../task-runtime-adapters" }
@@ -23,6 +36,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 # The lifecycle test checks an exported bundle with the offline verifier.
