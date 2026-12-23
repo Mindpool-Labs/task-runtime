@@ -244,7 +244,7 @@ impl Service {
             None
         };
         let cap = if upload.is_some() {
-            8 * 1024 * 1024 + 4096
+            8 * 1024 * 1024 + 16384
         } else {
             16384
         };

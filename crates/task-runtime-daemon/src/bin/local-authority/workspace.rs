@@ -1,5 +1,17 @@
 use super::*;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdmitRequest {
+    peer_cert_thumbprint_hex: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    unit_id: String,
+    workspace_task_id: String,
+    target_host_id: String,
+    content_commitment_sha256: String,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Admission {
@@ -50,7 +62,7 @@ struct Dispatch {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
-    schema_version: u64,
+    schema_version: String,
     enc_base64: String,
     ciphertext_base64: String,
     aad_sha256: String,
@@ -74,7 +86,7 @@ impl Commit {
         let dispatch = &self.sealed_workspace_task.class_m_dispatch;
         ensure(
             dispatch.attachment_count <= MAX_SAFE_JSON_INT
-                && env.schema_version == 1
+                && env.schema_version == "workspace.hpke-payload.v1"
                 && is_valid_sha256_hex(&env.enclave_hpke_key_sha256)
                 && env.enc_base64.len() == 44
                 && standard_decode(&env.enc_base64).is_ok_and(|v| v.len() == 32)
@@ -84,9 +96,9 @@ impl Commit {
         let n = standard_decode(&env.ciphertext_base64)
             .map_err(|_| BAD)?
             .len();
-        // The opaque plaintext includes all attachments. Bound the whole plaintext
-        // conservatively, allowing one AES-GCM tag.
-        ensure((16..=4 * 1024 * 1024 + 16).contains(&n), BAD)
+        // Bound decoded ciphertext to match the 8 MiB base64 cap (up to 4 MiB raw
+        // attachments base64-encoded inside JSON plaintext + prompt + AES-GCM tag).
+        ensure((16..=6 * 1024 * 1024).contains(&n), BAD)
     }
 }
 struct Reservation {
@@ -156,10 +168,21 @@ impl Workspace {
     pub fn admit(
         &mut self,
         e: &Enrollment,
-        a: Admission,
+        req: AdmitRequest,
         t: Instant,
         ledger: &AuthorityLedger,
     ) -> Result<Value> {
+        if let Some(ref tenant) = req.tenant_id {
+            ensure(tenant == &e.tenant_id, DENIED)?;
+        }
+        let a = Admission {
+            peer_cert_thumbprint_hex: req.peer_cert_thumbprint_hex,
+            tenant_id: e.tenant_id.clone(),
+            unit_id: req.unit_id,
+            workspace_task_id: req.workspace_task_id,
+            target_host_id: req.target_host_id,
+            content_commitment_sha256: req.content_commitment_sha256,
+        };
         ensure(a.allowed(e), DENIED)?;
         ensure(
             !ledger

@@ -183,7 +183,7 @@ fn approvals_hide_absent_foreign_and_unauthorized() {
 fn upload(id: &str, a: &Value) -> Value {
     json!({"reservation_id":id,"sealed_workspace_task":{
     "class_m_dispatch":{"unit_id":a["unit_id"],"content_commitment_sha256":a["content_commitment_sha256"],"target_host_id":a["target_host_id"],"attachment_count":1},
-    "vpc_hpke_envelope":{"schema_version":1,"enc_base64":standard_encode(&[7;32]),"ciphertext_base64":standard_encode(&[3;64]),"aad_sha256":"6d50620a30f4dfd48abb3e369ce5cca98d59f3b9d5b90f90e3fc7e1629d3313c","enclave_hpke_key_sha256":"66".repeat(32)}
+    "vpc_hpke_envelope":{"schema_version":"workspace.hpke-payload.v1","enc_base64":standard_encode(&[7;32]),"ciphertext_base64":standard_encode(&[3;64]),"aad_sha256":"6d50620a30f4dfd48abb3e369ce5cca98d59f3b9d5b90f90e3fc7e1629d3313c","enclave_hpke_key_sha256":"66".repeat(32)}
     }})
 }
 fn commit(s: &mut State, p: &Policy, v: &Value, t: Instant) -> Result<Value> {
