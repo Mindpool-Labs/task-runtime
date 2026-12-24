@@ -771,6 +771,9 @@ impl Tx<'_> {
             let value = row.get_ref(index)?;
             match name.as_str() {
                 "seq" => {}
+                // Keep legacy reservation evidence stable across the schema upgrade.
+                "owner_kind" if spec.table == "reservations" => {}
+                "child_grant_id" if matches!(value, ValueRef::Null) => {}
                 "row_version" => match value {
                     ValueRef::Integer(number) => version = to_u64(number)?,
                     _ => return Err(ambiguous()),

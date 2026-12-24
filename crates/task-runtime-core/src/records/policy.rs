@@ -69,6 +69,9 @@ pub struct PolicyRecord {
     /// Ordered policy rules.
     #[serde(deserialize_with = "unique_rules")]
     pub rules: Vec<PolicyRule>,
+    /// Explicit permission for bounded delegation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_bounded_delegation: bool,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,8 @@ struct PolicyRecordWire {
     policy_digest: Digest,
     #[serde(deserialize_with = "unique_rules")]
     rules: Vec<PolicyRule>,
+    #[serde(default)]
+    allow_bounded_delegation: bool,
 }
 
 impl<'de> Deserialize<'de> for PolicyRecord {
@@ -90,6 +95,7 @@ impl<'de> Deserialize<'de> for PolicyRecord {
     {
         let wire = PolicyRecordWire::deserialize(deserializer)?;
         let record = Self {
+            allow_bounded_delegation: wire.allow_bounded_delegation,
             schema_version: wire.schema_version,
             policy_id: wire.policy_id,
             policy_version: wire.policy_version,
@@ -187,6 +193,7 @@ mod tests {
     #[test]
     fn classification_uses_first_exact_match() {
         let policy = PolicyRecord {
+            allow_bounded_delegation: false,
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             policy_id: Id::parse("pol_00000000000000000000000000000000").unwrap(),
             policy_version: 7,
@@ -246,6 +253,7 @@ mod tests {
     #[test]
     fn stored_policy_digest_must_match_content() {
         let mut policy = PolicyRecord {
+            allow_bounded_delegation: false,
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             policy_id: Id::parse("pol_00000000000000000000000000000000").unwrap(),
             policy_version: 7,

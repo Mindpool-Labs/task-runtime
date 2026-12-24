@@ -28,7 +28,7 @@ mod writer;
 
 pub use approval_requests::ApprovalRequest;
 pub use backup::{database_identity, latest_schema, stored_schema, DatabaseIdentity};
-pub use budget::{ReservationOwner, StoredLedger, StoredReservation};
+pub use budget::{ReservationOwner, RevocationWork, StoredLedger, StoredReservation};
 pub use coordinator::{
     CancelCause, CredentialRecord, CredentialState, ImportResult, ImportedItem, ImportedOutcome,
     KeyAlgorithm, OutboxRow, PendingCancellation, OUTBOX_MAX_BYTES, OUTBOX_MAX_ROWS,

@@ -282,12 +282,18 @@ impl Runtime {
             actor: RUNTIME_ACTOR.to_owned(),
             now: prepared.now,
         };
+        let guard = self.handoff(task_id).lock_owned().await;
+        let grant = self.load_grant(&attempt.grant_ref.id)?;
+        if let Err(e) = self.admit_grant(&grant).await {
+            return Err(self.close_ready(&attempt, version, e.into()));
+        }
         let recorded = match self.inner.store.record_intent(&intent) {
             Ok(outcome) => outcome,
             Err(failure) => {
                 return Err(self.close_ready(&attempt, version, Halt::from_store(failure)))
             }
         };
+        drop(guard);
         let (committed, committed_version) = self
             .read(|tx| tx.get_action_versioned(action_id))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the action is not stored"))?;
@@ -374,13 +380,16 @@ impl Runtime {
         }
         let now = self.time()?.instant;
         self.accepted_now(&task)?;
+        let original = self.load_grant(&old.grant_ref.id)?;
+        let pinned = original.bounded_tree().then(|| self.channel_for(&original));
         let evaluation = self
-            .evaluate(
+            .evaluate_bound(
                 &task,
                 old.canonical_parameters.as_value(),
                 &old.adapter_id,
                 &old.action_id,
                 &old.operation_id,
+                pinned.as_ref(),
             )
             .await?;
         let same_action = evaluation.core.adapter.version == old.adapter_version
@@ -834,8 +843,26 @@ impl Runtime {
         check_adapter(adapter.as_ref(), committed)?;
         let (monotonic_ok, monotonic_elapsed_seconds) =
             self.lease_arguments(&task.task_id, task.run_epoch, &reading);
+        // The immutable lease binds the root. Validate the complete chain to that
+        // exact version without changing the attempt or the lease digest.
+        let mut lease_scope = committed.clone();
+        let acting = self.load_grant(&committed.grant_ref.id)?;
+        if acting.lineage.is_some() {
+            let path = acting
+                .effective_lineage_path()
+                .iter()
+                .map(|id| self.load_grant(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            task_runtime_core::records::grant::verify_grant_chain(&path).map_err(from_reason)?;
+            let root = &path[0];
+            lease_scope.grant_ref = ApprovalRecordRef {
+                id: root.grant_id.clone(),
+                version: root.grant_version,
+                digest: root.grant_digest.clone(),
+            };
+        }
         let snapshot = dispatch_recheck(
-            committed,
+            &lease_scope,
             &profile,
             &acceptance,
             &admission,
@@ -915,11 +942,27 @@ impl Runtime {
             Err(reason) => return Answer::not_sent(reason),
         };
         let _guard = self.handoff(&marked.task_id).lock_owned().await;
+        let grant = match self.load_grant(&marked.grant_ref.id) {
+            Ok(g) => g,
+            Err(e) => return Answer::not_sent(e.reason_code),
+        };
+        if let Err(e) = self.admit_grant(&grant).await {
+            return Answer::not_sent(e.reason_code);
+        }
+        if grant.grant_digest != marked.grant_ref.digest || grant.subject != marked.subject {
+            return Answer::not_sent(ReasonCode::GrantRevoked);
+        }
         // The lease is checked again after the credential read, so a bound that passed while the
         // credential was read stops the send.
         let refusal = match self.time() {
             Ok(reading) => match self.load_task(&marked.task_id) {
-                Ok(task) if !task.grant_ids.contains(&marked.grant_ref.id) => {
+                Ok(_)
+                    if reading.instant >= grant.expires_at
+                        || reading.instant < grant.not_before =>
+                {
+                    return Answer::not_sent(ReasonCode::GrantExpired)
+                }
+                Ok(task) if !task.grant_ids.contains(grant.root_id()) => {
                     return Answer::not_sent(ReasonCode::GrantRevoked)
                 }
                 Ok(task) => self.require_live_lease(&task, &reading).err(),
@@ -994,6 +1037,7 @@ impl Runtime {
             self.task_update(marked, now, ambiguous)?
         };
         let receipt = ActionReceipt {
+            lineage: self.read(|tx| tx.receipt_lineage(marked))?,
             schema_version: marked.schema_version,
             receipt_id: mint("rcpt").map_err(from_reason)?,
             action_id: marked.action_id.clone(),

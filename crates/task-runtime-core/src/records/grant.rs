@@ -1,7 +1,7 @@
 //! Authority grant records provide exact allow-list coverage checks.
 
 use super::task_run::versioned_digest_ref_string;
-use super::{bounded_string, bounded_strings, schema_v1};
+use super::{bounded_string, bounded_strings};
 use crate::digest::Digest;
 use crate::ids::Id;
 use crate::instant::Instant;
@@ -48,7 +48,8 @@ impl BudgetValues {
             .map_or(0, |value| value.amount)
     }
 
-    pub(crate) fn entries(&self) -> &[BudgetValue] {
+    /// Values in wire order.
+    pub fn entries(&self) -> &[BudgetValue] {
         &self.0
     }
 
@@ -79,14 +80,7 @@ impl<'de> Deserialize<'de> for BudgetValues {
     }
 }
 
-/// Baseline delegation policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Delegation {
-    /// Delegation is disabled.
-    None,
-}
-
+pub use super::delegation::*;
 /// Inputs needed to check one grant without input or output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +116,6 @@ pub struct GrantCheck {
 #[serde(deny_unknown_fields)]
 pub struct AuthorityGrant {
     /// The record schema version.
-    #[serde(deserialize_with = "schema_v1")]
     pub schema_version: SchemaVersion,
     /// The grant identifier.
     pub grant_id: Id,
@@ -177,12 +170,14 @@ pub struct AuthorityGrant {
     /// The local acceptance reference.
     #[serde(deserialize_with = "versioned_digest_ref_string")]
     pub acceptance_ref: String,
+    /// Runtime-issued path, absent for roots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<DelegationLineage>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthorityGrantWire {
-    #[serde(deserialize_with = "schema_v1")]
     schema_version: SchemaVersion,
     grant_id: Id,
     grant_version: u64,
@@ -215,6 +210,8 @@ struct AuthorityGrantWire {
     grant_digest: Digest,
     #[serde(deserialize_with = "versioned_digest_ref_string")]
     acceptance_ref: String,
+    #[serde(default, deserialize_with = "present_lineage")]
+    lineage: Option<DelegationLineage>,
 }
 
 impl<'de> Deserialize<'de> for AuthorityGrant {
@@ -245,6 +242,7 @@ impl<'de> Deserialize<'de> for AuthorityGrant {
             revocation_source: wire.revocation_source,
             revocation_version: wire.revocation_version,
             delegation: wire.delegation,
+            lineage: wire.lineage,
             grant_digest: wire.grant_digest,
             acceptance_ref: wire.acceptance_ref,
         };
@@ -263,9 +261,20 @@ impl AuthorityGrant {
         let mut value = serde_json::to_value(self).map_err(|_| ReasonCode::InputAmbiguous)?;
         let object = value.as_object_mut().ok_or(ReasonCode::InputAmbiguous)?;
         object.remove("grant_digest");
+        self.validate_shape()?;
+        if let Some(Value::Object(path)) = object.get_mut("lineage") {
+            path.remove("grant_chain_sha256");
+        }
         object.insert(
             "domain".to_owned(),
-            Value::String("task-runtime.authority-grant".to_owned()),
+            Value::String(
+                if self.schema_version.major == 2 {
+                    "task-runtime.authority-grant.v2"
+                } else {
+                    "task-runtime.authority-grant"
+                }
+                .to_owned(),
+            ),
         );
         crate::canonical::bytes(&value).map(|bytes| Digest::sha256(&bytes))
     }
@@ -284,7 +293,9 @@ impl AuthorityGrant {
         if now < self.not_before || now >= self.expires_at {
             return Err(ReasonCode::GrantExpired);
         }
-        if req.revocation_version > self.revocation_version {
+        if req.revocation_version > self.revocation_version
+            || (self.bounded_tree() && req.revocation_version != self.revocation_version)
+        {
             return Err(ReasonCode::GrantRevoked);
         }
         if self.policy_id != req.policy_id
@@ -329,6 +340,7 @@ mod tests {
             revocation_source: "local".into(),
             revocation_version: 2,
             delegation: Delegation::None,
+            lineage: None,
             grant_digest: Digest::sha256(b"grant"),
             acceptance_ref: format!("{}@1#{}", id("acc", '5'), "5".repeat(64)),
         };
@@ -391,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn delegation_other_than_none_fails_to_parse() {
+    fn unrecognized_delegation_fails_to_parse() {
         let mut value = serde_json::to_value(grant()).unwrap();
         value["delegation"] = serde_json::json!("delegate");
         assert!(serde_json::from_value::<AuthorityGrant>(value).is_err());
@@ -440,5 +452,120 @@ mod tests {
             ),
             Err(ReasonCode::InputAmbiguous)
         );
+    }
+
+    #[test]
+    fn delegation_wire_versions() {
+        let fixture = include_bytes!(
+            "../../../../fixtures/bundles/unsigned-dispatch/records/grants/000001.json"
+        );
+        let existing = from_slice::<AuthorityGrant>(fixture, StrictMode::NoFloats).unwrap();
+        assert_eq!(crate::canonical::bytes(&existing).unwrap(), fixture);
+        assert_eq!(
+            existing.digest().unwrap().to_string(),
+            "sha-256:ec5dc6533156f70c9a3fc0473a61d3e4df5848eaf7bf907c7f241c96e528a653"
+        );
+
+        let g = grant();
+        let bytes = serde_json::to_vec(&g).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&serde_json::from_slice::<AuthorityGrant>(&bytes).unwrap()).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            g.grant_digest.to_string(),
+            "sha-256:76d3253baa3188855d5d66774de08540c756e64ab11c2af1284e87fd57fd22f4"
+        );
+        let mut value = serde_json::to_value(g).unwrap();
+        value["lineage"] = Value::Null;
+        assert!(serde_json::from_value::<AuthorityGrant>(value).is_err());
+        assert!(serde_json::from_str::<Delegation>(r#"{"mode":"none"}"#).is_err());
+        assert!(serde_json::from_str::<Delegation>(r#"{"mode":"bounded","max_remaining_depth":4,"max_direct_children":16,"max_tree_grants":256}"#).is_ok());
+    }
+
+    #[test]
+    fn golden_grant_chain() {
+        let mut g = grant();
+        g.schema_version.major = 2;
+        g.required_approval_class = "none".into();
+        g.context_limits = vec!["public".into()];
+        let mut grants = vec![];
+        let mut digest = None;
+        let mut vectors = Vec::new();
+        for (depth, digit) in ['1', '6', '7'].into_iter().enumerate() {
+            g.grant_id = id("grant", digit);
+            g.delegation = if depth == 2 {
+                Delegation::None
+            } else {
+                Delegation::Bounded {
+                    max_remaining_depth: 2 - depth as u8,
+                    max_direct_children: 4,
+                    max_tree_grants: 9,
+                }
+            };
+            if let Some(parent) = grants.last() {
+                g.expires_at = g.not_before.plus_seconds(900);
+                let parent: &AuthorityGrant = parent;
+                let mut path = parent.effective_lineage_path();
+                path.push(g.grant_id.clone());
+                g.issuer_subject = parent.subject.clone();
+                g.subject = format!("agent-{depth}");
+                g.lineage = Some(DelegationLineage {
+                    root_grant_id: path[0].clone(),
+                    parent_grant_id: parent.grant_id.clone(),
+                    depth: depth as u8,
+                    lineage_path: path,
+                    grant_chain_sha256: Digest::sha256(b"placeholder"),
+                });
+            }
+            g.grant_digest = g.digest().unwrap();
+            let chain = g.chain_digest(digest.as_ref()).unwrap();
+            if let Some(l) = &mut g.lineage {
+                l.grant_chain_sha256 = chain.clone();
+            }
+            g.validate().unwrap();
+            vectors.push(format!("{} {}", g.grant_digest, chain));
+            digest = Some(chain);
+            grants.push(g.clone());
+        }
+        assert_eq!(verify_grant_chain(&grants).unwrap(), digest.unwrap());
+        let expected = [
+            "sha-256:2171aec4c1e7571a2081e1deb2a717f9c0c8853d6ff404bf45d839c50625d155 sha-256:225124b204c08810555f8fdb154bad5a4cf294c913bec1f4b8e7937e4328b860",
+            "sha-256:a231598e6f9e9fdc548b428a2e1c234d9c8936a13e5399a0446cf9042956fc61 sha-256:869df7acc6354b5b5c4efddcd80f0c17aaa387a35cf3538ffd2a61800b27c5da",
+            "sha-256:1c3e6bb549963b9bc95a704a37f7ffdbbaf7d9189e5568ce5055401c47ae2d86 sha-256:ed6e8cd47735c13bcdaccd1d916fd01551ff2c5ea4ceb17501fa0828da0ff498",
+        ];
+        assert_eq!(vectors, expected);
+        let mut invalid = grants[1].clone();
+        invalid.expires_at = invalid.not_before.plus_seconds(901);
+        assert!(invalid.digest().is_err());
+        assert!(
+            serde_json::from_value::<AuthorityGrant>(serde_json::to_value(invalid).unwrap())
+                .is_err()
+        );
+        grants[1].lineage.as_mut().unwrap().grant_chain_sha256 = Digest::sha256(b"tamper");
+        grants[1].validate().unwrap();
+        assert!(verify_grant_chain(&grants).is_err());
+    }
+
+    #[test]
+    fn bounded_wire_rejects_unknown_fields_and_out_of_range_limits() {
+        let valid = serde_json::json!({"mode":"bounded","max_remaining_depth":4,"max_direct_children":16,"max_tree_grants":256});
+        for (field, n) in [
+            ("max_remaining_depth", 5),
+            ("max_direct_children", 17),
+            ("max_tree_grants", 257),
+            ("unexpected", 1),
+        ] {
+            for value in [0, n] {
+                let mut v = valid.clone();
+                v[field] = Value::from(value);
+                assert!(serde_json::from_value::<Delegation>(v).is_err());
+            }
+        }
+        let mut g = grant();
+        g.delegation = serde_json::from_value(valid).unwrap();
+        assert!(g.digest().is_err());
+        g.schema_version.major = 2;
+        assert!(g.digest().is_err());
     }
 }

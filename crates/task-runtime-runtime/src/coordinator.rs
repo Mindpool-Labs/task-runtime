@@ -198,7 +198,9 @@ fn payload_digest(item: &CoordinatorFeedItem) -> Result<String, RuntimeError> {
 /// Refuses an item whose identifiers are empty or too long. Nothing is written for such an item.
 fn validate_identity(item: &CoordinatorFeedItem) -> Result<(), RuntimeError> {
     let usable = |value: &str| (1..=MAX_IDENTITY_BYTES).contains(&value.len());
-    if usable(&item.item_id) && usable(&item.unit_id) {
+    if usable(&item.item_id)
+        && (usable(&item.unit_id) || item.item_type == FeedItemType::GrantSubtreeRevocation)
+    {
         Ok(())
     } else {
         Err(from_reason(ReasonCode::InputAmbiguous))
@@ -284,6 +286,7 @@ impl CoordinatorService {
         self.runtime
             .map_peer(principal, Role::CoordinatorAdapter)
             .await?;
+        self.runtime.drain_revocations().await?;
         self.drain_pending_cancellations()?;
         let start = self
             .runtime
@@ -312,7 +315,17 @@ impl CoordinatorService {
             if item.feed_seq != cursor + 1 {
                 return Err(from_reason(ReasonCode::CoordinatorUnavailable));
             }
-            match self.import(item)? {
+            let subtree = item.item_type == FeedItemType::GrantSubtreeRevocation;
+            let guard = match (subtree, Id::parse(&item.unit_id)) {
+                (true, Ok(id)) => Some(self.runtime.handoff(&id).lock_owned().await),
+                _ => None,
+            };
+            let outcome = self.import(item)?;
+            drop(guard);
+            if subtree && outcome == ImportedOutcome::Applied {
+                self.runtime.drain_revocations().await?;
+            }
+            match outcome {
                 ImportedOutcome::Applied => report.applied += 1,
                 ImportedOutcome::Rejected => report.rejected += 1,
             }
@@ -466,6 +479,23 @@ impl CoordinatorService {
             .map_err(from_reason)
     }
 
+    /// Import a signed grant decision with local issuer approval.
+    pub async fn import_root(
+        &self,
+        principal: &Principal,
+        request_id: &str,
+        grant: crate::tasks::GrantRequest,
+    ) -> Result<task_runtime_core::records::grant::AuthorityGrant, RuntimeError> {
+        self.require_coordinated_unit(grant.task_id.as_str())?;
+        self.runtime
+            .issue_root(
+                principal,
+                &grant.task_id.clone(),
+                grant,
+                Some((&self.coordinator_id, request_id)),
+            )
+            .await
+    }
     /// Submits a grant request for a task that names this coordinator.
     pub async fn submit_grant_request(
         &self,
@@ -702,8 +732,43 @@ impl CoordinatorService {
                     &item.item_id,
                     now,
                 )?;
+                if settled
+                    && item.item_type == FeedItemType::GrantDecision
+                    && text(&item.payload, "decision") == Some("approve")
+                {
+                    let until = match item.payload.get("valid_until") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => Some(v.as_i64().unwrap_or(0)),
+                    };
+                    tx.approve_root_import(&self.coordinator_id, decision_id, &unit, until)?;
+                }
                 if !settled {
                     return Ok(refused(ReasonCode::StatementInvalid));
+                }
+            }
+            FeedItemType::GrantSubtreeRevocation => {
+                let (Ok(task), Ok(command)) = (
+                    Id::parse(&item.unit_id),
+                    serde_json::from_value::<task_runtime_core::coordinator::SubtreeRevocation>(
+                        item.payload.clone(),
+                    ),
+                ) else {
+                    return Ok(refused(ReasonCode::CoordinatorDenied));
+                };
+                let digest = Digest::sha256(&canonical::bytes(&command)?).to_string();
+                if !tx
+                    .get_task(&task)?
+                    .is_some_and(|t| names_coordinator(&t, &self.coordinator_id))
+                    || !tx.apply_subtree_command(
+                        &self.coordinator_id,
+                        &task,
+                        &command,
+                        &item.item_id,
+                        &digest,
+                        now,
+                    )?
+                {
+                    return Ok(refused(ReasonCode::CoordinatorDenied));
                 }
             }
             FeedItemType::PolicyRevision => {}
@@ -855,6 +920,7 @@ fn item_type_text(kind: FeedItemType) -> &'static str {
     match kind {
         FeedItemType::ApprovalDecision => "approval_decision",
         FeedItemType::GrantDecision => "grant_decision",
+        FeedItemType::GrantSubtreeRevocation => "grant_subtree_revocation",
         FeedItemType::CancelRequest => "cancel_request",
         FeedItemType::PolicyRevision => "policy_revision",
     }

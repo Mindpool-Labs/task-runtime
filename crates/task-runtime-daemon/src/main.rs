@@ -45,6 +45,9 @@ async fn tick(runtime: Runtime, every: Duration) {
         if let Err(failure) = runtime.lease_tick() {
             tracing::warn!(reason = %failure.reason_code, "the lease check failed");
         }
+        if let Err(failure) = runtime.authority_tick().await {
+            tracing::warn!(reason = %failure.reason_code, "the grant check failed");
+        }
         if let Err(failure) = runtime.lifecycle_poll().await {
             tracing::warn!(reason = %failure.reason_code, "the lifecycle poll failed");
         }

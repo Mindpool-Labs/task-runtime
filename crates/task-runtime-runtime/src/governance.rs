@@ -166,6 +166,8 @@ fn depth_one<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u8, 
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Child {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage: Vec<Id>,
     grant: SubGrantV1,
     live: bool,
     terminal: bool,
@@ -284,6 +286,18 @@ impl State {
         Ok(detail)
     }
 }
+pub(crate) fn has_attached_critics(
+    tx: &Tx<'_>,
+    g: &task_runtime_core::records::grant::AuthorityGrant,
+) -> std::result::Result<bool, StoreError> {
+    let task = tx.get_task(&g.task_id)?.ok_or(GrantMissing)?;
+    Ok(read(tx, &g.task_id, task.run_epoch)?.is_some_and(|s| {
+        s.children
+            .values()
+            .any(|c| !c.terminal && c.lineage.contains(&g.grant_id))
+    }))
+}
+
 fn read(tx: &Tx<'_>, id: &Id, epoch: u64) -> std::result::Result<Option<State>, StoreError> {
     tx.governed_run(id, epoch)?
         .map(|b| serde_json::from_slice(&b).map_err(|_| InputAmbiguous.into()))
@@ -512,8 +526,41 @@ impl Runtime {
         key: &str,
         files: Map<String, String>,
     ) -> Result<Id> {
+        self.launch_critic(id, epoch, key, files, None).await
+    }
+    /// Attach an authorized critic to the channel's subtree.
+    pub async fn request_delegated_critic(
+        &self,
+        c: &crate::delegation::GrantChannel,
+        epoch: u64,
+        key: &str,
+        files: Map<String, String>,
+    ) -> Result<Id> {
+        let grant = self.pinned(c)?;
+        self.launch_critic(&grant.task_id, epoch, key, files, Some(&grant))
+            .await
+    }
+    async fn launch_critic(
+        &self,
+        id: &Id,
+        epoch: u64,
+        key: &str,
+        files: Map<String, String>,
+        bound: Option<&task_runtime_core::records::grant::AuthorityGrant>,
+    ) -> Result<Id> {
         let _guard = self.handoff(id).lock_owned().await;
         let task = self.load_task(id)?;
+        let lineage = if let Some(g) = bound {
+            self.admit_grant(g).await?;
+            let now = self.time()?.instant;
+            if now < g.not_before || now >= g.expires_at || !task.grant_ids.contains(g.root_id()) {
+                return Err(from_reason(GrantRevoked));
+            }
+            self.check_context_classes(&task, g)?;
+            g.effective_lineage_path()
+        } else {
+            vec![]
+        };
         let profile = task
             .execution_profile_ref
             .ok_or_else(|| from_reason(GrantMissing))?;
@@ -526,6 +573,7 @@ impl Runtime {
             let digest = Digest::sha256(&bytes);
             if let Some(c) = s.children.get(key) {
                 if c.live
+                    && c.lineage == lineage
                     && c.grant.snapshot_sha256 == digest
                     && now < c.grant.authorization.lease_expires_at_ms
                 {
@@ -585,6 +633,7 @@ impl Runtime {
             s.children.insert(
                 key.into(),
                 Child {
+                    lineage,
                     grant,
                     live: false,
                     terminal: false,
@@ -627,12 +676,33 @@ impl Runtime {
         }
         Ok(child)
     }
+    pub(crate) async fn stop_subtree_children(
+        &self,
+        id: &Id,
+        epoch: u64,
+        g: &task_runtime_core::records::grant::AuthorityGrant,
+    ) -> Result<()> {
+        self.stop_matching_children(id, epoch, Some(&g.grant_id))
+            .await
+    }
     pub(crate) async fn stop_children(&self, id: &Id, epoch: u64) -> Result<()> {
+        self.stop_matching_children(id, epoch, None).await
+    }
+    async fn stop_matching_children(
+        &self,
+        id: &Id,
+        epoch: u64,
+        subtree: Option<&Id>,
+    ) -> Result<()> {
         let Some(s) = self.read(|tx| read(tx, id, epoch))? else {
             return Ok(());
         };
         let mut result = Ok(());
-        for c in s.children.values().filter(|c| !c.terminal) {
+        for c in s
+            .children
+            .values()
+            .filter(|c| !c.terminal && subtree.is_none_or(|id| c.lineage.contains(id)))
+        {
             if let Err(e) = self.finish_critic(id, epoch, &c.grant.child_id).await {
                 result = Err(e)
             }
@@ -809,7 +879,18 @@ impl Runtime {
         child: &Id,
         r: BridgeInferenceRequest,
     ) -> Result<InferenceAnswer> {
-        self.model_proxy(id, epoch, r, CallClass::Critic(child))
+        let bound = self.read(|tx| {
+            Ok(read(tx, id, epoch)?.and_then(|s| {
+                s.children
+                    .values()
+                    .find(|c| &c.grant.child_id == child)
+                    .and_then(|c| c.lineage.last().cloned())
+            }))
+        })?;
+        let channel = bound
+            .map(|member| self.load_grant(&member).map(|g| self.channel_for(&g)))
+            .transpose()?;
+        self.bound_model_proxy(id, epoch, r, CallClass::Critic(child), channel.as_ref())
             .await
     }
     pub(crate) async fn model_placement(

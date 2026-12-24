@@ -817,6 +817,7 @@ mod tests {
         assert_eq!(serde_json::to_value(required).unwrap()["required"], true);
 
         let policy = PolicyRecord {
+            allow_bounded_delegation: false,
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             policy_id: Id::parse("pol_00000000000000000000000000000001").unwrap(),
             policy_version: 1,
@@ -866,6 +867,7 @@ mod tests {
             revocation_source: "local".into(),
             revocation_version: 1,
             delegation: Delegation::None,
+            lineage: None,
             grant_digest: Digest::sha256(b"grant"),
             acceptance_ref: format!("acc_00000000000000000000000000000001@1#{}", "0".repeat(64)),
         };

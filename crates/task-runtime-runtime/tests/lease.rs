@@ -739,3 +739,64 @@ async fn a_reconciliation_that_pauses_a_task_with_a_run_stops_its_workspace_at_o
     assert_stopped(&f.h.lease_of(&f.task()), ReasonCode::LifecycleDrainRequired);
     wait_for_stops(&f, 1).await;
 }
+
+#[tokio::test]
+async fn authority_tick_keeps_a_task_with_a_live_second_root() {
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let h = Harness::build(lane_setup(&lanes));
+    let mut first = grant_request(1, 1);
+    first.expires_at = at(NOW).plus_seconds(5);
+    let (_lane, _run) = started_with(&h, &lanes, 1, first).await;
+    h.runtime
+        .issue_grant(&principal(ISSUER), &task_id(1), grant_request(1, 2))
+        .await
+        .unwrap();
+    move_clock(&h.clock, 6);
+    h.runtime.authority_tick().await.unwrap();
+    assert_eq!(h.task(&task_id(1)).unwrap().state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn root_change_keeps_the_workspace_when_another_grant_is_live() {
+    let mut f = plain(81).await;
+    let task = f.task();
+    let issuer = principal(ISSUER);
+    let other =
+        f.h.runtime
+            .issue_grant(&issuer, &task.task_id, grant_request(81, 82))
+            .await
+            .unwrap();
+    f.h.runtime
+        .revoke_grant(&issuer, &task.task_id, &task.grant_ids[0])
+        .await
+        .unwrap();
+
+    // The bridge checks a stop signal before reading the next request.
+    f._lane.lines.send(b"{}".to_vec()).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), f._lane.answers.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(f.lanes.stops(), 0);
+    let current = f.task();
+    assert_eq!(current.grant_ids, vec![other.grant_id]);
+    assert_eq!(current.state, TaskState::Running);
+    assert_eq!(f.h.lease_of(&current).drain_state, DrainState::None);
+}
+
+#[tokio::test]
+async fn root_change_pauses_the_run_when_the_last_grant_is_revoked() {
+    let f = plain(83).await;
+    let task = f.task();
+    let paused =
+        f.h.runtime
+            .revoke_grant(&principal(ISSUER), &task.task_id, &task.grant_ids[0])
+            .await
+            .unwrap();
+    assert_eq!(paused.state, TaskState::PausedDependency);
+    assert_eq!(f.task().state, TaskState::PausedDependency);
+    assert_stopped(&f.h.lease_of(&task), ReasonCode::GrantRevoked);
+    wait_for_stops(&f, 1).await;
+}

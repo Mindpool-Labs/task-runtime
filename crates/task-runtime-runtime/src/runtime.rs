@@ -84,6 +84,7 @@ type RunLocks = BTreeMap<(Id, u8), std::sync::Weak<tokio::sync::Mutex<()>>>;
 /// The shared state of one runtime.
 pub(crate) struct Inner {
     pub(crate) store: Store,
+    pub(crate) lineage_ready: tokio::sync::OnceCell<()>,
     pub(crate) handoffs: Mutex<RunLocks>,
     pub(crate) recovery_required: std::sync::atomic::AtomicBool,
     pub(crate) adapters: Adapters,
@@ -233,6 +234,7 @@ impl Runtime {
                 claims: Mutex::new(()),
                 _lock: lock,
                 handoffs: Mutex::default(),
+                lineage_ready: tokio::sync::OnceCell::new(),
                 coordinator: std::sync::OnceLock::new(),
             }),
         })
@@ -469,12 +471,16 @@ impl Runtime {
 
     /// Signals the run loop of a task to stop its workspace. A task without a loop is not signaled.
     pub(crate) fn signal_run(&self, task_id: &Id) {
+        self.signal_epoch(task_id, None);
+    }
+    pub(crate) fn signal_epoch(&self, task_id: &Id, epoch: Option<u64>) {
         if let Some(notify) = self
             .inner
             .runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(task_id)
+            .filter(|slot| epoch.is_none_or(|expected| slot.epoch == expected))
             .map(|slot| &slot.notify)
         {
             notify.notify_one();

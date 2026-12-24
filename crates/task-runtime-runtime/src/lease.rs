@@ -184,3 +184,68 @@ impl Runtime {
             .map_or(lease.issued_at, |reading| reading.instant)
     }
 }
+
+impl Runtime {
+    /// Recheck live authority for the daemon's fixed-duration leases. A tick
+    /// never extends a lease. Renewal requires a fresh admission.
+    pub async fn authority_tick(&self) -> Result<(), RuntimeError> {
+        self.refuse_while_restoring()?;
+        let runs: Vec<_> = self
+            .inner
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.epoch))
+            .collect();
+        let mut result = Ok(());
+        for (id, epoch) in runs {
+            if let Err(e) = self.check_run_authority(id, epoch).await {
+                result = Err(e);
+            }
+        }
+        self.drain_revocations().await?;
+        for id in self.read(|tx| tx.pending_transfer_tasks())? {
+            if let Err(e) = self.reclaim_expired(&id).await {
+                result = Err(e);
+            }
+        }
+        result
+    }
+
+    async fn check_run_authority(&self, id: Id, epoch: u64) -> Result<(), RuntimeError> {
+        let _guard = self.handoff(&id).lock_owned().await;
+        let task = self.load_task(&id)?;
+        if task.run_epoch != epoch
+            || !matches!(task.state, TaskState::Running | TaskState::PausedApproval)
+        {
+            return Ok(());
+        }
+        let now = self.time()?.instant;
+        let mut live = false;
+        let mut reason = ReasonCode::GrantMissing;
+        let mut invalid = Vec::new();
+        for root in &task.grant_ids {
+            match self.check_root(&task, root, now).await {
+                Ok(()) => live = true,
+                Err(e) => {
+                    reason = e.reason_code;
+                    if matches!(reason, ReasonCode::GrantExpired | ReasonCode::GrantRevoked) {
+                        invalid.push(root);
+                    }
+                }
+            }
+        }
+        if !live {
+            self.pause_with_teardown(&task, crate::recovery::LeaseStep::Stop(reason), now, true)?;
+        } else if !invalid.is_empty() {
+            self.immediate(|tx| {
+                for root in invalid {
+                    tx.queue_revocation(root, epoch, task_runtime_store::RevocationWork::Subtree)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}

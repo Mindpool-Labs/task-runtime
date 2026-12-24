@@ -84,6 +84,8 @@ fn the_schema_holds_every_table() {
         "receipts",
         "reservations",
         "restore_epochs",
+        "revocation_work",
+        "root_rotations",
         "tasks",
     ] {
         assert!(tables.iter().any(|name| name == table), "missing {table}");
@@ -91,7 +93,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 6);
 }
 
 #[test]
@@ -101,7 +103,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 5)
+        .pragma_update(None, "user_version", 7)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -128,7 +130,13 @@ fn a_busy_timeout_sqlite_cannot_hold_is_refused() {
 /// Puts a new database back at the schema before the second migration. The later coordinator
 /// objects go too, so the rewind leaves the first schema.
 const DROP_THE_SECOND_MIGRATION: &str =
-    "DROP TABLE governed_runs; DROP TABLE operation_bindings; DROP INDEX evidence_object; \
+    "DROP TABLE revocation_work; DROP TABLE root_rotations; DROP TABLE rotated_root_channels; DROP TABLE coordinator_grant_origins; DROP TABLE subtree_command_results; DROP TRIGGER fence_restored_grants; DROP TABLE child_issuance; DROP TABLE budget_reclamations;
+     DROP TABLE revoked_grant_ancestors; DROP TABLE lineage_counters;
+     DROP INDEX grants_by_root; DROP INDEX grants_by_parent;
+     ALTER TABLE grants DROP COLUMN root_grant_id; ALTER TABLE grants DROP COLUMN parent_grant_id;
+     ALTER TABLE grants DROP COLUMN frozen; ALTER TABLE grants DROP COLUMN restore_fenced;
+     DROP TABLE reservations;
+     DROP TABLE governed_runs; DROP TABLE operation_bindings; DROP INDEX evidence_object; \
      DROP INDEX approvals_by_task; DROP INDEX grants_by_task; DROP INDEX placements_by_task; \
      DROP INDEX coordinator_items_by_credential; \
      DROP TABLE coordinator_projection_outbox; DROP TABLE coordinator_pending_cancellations; \
@@ -177,13 +185,13 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     let path = dir.path().join("store.db");
     drop(open_at(&path));
     let connection = Connection::open(&path).unwrap();
-    connection.execute_batch(DROP_THE_SECOND_MIGRATION).unwrap();
+    rewind(&connection);
     connection.pragma_update(None, "user_version", 1).unwrap();
     drop(connection);
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 6);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -201,7 +209,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 6);
 }
 
 #[test]
@@ -246,16 +254,10 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
             .unwrap();
     }
     let connection = Connection::open(&path).unwrap();
+    rewind(&connection);
     connection
         .execute_batch(
-            "DROP TABLE governed_runs; DROP TABLE operation_bindings; DROP INDEX evidence_object; \
-             DROP INDEX approvals_by_task; DROP INDEX grants_by_task; \
-             DROP INDEX placements_by_task; \
-             DROP TRIGGER evidence_append_only_update; DROP TRIGGER evidence_append_only_delete; \
-             DROP INDEX coordinator_items_by_credential; \
-             DROP TABLE coordinator_projection_outbox; DROP TABLE coordinator_pending_cancellations; \
-             DROP TABLE coordinator_consumed_decisions; DROP TABLE coordinator_imported_items; \
-             DROP TABLE coordinator_cursors; DROP TABLE coordinator_credentials;",
+            "DROP TRIGGER evidence_append_only_update; DROP TRIGGER evidence_append_only_delete;",
         )
         .unwrap();
     connection
@@ -274,7 +276,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -283,4 +285,15 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
         broken,
         StoreError::Chain(task_runtime_store::ChainBreak { seq: 2 })
     ));
+}
+
+fn rewind(connection: &Connection) {
+    connection.execute_batch(DROP_THE_SECOND_MIGRATION).unwrap();
+    let initial = include_str!("../migrations/0001_initial.sql");
+    connection
+        .execute_batch(
+            &initial[initial.find("CREATE TABLE reservations").unwrap()
+                ..initial.find("CREATE TABLE quarantines").unwrap()],
+        )
+        .unwrap();
 }

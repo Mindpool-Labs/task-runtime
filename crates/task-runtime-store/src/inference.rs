@@ -276,7 +276,8 @@ fn check_rows(connection: &Connection, row: &InferenceRequestRow) -> Result<(), 
     .ok_or_else(ambiguous)?;
     if grant.org_id != row.org_id
         || grant.task_id != row.task_id
-        || !task.grant_ids.contains(&row.grant_id)
+        || !task.grant_ids.contains(grant.root_id())
+        || (grant.bounded_tree() && grant.subject != row.subject)
     {
         return Err(ambiguous());
     }

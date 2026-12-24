@@ -436,7 +436,6 @@ fn attempt_insert(connection: &Connection, next: &ActionIntent) -> Result<(), St
             && task.execution_profile_ref.as_ref() == Some(&next.execution_profile_ref)
             && task.execution_profile_acceptance_ref.as_ref()
                 == Some(&next.execution_profile_acceptance_ref)
-            && task.grant_ids.contains(&next.grant_ref.id)
             && next.dispatch_started_at.is_none()
             && next.dispatch_authority_snapshot.is_none(),
     )?;
@@ -449,7 +448,9 @@ fn attempt_insert(connection: &Connection, next: &ActionIntent) -> Result<(), St
     )?
     .ok_or_else(ambiguous)?;
     refuse_unless(
-        grant.org_id == next.org_id
+        task.grant_ids.contains(grant.root_id())
+            && (!grant.bounded_tree() || grant.subject == next.subject)
+            && grant.org_id == next.org_id
             && grant.task_id == next.task_id
             && grant.grant_digest == next.grant_ref.digest,
     )?;

@@ -27,6 +27,8 @@ pub enum FeedItemType {
     ApprovalDecision,
     /// A grant request was decided.
     GrantDecision,
+    /// Revoke one imported grant and its descendants.
+    GrantSubtreeRevocation,
     /// The coordinator asks the runtime to cancel the unit.
     CancelRequest,
     /// The coordinator published a new policy revision.
@@ -441,4 +443,18 @@ mod tests {
             "VTZSvPyStIJk95yg0hmhtZC4dBq9Do_nqFCrOOgDdMU"
         );
     }
+}
+
+/// Authenticated coordinator request to revoke a previously imported subtree.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtreeRevocation {
+    /// Grant at the top of the affected subtree.
+    pub target_grant_id: crate::ids::Id,
+    /// Signed approval that supplied the root.
+    pub root_grant_request_id: String,
+    /// Replay key scoped to this coordinator.
+    pub command_id: String,
+    /// Exclusive expiry.
+    pub exp_unix: i64,
 }

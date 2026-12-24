@@ -94,6 +94,8 @@ impl Runtime {
     /// for an operator.
     pub async fn recover(&self) -> Result<RecoveryReport, RuntimeError> {
         self.refuse_while_restoring()?;
+        self.reconcile_revocations().await?;
+        self.drain_revocations().await?;
         self.recover_unchecked().await
     }
 
@@ -241,6 +243,7 @@ impl Runtime {
                 receipt
             }
             None => ActionReceipt {
+                lineage: self.read(|tx| tx.receipt_lineage(attempt))?,
                 schema_version: attempt.schema_version,
                 receipt_id: mint("rcpt").map_err(from_reason)?,
                 action_id: attempt.action_id.clone(),
@@ -569,59 +572,90 @@ impl Runtime {
         step: LeaseStep,
         now: Instant,
     ) -> Result<(), RuntimeError> {
+        self.pause_with_teardown(task, step, now, false)
+    }
+
+    pub(crate) fn pause_with_teardown(
+        &self,
+        task: &TaskRun,
+        step: LeaseStep,
+        now: Instant,
+        teardown: bool,
+    ) -> Result<(), RuntimeError> {
         self.immediate(|tx| {
             let current = tx
                 .get_task(&task.task_id)?
                 .ok_or(StoreError::Reason(ReasonCode::InputAmbiguous))?;
-            let pausable = matches!(
-                current.state,
-                TaskState::Running | TaskState::PausedApproval
-            );
-            if !pausable && matches!(step, LeaseStep::Stop(_)) {
-                return Ok(());
+            if teardown && current.run_epoch != task.run_epoch {
+                return Err(ReasonCode::StaleStateVersion.into());
             }
-            let reason = match step {
-                LeaseStep::Stop(reason) => reason,
-                LeaseStep::Drain => ReasonCode::LifecycleDrainRequired,
-            };
-            let mut paused = current.clone();
-            let mut version = current.state_version;
-            if pausable {
-                if current.state == TaskState::PausedApproval {
-                    paused.state = task_transition(current.state, &TaskEvent::ApprovalStored)
-                        .map_err(StoreError::Reason)?;
-                    paused.state_version += 1;
-                    paused.updated_at = now;
-                    tx.update_task(&paused, version)?;
-                    version = paused.state_version;
-                }
-                paused.state = task_transition(paused.state, &TaskEvent::DependencyLost)
+            Self::pause_in_transaction(tx, &current, step, now, teardown).map(|_| ())
+        })
+    }
+
+    pub(crate) fn pause_in_transaction(
+        tx: &mut task_runtime_store::Tx<'_>,
+        current: &TaskRun,
+        step: LeaseStep,
+        now: Instant,
+        teardown: bool,
+    ) -> Result<TaskRun, StoreError> {
+        if teardown {
+            tx.queue_revocation(
+                &current.task_id,
+                current.run_epoch,
+                task_runtime_store::RevocationWork::Run,
+            )?;
+        }
+        let pausable = matches!(
+            current.state,
+            TaskState::Running | TaskState::PausedApproval
+        );
+        if !pausable && matches!(step, LeaseStep::Stop(_)) {
+            return Ok(current.clone());
+        }
+        let reason = match step {
+            LeaseStep::Stop(reason) => reason,
+            LeaseStep::Drain => ReasonCode::LifecycleDrainRequired,
+        };
+        let mut paused = current.clone();
+        let mut version = current.state_version;
+        if pausable {
+            if current.state == TaskState::PausedApproval {
+                paused.state = task_transition(current.state, &TaskEvent::ApprovalStored)
                     .map_err(StoreError::Reason)?;
                 paused.state_version += 1;
                 paused.updated_at = now;
+                tx.update_task(&paused, version)?;
+                version = paused.state_version;
             }
-            if let Some(lease) = &current.execution_lease_ref {
-                match step {
-                    LeaseStep::Stop(reason) => {
-                        stop_live_lease_for(tx, &lease.id, reason, RUNTIME_ACTOR, now)?;
-                    }
-                    LeaseStep::Drain => crate::lifecycle::mark_draining(tx, &lease.id, now)?,
+            paused.state = task_transition(paused.state, &TaskEvent::DependencyLost)
+                .map_err(StoreError::Reason)?;
+            paused.state_version += 1;
+            paused.updated_at = now;
+        }
+        if let Some(lease) = &current.execution_lease_ref {
+            match step {
+                LeaseStep::Stop(reason) => {
+                    stop_live_lease_for(tx, &lease.id, reason, RUNTIME_ACTOR, now)?;
                 }
+                LeaseStep::Drain => crate::lifecycle::mark_draining(tx, &lease.id, now)?,
             }
-            if !pausable {
-                return Ok(());
-            }
-            tx.update_task(&paused, version)?;
-            chain(
-                tx,
-                "task.updated",
-                task_object(&paused.task_id)?,
-                RUNTIME_ACTOR,
-                Some(&reason.to_string()),
-                now,
-                None,
-            )
-        })
+        }
+        if !pausable {
+            return Ok(current.clone());
+        }
+        tx.update_task(&paused, version)?;
+        chain(
+            tx,
+            "task.updated",
+            task_object(&paused.task_id)?,
+            RUNTIME_ACTOR,
+            Some(&reason.to_string()),
+            now,
+            None,
+        )?;
+        Ok(paused)
     }
 }
 

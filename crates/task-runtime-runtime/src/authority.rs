@@ -114,6 +114,13 @@ pub(crate) fn reservation_request(
     grant: &AuthorityGrant,
     rule: &PolicyRule,
 ) -> Result<ReservationRequest, RuntimeError> {
+    if grant.bounded_tree()
+        && (rule.budget_mode != BudgetMode::HardCap
+            || grant.delegated_approval().map_err(from_reason)?
+                > task_runtime_core::records::grant::DelegatedApproval::OperatorConfirm)
+    {
+        return Err(from_reason(ReasonCode::UsageBoundUnenforceable));
+    }
     let mut values = zero_units(grant)?;
     let enforceable_bound = values.iter().any(|entry| entry.unit == ACTION_UNIT);
     for entry in &mut values {
@@ -143,6 +150,18 @@ impl Runtime {
         adapter_id: &str,
         action_id: &Id,
         operation_id: &Id,
+    ) -> Result<Evaluation, RuntimeError> {
+        self.evaluate_bound(task, raw, adapter_id, action_id, operation_id, None)
+            .await
+    }
+    pub(crate) async fn evaluate_bound(
+        &self,
+        task: &TaskRun,
+        raw: &Value,
+        adapter_id: &str,
+        action_id: &Id,
+        operation_id: &Id,
+        channel: Option<&crate::delegation::GrantChannel>,
     ) -> Result<Evaluation, RuntimeError> {
         let members = raw
             .as_object()
@@ -199,7 +218,8 @@ impl Runtime {
             .map_err(from_reason)?;
         let now = self.time()?.instant;
         let grant = self
-            .covering_grant(
+            .select_grant(
+                channel,
                 task,
                 adapter_id,
                 &resolved,
@@ -208,7 +228,7 @@ impl Runtime {
                 now,
             )
             .await?;
-
+        self.check_context_classes(task, &grant)?;
         let budget = reservation_request(&grant, &rule)?;
         let execution_profile = self.execution_profile(task, false)?;
         let context = self.context_of(task)?;
@@ -222,7 +242,7 @@ impl Runtime {
             },
             execution_profile,
             ApprovalActor {
-                effective_subject: task.initiator_subject.clone(),
+                effective_subject: grant.subject.clone(),
                 audience: adapter_id.to_owned(),
             },
             context,
@@ -457,6 +477,43 @@ impl Runtime {
         Ok(approval.binding.approval)
     }
 
+    // A host-bound channel never falls through to the task's grant list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_grant(
+        &self,
+        channel: Option<&crate::delegation::GrantChannel>,
+        task: &TaskRun,
+        adapter_id: &str,
+        resolved: &ResolvedAction,
+        policy: &PolicyRecord,
+        revocation_version: u64,
+        now: Instant,
+    ) -> Result<AuthorityGrant, RuntimeError> {
+        if let Some(c) = channel {
+            let g = self.pinned(c)?;
+            if !task.grant_ids.contains(g.root_id()) {
+                return Err(from_reason(ReasonCode::GrantRevoked));
+            }
+            g.check_delegation_policy(policy).map_err(from_reason)?;
+            let check = GrantCheck {
+                org_id: task.org_id.clone(),
+                task_id: task.task_id.clone(),
+                subject: c.subject.clone(),
+                audience: adapter_id.into(),
+                action: resolved.method.clone(),
+                normalized_target: resolved.normalized_target.clone(),
+                policy_id: policy.policy_id.clone(),
+                policy_version: policy.policy_version,
+                policy_digest: policy.policy_digest.clone(),
+                revocation_version,
+            };
+            self.check_grant(&g, &check, now).await?;
+            Ok(g)
+        } else {
+            self.covering_grant(task, adapter_id, resolved, policy, revocation_version, now)
+                .await
+        }
+    }
     /// Returns the first grant of the task that covers the action. A revoked grant is skipped.
     /// With no covering grant, the first refusal that is not a missing grant is the error.
     pub(crate) async fn covering_grant(
@@ -473,10 +530,14 @@ impl Runtime {
             let Some(grant) = self.read(|tx| tx.current_grant(grant_id))? else {
                 continue;
             };
+            if grant.lineage.is_some() {
+                continue;
+            }
             let check = GrantCheck {
                 org_id: task.org_id.clone(),
                 task_id: task.task_id.clone(),
-                subject: task.initiator_subject.clone(),
+                subject: self
+                    .read(|tx| tx.root_channel_subject(&grant, &task.initiator_subject))?,
                 audience: adapter_id.to_owned(),
                 action: resolved.method.clone(),
                 normalized_target: resolved.normalized_target.clone(),
@@ -504,16 +565,8 @@ impl Runtime {
         check: &GrantCheck,
         now: Instant,
     ) -> Result<(), RuntimeError> {
-        let revoked = self
-            .inner
-            .adapters
-            .revocation
-            .is_revoked(&grant.grant_id)
-            .await
-            .map_err(from_reason)?;
-        if revoked {
-            return Err(from_reason(ReasonCode::GrantRevoked));
-        }
+        let _guard = self.handoff(&grant.task_id).lock_owned().await;
+        self.sync_lineage(grant).await?;
         grant.covers(check, now).map_err(from_reason)
     }
 
@@ -526,12 +579,15 @@ impl Runtime {
         attempt: &ActionIntent,
         now: Instant,
     ) -> Result<(), RuntimeError> {
-        if !task.grant_ids.contains(&attempt.grant_ref.id) {
-            return Err(from_reason(ReasonCode::GrantRevoked));
-        }
         let grant = self
             .read(|tx| tx.current_grant(&attempt.grant_ref.id))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the grant is not stored"))?;
+        if !task.grant_ids.contains(grant.root_id())
+            || grant.grant_digest != attempt.grant_ref.digest
+            || grant.grant_version != attempt.grant_ref.version
+        {
+            return Err(from_reason(ReasonCode::GrantRevoked));
+        }
         let policy = self
             .inner
             .adapters
@@ -549,7 +605,7 @@ impl Runtime {
         let check = GrantCheck {
             org_id: task.org_id.clone(),
             task_id: task.task_id.clone(),
-            subject: task.initiator_subject.clone(),
+            subject: attempt.subject.clone(),
             audience: attempt.adapter_id.clone(),
             action: attempt.method.clone(),
             normalized_target: attempt.normalized_target.clone(),
@@ -558,6 +614,7 @@ impl Runtime {
             policy_digest: policy.policy_digest.clone(),
             revocation_version,
         };
+        self.check_context_classes(task, &grant)?;
         self.check_grant(&grant, &check, now).await
     }
 
@@ -597,6 +654,26 @@ impl Runtime {
         })
     }
 
+    pub(crate) fn check_context_classes(
+        &self,
+        task: &TaskRun,
+        g: &AuthorityGrant,
+    ) -> Result<(), RuntimeError> {
+        if g.bounded_tree() {
+            self.read(|tx| {
+                for id in &task.context_refs {
+                    let r = tx
+                        .current_context_ref(id)?
+                        .ok_or(ReasonCode::GrantMissing)?;
+                    if !g.context_limits.contains(&r.redaction_class) {
+                        return Err(ReasonCode::GrantMissing.into());
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     /// Returns the approval context of the task: the current version of each context reference.
     fn context_of(&self, task: &TaskRun) -> Result<ApprovalContext, RuntimeError> {
         let refs: Vec<TaskContextRef> = self.read(|tx| {

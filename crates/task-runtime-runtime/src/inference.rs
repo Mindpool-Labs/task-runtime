@@ -183,6 +183,34 @@ impl Runtime {
         request: BridgeInferenceRequest,
         class: CallClass<'_>,
     ) -> Result<InferenceAnswer, RuntimeError> {
+        self.bound_model_proxy(task_id, run_epoch, request, class, None)
+            .await
+    }
+    /// Reserve and charge inference to the channel's grant only.
+    pub async fn delegated_inference(
+        &self,
+        channel: &crate::delegation::GrantChannel,
+        run_epoch: u64,
+        request: BridgeInferenceRequest,
+    ) -> Result<InferenceAnswer, RuntimeError> {
+        let g = self.pinned(channel)?;
+        self.bound_model_proxy(
+            &g.task_id,
+            run_epoch,
+            request,
+            CallClass::Primary,
+            Some(channel),
+        )
+        .await
+    }
+    pub(crate) async fn bound_model_proxy(
+        &self,
+        task_id: &Id,
+        run_epoch: u64,
+        request: BridgeInferenceRequest,
+        class: CallClass<'_>,
+        channel: Option<&crate::delegation::GrantChannel>,
+    ) -> Result<InferenceAnswer, RuntimeError> {
         self.dispatch_open()?;
         let governed = self.governed(task_id, run_epoch)?;
         let _compaction = if matches!(class, CallClass::Compaction) {
@@ -261,7 +289,8 @@ impl Runtime {
             action_schema_version: SchemaVersion { major: 1, minor: 0 },
         };
         let grant = self
-            .covering_grant(
+            .select_grant(
+                channel,
                 &task,
                 INFERENCE,
                 &resolved,
@@ -271,6 +300,14 @@ impl Runtime {
             )
             .await?;
 
+        if grant.bounded_tree() {
+            self.check_context_classes(&task, &grant)?;
+            if grant.delegated_approval().map_err(from_reason)?
+                != task_runtime_core::records::grant::DelegatedApproval::None
+            {
+                return Err(from_reason(ReasonCode::ApprovalRequired));
+            }
+        }
         let zeros = zero_units(&grant)?;
         let mut reserved = zeros.clone();
         reserved
@@ -292,7 +329,7 @@ impl Runtime {
             org_id: task.org_id.clone(),
             task_id: task.task_id.clone(),
             run_epoch,
-            subject: task.initiator_subject.clone(),
+            subject: grant.subject.clone(),
             placement_ref_id: placement.placement_ref_id.clone(),
             model_ref: model_ref.clone(),
             endpoint_ref: placement.endpoint_ref.clone(),
@@ -314,6 +351,8 @@ impl Runtime {
             "max_units": request.max_units,
             "max_prompt_units": request.max_prompt_units,
         });
+        let admission = self.handoff(task_id).lock_owned().await;
+        self.admit_grant(&grant).await?;
         self.immediate(|tx| {
             tx.insert_placement(&placement)?;
             chain(
@@ -356,6 +395,7 @@ impl Runtime {
             )
         })?;
 
+        drop(admission);
         let settling = Settling {
             fallback: now,
             actor: &actor,
@@ -378,9 +418,13 @@ impl Runtime {
             }
         };
         let guard = self.handoff(task_id).lock_owned().await;
+        if let Err(e) = self.admit_grant(&grant).await {
+            self.settle_inference(&settling, &zeros, 0, None)?;
+            return Err(e);
+        }
         let current = self.load_task(task_id)?;
         if current.run_epoch != run_epoch
-            || !current.grant_ids.contains(&grant.grant_id)
+            || !current.grant_ids.contains(grant.root_id())
             || self.governed(task_id, run_epoch)? != governed
         {
             self.settle_inference(&settling, &zeros, 0, None)?;
@@ -389,6 +433,11 @@ impl Runtime {
         // The lease is checked again just before the send, so a bound that passed while the
         // request waited for its credential stops the send.
         let refusal = match self.time() {
+            Ok(reading)
+                if reading.instant >= grant.expires_at || reading.instant < grant.not_before =>
+            {
+                Some(from_reason(ReasonCode::GrantExpired))
+            }
             Ok(reading) => self.require_live_lease(&task, &reading).err(),
             Err(failure) => Some(failure),
         };
@@ -417,7 +466,7 @@ impl Runtime {
         )
         .await;
         match response {
-            Ok(result) => {
+            Ok(result) if !grant.bounded_tree() || result.units_used() <= chat.max_units => {
                 let units = result.units_used();
                 let details = json!({
                     "response_digest": result.response_digest.to_string(),
@@ -444,7 +493,7 @@ impl Runtime {
                 self.settle_inference(&settling, &zeros, 0, Some(details))?;
                 Err(from_reason(reason))
             }
-            Err(DispatchError::Transport | DispatchError::Timeout) => {
+            Ok(_) | Err(DispatchError::Transport | DispatchError::Timeout) => {
                 let now = self.time_or(now);
                 self.immediate(|tx| {
                     tx.mark_inference_unknown(&inference_id, 0)?;

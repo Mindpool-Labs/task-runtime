@@ -142,6 +142,7 @@ impl Runtime {
         task: TaskRun,
         run_policy: Option<crate::governance::RunPolicy>,
     ) -> Result<Started, RuntimeError> {
+        self.reconcile_revocations().await?;
         let task_id = &task.task_id.clone();
         let contract = self.contract(&task.workflow_id, task.workflow_version)?;
         let (profile_id, profile_version) = self
@@ -295,6 +296,17 @@ impl Runtime {
             digest: record_reference_digest(&lease).map_err(from_reason)?,
         });
         running.updated_at = now;
+        let guard = self.handoff(task_id).lock_owned().await;
+        if entry == RunEntry::Resume {
+            self.check_grants_alive(&task).await?;
+        } else {
+            for id in &task.grant_ids {
+                let g = self.load_grant(id)?;
+                if g.bounded_tree() {
+                    self.admit_grant(&g).await?;
+                }
+            }
+        }
         self.immediate(|tx| {
             if entry == RunEntry::Resume && resume_blocked(tx, &task.task_id)? {
                 return Err(StoreError::Reason(ReasonCode::ReconciliationRequired));
@@ -320,6 +332,10 @@ impl Runtime {
                 now,
                 None,
             )?;
+            for id in &task.grant_ids {
+                let g = tx.current_grant(id)?.ok_or(ReasonCode::GrantMissing)?;
+                tx.check_lineage(&g)?;
+            }
             tx.insert_lease(&lease)?;
             chain(
                 tx,
@@ -349,6 +365,7 @@ impl Runtime {
             Ok(())
         })?;
 
+        drop(guard);
         // The lifecycle is read again after the commit, so a drain that began since the first read
         // does not start a workspace. A poll that ran in between saw the registered run. Nothing
         // runs yet, so a status that cannot be read fails closed.

@@ -17,10 +17,12 @@
 //! For every ledger and unit, the reserved amount equals the sum of what its reservations still
 //! hold. The store checks this before every commit that wrote the ledger or a reservation.
 
+mod delegation;
 use crate::inference;
 use crate::records::{self, budget_entries};
 use crate::writer::Tx;
 use crate::StoreError;
+pub use delegation::RevocationWork;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::BTreeMap;
 use task_runtime_core::budget::{
@@ -50,6 +52,11 @@ pub enum ReservationOwner {
         action_id: Id,
         /// The attempt of that action.
         attempt_id: Id,
+    },
+    /// A transfer to a child, settled only through bottom-up reclamation.
+    ChildGrant {
+        /// The child ledger credited by the transfer.
+        child_grant_id: Id,
     },
     /// One inference request.
     Inference {
@@ -267,6 +274,7 @@ struct ReservationRow {
     action_id: Option<String>,
     attempt_id: Option<String>,
     inference_id: Option<String>,
+    child_grant_id: Option<String>,
     mode: String,
     label: String,
     amounts: String,
@@ -276,7 +284,7 @@ struct ReservationRow {
 }
 
 const RESERVATION_COLUMNS: &str = "reservation_id, org_id, grant_id, action_id, attempt_id, \
-     inference_id, mode, label, amounts, held, settled, row_version";
+     inference_id, mode, label, amounts, held, settled, row_version, child_grant_id";
 
 impl ReservationRow {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -293,6 +301,7 @@ impl ReservationRow {
             held: row.get(9)?,
             settled: row.get(10)?,
             row_version: row.get(11)?,
+            child_grant_id: row.get(12)?,
         })
     }
 
@@ -305,6 +314,9 @@ impl ReservationRow {
             },
             (None, None, Some(inference_id)) => ReservationOwner::Inference {
                 inference_id: parse_id(&inference_id)?,
+            },
+            (None, None, None) => ReservationOwner::ChildGrant {
+                child_grant_id: parse_id(&self.child_grant_id.ok_or_else(ambiguous)?)?,
             },
             _ => return Err(ambiguous()),
         };
@@ -376,7 +388,11 @@ pub(crate) fn check_ledger_balance(
         return Ok(());
     };
     let mut statement =
-        connection.prepare("SELECT held FROM reservations WHERE org_id = ?1 AND grant_id = ?2")?;
+        connection.prepare("WITH RECURSIVE prior(id) AS (
+            SELECT previous_id FROM root_rotations WHERE replacement_id=?2
+            UNION SELECT previous_id FROM root_rotations JOIN prior ON replacement_id=prior.id
+        ) SELECT held FROM reservations WHERE child_grant_id IS NULL AND org_id=?1 AND
+          (grant_id=?2 OR grant_id IN (SELECT grant_id FROM grants WHERE org_id=?1 AND root_grant_id IN prior))")?;
     let rows = statement.query_map([org_id, grant_id], |row| row.get::<_, String>(0))?;
     let mut held: BTreeMap<String, u64> = BTreeMap::new();
     for text in rows {
@@ -430,6 +446,7 @@ fn charge_of(
                 grant_version: attempt.grant_ref.version,
             })
         }
+        ReservationOwner::ChildGrant { .. } => Err(ambiguous()),
         ReservationOwner::Inference { inference_id } => {
             let (request, _) = inference::load(connection, inference_id)?.ok_or_else(ambiguous)?;
             if request.state != inference::InferenceState::Reserved
@@ -552,6 +569,13 @@ impl Tx<'_> {
             return Err(StoreError::Reason(ReasonCode::IdempotencyConflict));
         }
         let charge = charge_of(connection, owner, reservation_id, request.mode)?;
+        let grant = self
+            .current_grant(&charge.grant_id)?
+            .ok_or_else(ambiguous)?;
+        self.check_lineage(&grant)?;
+        if grant.bounded_tree() && request.mode != BudgetMode::HardCap {
+            return Err(ReasonCode::UsageBoundUnenforceable.into());
+        }
         let (org_id, grant_id) = (charge.org_id.as_str(), charge.grant_id.as_str());
         let stored = load_ledger(connection, org_id, grant_id)?.ok_or_else(ambiguous)?;
         if stored.grant_version != charge.grant_version {
@@ -579,6 +603,7 @@ impl Tx<'_> {
                 action_id,
                 attempt_id,
             } => (Some(action_id.as_str()), Some(attempt_id.as_str()), None),
+            ReservationOwner::ChildGrant { .. } => return Err(ambiguous()),
             ReservationOwner::Inference { inference_id } => {
                 (None, None, Some(inference_id.as_str()))
             }
@@ -666,6 +691,14 @@ impl Tx<'_> {
         // Each unit is settled once against a reservation, whether it was reserved or not, so no
         // charge is counted twice and a later unit is still recorded.
         let named = budget_entries(known)?;
+        if self
+            .current_grant(&stored.grant_id)?
+            .ok_or_else(ambiguous)?
+            .bounded_tree()
+            && named.iter().any(|(unit, n)| *n > stored.held.get(unit))
+        {
+            return Err(ReasonCode::BudgetUnavailable.into());
+        }
         let mut settled_entries = budget_entries(&stored.settled)?;
         if named.is_empty()
             || named
@@ -737,6 +770,7 @@ impl Tx<'_> {
                     return Err(ambiguous());
                 }
             }
+            ReservationOwner::ChildGrant { .. } => return Err(ambiguous()),
             ReservationOwner::Inference { inference_id } => {
                 if !held_entries_empty && budget_entries(&still_held)?.is_empty() {
                     inference::mark_settled(connection, inference_id, now)?;
@@ -764,6 +798,7 @@ impl Tx<'_> {
             ledger.grant_version,
             &next,
         )?;
+        self.settle_rotations(&stored.grant_id, &held, settlement, now)?;
         Ok(disposition)
     }
 }

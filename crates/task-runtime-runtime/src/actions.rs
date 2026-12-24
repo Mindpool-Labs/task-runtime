@@ -121,6 +121,38 @@ impl Runtime {
         adapter_id: &str,
         request_idempotency_key: &str,
     ) -> Result<ActionIntent, RuntimeError> {
+        self.propose_bound(
+            task_id,
+            run_epoch,
+            raw,
+            adapter_id,
+            request_idempotency_key,
+            None,
+        )
+        .await
+    }
+    /// Propose using only the grant held by this authenticated channel.
+    pub async fn propose_delegated(
+        &self,
+        c: &crate::delegation::GrantChannel,
+        run_epoch: u64,
+        raw: Value,
+        adapter: &str,
+        key: &str,
+    ) -> Result<ActionIntent, RuntimeError> {
+        let g = self.pinned(c)?;
+        self.propose_bound(&g.task_id, run_epoch, raw, adapter, key, Some(c))
+            .await
+    }
+    async fn propose_bound(
+        &self,
+        task_id: &Id,
+        run_epoch: u64,
+        raw: Value,
+        adapter_id: &str,
+        request_idempotency_key: &str,
+        channel: Option<&crate::delegation::GrantChannel>,
+    ) -> Result<ActionIntent, RuntimeError> {
         self.refuse_while_restoring()?;
         if !valid_id(request_idempotency_key) {
             return Err(error(
@@ -138,7 +170,11 @@ impl Runtime {
             .into_iter()
             .find(|attempt| attempt.request_idempotency_key == request_idempotency_key)
         {
-            return if attempt.request_digest == proposal {
+            return if attempt.request_digest == proposal
+                && match channel {
+                    Some(c) => attempt.grant_ref.id == c.grant_id && attempt.subject == c.subject,
+                    None => self.load_grant(&attempt.grant_ref.id)?.lineage.is_none(),
+                } {
                 Ok(attempt)
             } else {
                 Err(from_reason(ReasonCode::IdempotencyConflict))
@@ -158,7 +194,7 @@ impl Runtime {
         let operation_id = mint("op").map_err(from_reason)?;
         let now = self.time()?.instant;
         let evaluation = match self
-            .evaluate(&task, &raw, adapter_id, &action_id, &operation_id)
+            .evaluate_bound(&task, &raw, adapter_id, &action_id, &operation_id, channel)
             .await
         {
             Ok(evaluation) => evaluation,
@@ -208,7 +244,7 @@ impl Runtime {
                 None => evaluation.core.digest().map_err(from_reason)?,
             },
             context_digest: evaluation.core.context.digest.clone(),
-            subject: task.initiator_subject.clone(),
+            subject: evaluation.grant.subject.clone(),
             audience: adapter_id.to_owned(),
             grant_ref: ApprovalRecordRef {
                 id: evaluation.grant.grant_id.clone(),

@@ -487,6 +487,7 @@ fn policy_digest_omits_the_digest_field() {
     }]))
     .unwrap();
     let mut policy = PolicyRecord {
+        allow_bounded_delegation: false,
         schema_version: task_runtime_core::schema::SchemaVersion::parse("1.0").unwrap(),
         policy_id: task_runtime_core::ids::Id::parse("pol_77777777777777777777777777777777")
             .unwrap(),

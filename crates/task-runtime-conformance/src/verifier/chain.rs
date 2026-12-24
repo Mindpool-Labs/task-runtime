@@ -380,6 +380,85 @@ fn references_are_sound(loaded: &Loaded) -> Check {
     Ok(())
 }
 
+fn delegated_receipts(loaded: &Loaded, rows: &[Row]) -> Check {
+    use task_runtime_core::records::grant::{verify_delegated_receipt, OfflineStatus};
+    use task_runtime_store::KeyPart;
+    let mut grants = BTreeMap::new();
+    let mut policies = BTreeMap::new();
+    let mut actions = BTreeMap::new();
+    for record in &loaded.records {
+        match &record.parsed {
+            Parsed::Grant(g) if g.bounded_tree() => {
+                grants.insert(&g.grant_id, g.as_ref());
+            }
+            Parsed::Policy(p) => {
+                policies.insert((&p.policy_id, p.policy_version), p.as_ref());
+            }
+            Parsed::Action(a) => {
+                actions.insert((&a.action_id, &a.attempt_id), &a.grant_ref);
+            }
+            _ => {}
+        }
+    }
+    let mut issued = BTreeMap::new();
+    for row in rows {
+        if row.entry.kind == "grant.issued" && row.entry.object.kind == ObjectKind::Grants {
+            if let [KeyPart::Text(id), KeyPart::Integer(version)] = row.entry.object.key.as_slice()
+            {
+                issued.insert((id.as_str(), *version), row.entry.at);
+            }
+        }
+    }
+    for record in &loaded.records {
+        let Parsed::Receipt(receipt) = &record.parsed else {
+            continue;
+        };
+        let action = actions.get(&(&receipt.action_id, &receipt.attempt_id));
+        let Some(meta) = &receipt.lineage else {
+            if action
+                .and_then(|a| grants.get(&a.id))
+                .is_some_and(|g| g.lineage.is_some())
+            {
+                return Err("missing delegated receipt lineage".into());
+            }
+            continue;
+        };
+        let leaf = *grants
+            .get(&meta.grant_id)
+            .ok_or("missing delegated grant")?;
+        if !action.is_some_and(|a| {
+            a.id == leaf.grant_id
+                && a.version == leaf.grant_version
+                && a.digest == leaf.grant_digest
+        }) {
+            return Err("delegated receipt does not match its action".into());
+        }
+        let mut path = Vec::new();
+        let mut times = Vec::new();
+        for id in leaf.effective_lineage_path() {
+            let g = *grants.get(&id).ok_or("missing grant ancestor")?;
+            if g.lineage.is_some() {
+                times.push(
+                    *issued
+                        .get(&(id.as_str(), g.grant_version))
+                        .ok_or("missing child issuance")?,
+                );
+            }
+            path.push(g.clone());
+        }
+        let policy = policies
+            .get(&(&leaf.policy_id, leaf.policy_version))
+            .copied();
+        // A task bundle cannot authenticate the complete organization revocation log.
+        if verify_delegated_receipt(meta, &path, policy, &times, None)
+            != Ok(OfflineStatus::UnknownOffline)
+        {
+            return Err("invalid or incomplete delegated receipt".into());
+        }
+    }
+    Ok(())
+}
+
 /// Checks the chain: each row, the links, the listing, the redaction, and every binding.
 pub fn check(loaded: &Loaded, rows: &[Row]) -> Axis {
     let result = rows_are_sound(rows)
@@ -388,7 +467,8 @@ pub fn check(loaded: &Loaded, rows: &[Row]) -> Axis {
         .and_then(|()| redaction_is_sound(loaded))
         .and_then(|()| bindings_are_sound(loaded, rows))
         .and_then(|()| rows_have_records(loaded, rows))
-        .and_then(|()| references_are_sound(loaded));
+        .and_then(|()| references_are_sound(loaded))
+        .and_then(|()| delegated_receipts(loaded, rows));
     match result {
         Ok(()) => Axis::valid(format!(
             "{} rows hash and link, and every record is bound to the row that names it",
@@ -495,6 +575,27 @@ mod tests {
 
     fn failure(check: Check) -> String {
         check.expect_err("the check fails")
+    }
+
+    #[test]
+    fn delegated_receipt_requires_a_complete_path() {
+        let (mut loaded, rows) = load();
+        let Parsed::Receipt(receipt) = &mut record_of(&mut loaded, ObjectKind::Receipts).parsed
+        else {
+            panic!()
+        };
+        receipt.lineage = Some(task_runtime_core::records::grant::DelegatedReceipt {
+            root_grant_id: receipt.action_id.clone(),
+            parent_grant_id: receipt.action_id.clone(),
+            grant_id: receipt.attempt_id.clone(),
+            depth: 1,
+            grant_chain_sha256: Digest::sha256(b"invalid"),
+            lineage_revocation_seq: 0,
+        });
+        assert_eq!(
+            failure(delegated_receipts(&loaded, &rows)),
+            "missing delegated grant"
+        );
     }
 
     #[test]

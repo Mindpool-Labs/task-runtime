@@ -1250,7 +1250,31 @@ impl Tx<'_> {
     /// `INPUT_AMBIGUOUS`. A second record with the same pair fails with `IDEMPOTENCY_CONFLICT`.
     /// The task must be stored by the time the transaction commits.
     pub fn insert_grant(&mut self, record: &AuthorityGrant) -> Result<(), StoreError> {
-        insert(self, record)
+        if record.lineage.is_some() {
+            return Err(StoreError::Reason(ReasonCode::GrantMissing));
+        }
+        self.insert_tree_member(record)
+    }
+    pub(crate) fn insert_tree_member(&mut self, record: &AuthorityGrant) -> Result<(), StoreError> {
+        record.validate()?;
+        if let Some(old) = self.current_grant(&record.grant_id)? {
+            self.check_lineage(&old)?;
+            if old.bounded_tree() || record.bounded_tree() {
+                return Err(StoreError::Reason(ReasonCode::GrantRevoked));
+            }
+        }
+        insert(self, record)?;
+        self.writable()?.execute(
+            "UPDATE grants SET root_grant_id=?1,parent_grant_id=?2 WHERE grant_id=?3 AND \
+                 grant_version=?4",
+            rusqlite::params![
+                record.root_id().as_str(),
+                record.lineage.as_ref().map(|l| l.parent_grant_id.as_str()),
+                record.grant_id.as_str(),
+                integer(record.grant_version)?
+            ],
+        )?;
+        Ok(())
     }
 
     /// Returns the `AuthorityGrant` with this `(grant_id, grant_version)`, if one is stored.

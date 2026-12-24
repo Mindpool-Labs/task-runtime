@@ -512,6 +512,8 @@ impl Runtime {
             .await?;
         let now = self.time()?.instant;
         let actor = principal_actor(principal);
+        let _guard = self.handoff(task_id).lock_owned().await;
+        self.reconcile_revocations().await?;
         let cleared_by = format!("reconciler:{person}");
         self.immediate(|tx| {
             let held = tx
@@ -529,6 +531,7 @@ impl Runtime {
             if open.is_empty() {
                 return Err(StoreError::Reason(ReasonCode::InputAmbiguous));
             }
+            tx.reconcile_grants(task_id)?;
             for row in open {
                 let (_, version) = tx
                     .get_quarantine(&row.quarantine_id)?
@@ -660,6 +663,7 @@ fn write_unknown_receipt(
                 None => false,
             };
             let receipt = ActionReceipt {
+                lineage: tx.receipt_lineage(attempt)?,
                 schema_version: attempt.schema_version,
                 receipt_id: mint("rcpt").map_err(StoreError::Reason)?,
                 action_id: attempt.action_id.clone(),

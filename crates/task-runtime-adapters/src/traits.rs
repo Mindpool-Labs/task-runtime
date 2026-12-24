@@ -288,6 +288,14 @@ pub trait RevocationSource: Send + Sync {
     async fn version(&self, org_id: &Id) -> Result<u64, ReasonCode>;
     /// Returns whether the grant is revoked.
     async fn is_revoked(&self, grant_id: &Id) -> Result<bool, ReasonCode>;
+    /// Persist a local revocation. Read-only sources cannot acknowledge a new revocation.
+    async fn revoke(&self, id: &Id) -> Result<(), ReasonCode> {
+        if self.is_revoked(id).await? {
+            Ok(())
+        } else {
+            Err(ReasonCode::DependencyUnavailable)
+        }
+    }
 }
 
 /// Resolves credential references. A reference names one credential.

@@ -515,3 +515,24 @@ fn the_coordinator_section_is_optional_and_strict() {
         "a coordinator section without an identifier is refused"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_revocations_preserve_operator_symlink_and_updates() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("operator.json");
+    fs::copy(config_fixture("revocation.json"), &target).unwrap();
+    let path = dir.path().join("revocation.json");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let source = FileRevocationSource { path };
+    source.revoke(&id(GRANT)).await.unwrap();
+    assert!(source.path.is_symlink());
+    let other = id("grt_00000000000000000000000000000077");
+    let update = json!({"orgs":{(ORG):{"version":4}},"revoked_grants":[other]}).to_string();
+    fs::write(&target, &update).unwrap();
+    source.revoke(&id(GRANT)).await.unwrap();
+    assert_eq!(fs::read_to_string(&source.path).unwrap(), update);
+    for grant in [id(GRANT), other] {
+        assert_eq!(source.is_revoked(&grant).await, Ok(true));
+    }
+}

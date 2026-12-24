@@ -15,6 +15,7 @@ mod bridge;
 mod broker;
 pub mod config;
 pub mod coordinator;
+pub mod delegation;
 pub mod error;
 pub mod export;
 pub mod files;

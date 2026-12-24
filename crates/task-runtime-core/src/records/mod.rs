@@ -14,6 +14,7 @@ pub mod action_receipt;
 pub mod admission;
 pub mod approval;
 pub mod context_ref;
+mod delegation;
 pub mod grant;
 pub mod lease;
 pub mod placement_ref;
@@ -501,6 +502,7 @@ mod tests {
         });
 
         let mut policy = policy::PolicyRecord {
+            allow_bounded_delegation: false,
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             policy_id: Id::parse("pol_00000000000000000000000000000001").unwrap(),
             policy_version: 1,
@@ -543,6 +545,7 @@ mod tests {
             revocation_source: "local".into(),
             revocation_version: 1,
             delegation: grant::Delegation::None,
+            lineage: None,
             grant_digest: Digest::sha256(b"grant"),
             acceptance_ref: format!("acc_00000000000000000000000000000001@1#{}", "0".repeat(64)),
         };
@@ -607,6 +610,22 @@ mod tests {
             sample::<grant::AuthorityGrant>(
                 "AuthorityGrant",
                 serde_json::to_value(&grant).unwrap(),
+                &[],
+                &[],
+            ),
+            sample::<grant::DelegationLineage>(
+                "DelegationLineage",
+                serde_json::json!({
+"root_grant_id":"grt_00000000000000000000000000000001","parent_grant_id":"grt_00000000000000000000000000000001","depth":1,
+"lineage_path":["grt_00000000000000000000000000000001","grt_00000000000000000000000000000002"],"grant_chain_sha256":digest}),
+                &[],
+                &[],
+            ),
+            sample::<grant::DelegatedReceipt>(
+                "DelegatedReceipt",
+                serde_json::json!({
+"root_grant_id":"grt_00000000000000000000000000000001","parent_grant_id":"grt_00000000000000000000000000000001","depth":1,
+"grant_id":"grt_00000000000000000000000000000002","grant_chain_sha256":digest,"lineage_revocation_seq":1}),
                 &[],
                 &[],
             ),
@@ -1025,6 +1044,7 @@ mod tests {
             ("admission", include_str!("admission.rs")),
             ("approval", include_str!("approval.rs")),
             ("context_ref", include_str!("context_ref.rs")),
+            ("delegation", include_str!("delegation.rs")),
             ("grant", include_str!("grant.rs")),
             ("lease", include_str!("lease.rs")),
             ("placement_ref", include_str!("placement_ref.rs")),

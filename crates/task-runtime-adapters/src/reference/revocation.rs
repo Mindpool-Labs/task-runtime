@@ -1,4 +1,4 @@
-//! Revocation state, read from one JSON file on each call. An unlisted organization fails closed.
+//! Revocation state, read from operator and runtime files on each call. An unlisted organization fails closed.
 
 use crate::capabilities::{Capabilities, Capability};
 use crate::traits::RevocationSource;
@@ -15,20 +15,36 @@ pub struct FileRevocationSource {
     pub path: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct RevocationFile {
     orgs: BTreeMap<String, OrgFile>,
     revoked_grants: Vec<Id>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct OrgFile {
     version: u64,
 }
 
 impl FileRevocationSource {
+    fn sidecar(&self) -> PathBuf {
+        self.path.with_file_name("runtime-revocations.json")
+    }
+
+    fn runtime_ids(&self) -> Result<Vec<Id>, ReasonCode> {
+        let path = self.sidecar();
+        if path == self.path {
+            return Err(ReasonCode::DependencyUnavailable);
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => super::read_json_file(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => Err(ReasonCode::DependencyUnavailable),
+        }
+    }
+
     fn read(&self) -> Result<RevocationFile, ReasonCode> {
         let bytes = std::fs::read(&self.path).map_err(|_| ReasonCode::DependencyUnavailable)?;
         super::read_json_file(&bytes)
@@ -50,6 +66,38 @@ impl RevocationSource for FileRevocationSource {
     }
 
     async fn is_revoked(&self, grant_id: &Id) -> Result<bool, ReasonCode> {
-        Ok(self.read()?.revoked_grants.contains(grant_id))
+        Ok(
+            self.read()?.revoked_grants.contains(grant_id)
+                || self.runtime_ids()?.contains(grant_id),
+        )
+    }
+
+    async fn revoke(&self, id: &Id) -> Result<(), ReasonCode> {
+        use std::io::Write;
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITER
+            .lock()
+            .map_err(|_| ReasonCode::DependencyUnavailable)?;
+        let mut state = self.runtime_ids()?;
+        if state.contains(id) {
+            return Ok(());
+        }
+        state.push(id.clone());
+        let path = self.sidecar();
+        let temp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+        let save = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create_new(&temp)?;
+
+            file.write_all(&serde_json::to_vec(&state)?)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &path)?;
+            std::fs::File::open(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new(".")),
+            )?
+            .sync_all()
+        };
+        save().map_err(|_| ReasonCode::DependencyUnavailable)
     }
 }

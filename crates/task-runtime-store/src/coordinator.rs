@@ -807,6 +807,120 @@ fn credential(
     }))
 }
 
+impl Tx<'_> {
+    /// Remember a verified affirmative decision for a later local import.
+    pub fn approve_root_import(
+        &mut self,
+        coordinator: &str,
+        request: &str,
+        task: &Id,
+        until: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.writable()?.execute(
+            "INSERT INTO \
+                 coordinator_grant_origins(coordinator_id,grant_request_id,task_id,valid_until) \
+                 VALUES(?,?,?,?)",
+            params![coordinator, request, task.as_str(), until],
+        )?;
+        Ok(())
+    }
+    /// Bind a fresh root once, in its issuance transaction.
+    pub fn bind_root_import(
+        &mut self,
+        coordinator: &str,
+        request: &str,
+        g: &task_runtime_core::records::grant::AuthorityGrant,
+    ) -> Result<(), StoreError> {
+        if g.lineage.is_some()
+            || !g.bounded_tree()
+            || self.writable()?.execute(
+                "UPDATE coordinator_grant_origins SET root_grant_id=? WHERE coordinator_id=? \
+                 AND grant_request_id=? AND task_id=? AND root_grant_id IS NULL AND \
+                 (valid_until IS NULL OR valid_until>=?)",
+                params![
+                    g.grant_id.as_str(),
+                    coordinator,
+                    request,
+                    g.task_id.as_str(),
+                    g.expires_at.unix_seconds()
+                        + i64::from(!g.expires_at.unix_ms().is_multiple_of(1000))
+                ],
+            )? != 1
+        {
+            return Err(ReasonCode::CoordinatorDenied.into());
+        }
+        Ok(())
+    }
+    /// Check import provenance and settle a command under the feed transaction.
+    pub fn apply_subtree_command(
+        &mut self,
+        coordinator: &str,
+        task: &Id,
+        command: &task_runtime_core::coordinator::SubtreeRevocation,
+        item: &str,
+        digest: &str,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let db = self.writable()?;
+        if let Some((unit, hash)) = db
+            .query_row(
+                "SELECT task_id,payload_digest FROM subtree_command_results WHERE \
+                 coordinator_id=? AND command_id=?",
+                [coordinator, &command.command_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(unit == task.as_str() && hash == digest);
+        }
+        let Some(g) = self.current_grant(&command.target_grant_id)? else {
+            return Ok(false);
+        };
+        if command.exp_unix <= now.unix_seconds()
+            || command.command_id.is_empty()
+            || command.command_id.len() > 256
+            || g.task_id != *task
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM coordinator_grant_origins WHERE coordinator_id=? \
+                 AND grant_request_id=? AND task_id=? AND root_grant_id=?)",
+                [
+                    coordinator,
+                    &command.root_grant_request_id,
+                    task.as_str(),
+                    g.root_id().as_str(),
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
+        if !self.consume_decision(
+            coordinator,
+            "grant_subtree_revocation",
+            &command.command_id,
+            item,
+            now,
+        )? {
+            return Ok(false);
+        }
+        let seq = self.revoke_lineage(&g.grant_id, coordinator, now)?;
+        db.execute(
+            "INSERT INTO subtree_command_results VALUES(?,?,?,?,?)",
+            params![coordinator, command.command_id, task.as_str(), digest, seq],
+        )?;
+        if g.lineage.is_none() && self.get_task(task)?.is_some_and(|t| !t.state.is_terminal()) {
+            self.enqueue_pending_cancellation(
+                coordinator,
+                task,
+                CancelCause::CancelRequest,
+                coordinator,
+                now,
+            )?;
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

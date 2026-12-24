@@ -670,9 +670,11 @@ impl Harness {
             },
             revocation: Arc::new(FlagRevocation {
                 inner: FileRevocationSource {
-                    path: setup
-                        .revocation_path
-                        .unwrap_or_else(|| fixture("config/revocation.json")),
+                    path: setup.revocation_path.unwrap_or_else(|| {
+                        let path = root.join("revocation.json");
+                        fs::copy(fixture("config/revocation.json"), &path).unwrap();
+                        path
+                    }),
                 },
                 flag: setup.revoke_flag,
             }),
@@ -1999,6 +2001,9 @@ pub struct FlagRevocation {
 
 #[async_trait]
 impl task_runtime_adapters::traits::RevocationSource for FlagRevocation {
+    async fn revoke(&self, id: &Id) -> Result<(), ReasonCode> {
+        self.inner.revoke(id).await
+    }
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }

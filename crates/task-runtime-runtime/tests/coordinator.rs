@@ -256,21 +256,7 @@ fn signed_approval(
         expected_core_digest: "sha-256:digest".to_owned(),
     };
     let challenge = statement_challenge(&statement).unwrap();
-    let client = format!(
-        "{{\"type\":\"webauthn.get\",\"challenge\":\"{challenge}\",\"origin\":\"{ORIGIN}\"}}"
-    )
-    .into_bytes();
-    let mut authenticator = Sha256::digest(RP.as_bytes()).to_vec();
-    authenticator.push(0x05);
-    authenticator.extend_from_slice(&counter.to_be_bytes());
-    let mut signed = authenticator.clone();
-    signed.extend_from_slice(&Sha256::digest(&client));
-    let mut signature = SigningKey::from_bytes(&[CREDENTIAL_SEED; 32])
-        .sign(&signed)
-        .to_bytes();
-    if flip {
-        signature[0] ^= 1;
-    }
+    let assertion = signed_assertion(&challenge, counter, flip);
     item(
         feed_seq,
         &format!("item-{feed_seq}"),
@@ -282,11 +268,7 @@ fn signed_approval(
             "decision": "approve",
             "expected_core_digest": "sha-256:digest",
             "credential_id": "cred-1",
-            "assertion": {
-                "client_data_json": url_encode(&client),
-                "authenticator_data": url_encode(&authenticator),
-                "signature": url_encode(&signature),
-            },
+            "assertion":assertion,
         }),
     )
 }
@@ -1145,4 +1127,156 @@ async fn a_withdrawal_queues_a_cancel_for_the_coordinator_that_published_the_uni
         TaskState::Cancelled,
         "another coordinator's backed task is cancelled immediately on credential withdrawal"
     );
+}
+
+fn signed_assertion(challenge: &str, counter: u32, flip: bool) -> Value {
+    let client = format!(
+        "{{\"type\":\"webauthn.get\",\"challenge\":\"{challenge}\",\"origin\":\"{ORIGIN}\"}}"
+    )
+    .into_bytes();
+    let mut authenticator = Sha256::digest(RP.as_bytes()).to_vec();
+    authenticator.push(0x05);
+    authenticator.extend_from_slice(&counter.to_be_bytes());
+    let mut signed = authenticator.clone();
+    signed.extend_from_slice(&Sha256::digest(&client));
+    let mut signature = SigningKey::from_bytes(&[CREDENTIAL_SEED; 32])
+        .sign(&signed)
+        .to_bytes();
+    if flip {
+        signature[0] ^= 1;
+    }
+    json!({"client_data_json":url_encode(&client),"authenticator_data":url_encode(&authenticator),"signature":url_encode(&signature)})
+}
+
+#[tokio::test]
+async fn imported_root_scopes_subtree_commands_and_replay() {
+    use task_runtime_core::records::grant::{DelegatedApproval, Delegation};
+    use task_runtime_runtime::delegation::ChildRequest;
+    let fx = support::world(
+        710,
+        Default::default(),
+        Some(|v| {
+            v["allow_bounded_delegation"] = json!(true);
+            v["rules"][0]["budget_mode"] = json!("hard_cap");
+        }),
+        None,
+    )
+    .await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let task = created_task(&fx, 711, vec![coordinator_ref("coordinator-1")]).await;
+    let unit = task.task_id.as_str();
+    let rt = &fx.h.runtime;
+    let svc = rt.coordinator().unwrap();
+    let peer = principal(COORDINATOR_ADAPTER);
+    svc.accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    let approval = task_runtime_core::coordinator::GrantDecisionStatementV1 {
+        statement_kind: "GrantDecisionStatementV1",
+        tenant_id: TENANT.into(),
+        unit_id: unit.into(),
+        grant_request_id: "request".into(),
+        decision: StatementDecision::Approve,
+        valid_until: None,
+    };
+    let challenge = statement_challenge(&approval).unwrap();
+    fake.push_item(item(1,"approve",FeedItemType::GrantDecision,unit,json!({"tenant_id":TENANT,"grant_request_id":"request","decision":"approve","credential_id":"cred-1","assertion":signed_assertion(&challenge,1,false)})));
+    assert_eq!(svc.poll_once(&peer).await.unwrap().applied, 1);
+    let mut r = support::grant_request(711, 711);
+    r.delegation = Delegation::Bounded {
+        max_remaining_depth: 1,
+        max_direct_children: 1,
+        max_tree_grants: 2,
+    };
+    r.required_approval_class = "operator_confirm".into();
+    r.context_limits = vec!["source".into(), "policy".into()];
+    let issuer = principal(ISSUER);
+    let g = svc
+        .import_root(&issuer, "request", r.clone())
+        .await
+        .unwrap();
+    let channel = rt.root_channel(&issuer, &g.grant_id).await.unwrap();
+    let (child, _) = rt
+        .spawn_child(
+            &channel,
+            &ChildRequest {
+                actions: r.actions,
+                targets: r.targets,
+                context_limits: r.context_limits,
+                budget_limits: r.budget_limits,
+                approval: DelegatedApproval::OperatorConfirm,
+                not_before: r.not_before,
+                expires_at: r.not_before.plus_seconds(200),
+                delegation: Delegation::None,
+            },
+            "leaf",
+        )
+        .await
+        .unwrap();
+    let command = json!({"target_grant_id":child.grant_id,"root_grant_request_id":"request","command_id":"command","exp_unix":r.expires_at.unix_seconds()});
+    let mut forged = command.clone();
+    forged["root_grant_request_id"] = json!("other");
+    fake.push_item(item(
+        2,
+        "malformed",
+        FeedItemType::GrantSubtreeRevocation,
+        "invalid",
+        command.clone(),
+    ));
+    fake.push_item(item(
+        3,
+        "wrong",
+        FeedItemType::GrantSubtreeRevocation,
+        unit,
+        forged,
+    ));
+    fake.push_item(item(
+        4,
+        "revoke",
+        FeedItemType::GrantSubtreeRevocation,
+        unit,
+        command.clone(),
+    ));
+    fake.push_item(item(
+        5,
+        "replay",
+        FeedItemType::GrantSubtreeRevocation,
+        unit,
+        command,
+    ));
+    let blocked = fx.h.dir.path().join("runtime-revocations.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let report = svc.poll_once(&peer).await.unwrap();
+    assert_eq!((report.applied, report.rejected, report.cursor), (2, 2, 5));
+    assert_eq!(
+        fx.h.admin
+            .read(|tx| tx.pending_revocations())
+            .unwrap()
+            .len(),
+        1
+    );
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(svc.poll_once(&peer).await.unwrap().cursor, 5);
+    assert!(fx
+        .h
+        .parts
+        .revocation
+        .is_revoked(&child.grant_id)
+        .await
+        .unwrap());
+    assert!(fx
+        .h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+    fx.h.admin
+        .read(|tx| {
+            assert_eq!(tx.lineage_sequence(&g.org_id)?, 1);
+            assert!(tx.check_lineage(&child).is_err());
+            tx.check_lineage(&g)
+        })
+        .unwrap();
+    assert_eq!(fx.h.task(&task.task_id).unwrap().state, task.state);
 }

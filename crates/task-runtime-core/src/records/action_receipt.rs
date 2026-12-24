@@ -124,6 +124,9 @@ pub struct ActionReceipt {
     /// Bounded evidence references.
     #[serde(deserialize_with = "bounded_strings")]
     pub evidence_refs: Vec<String>,
+    /// Present only for child authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<super::grant::DelegatedReceipt>,
 }
 
 #[cfg(test)]

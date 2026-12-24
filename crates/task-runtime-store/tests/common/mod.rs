@@ -170,6 +170,7 @@ pub fn task() -> TaskRun {
 
 pub fn policy() -> PolicyRecord {
     let mut policy = PolicyRecord {
+        allow_bounded_delegation: false,
         schema_version: SchemaVersion::parse("1.0").unwrap(),
         policy_id: id("pol_00000000000000000000000000000001"),
         policy_version: 1,
@@ -216,6 +217,7 @@ pub fn grant() -> AuthorityGrant {
         revocation_source: "local".into(),
         revocation_version: 1,
         delegation: Delegation::None,
+        lineage: None,
         grant_digest: Digest::sha256(b"grant"),
         acceptance_ref: format!("acc_00000000000000000000000000000001@1#{}", "0".repeat(64)),
     };

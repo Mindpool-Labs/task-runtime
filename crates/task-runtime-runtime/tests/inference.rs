@@ -680,3 +680,250 @@ async fn a_request_that_settles_between_the_read_and_the_commit_is_refused_and_c
         .count();
     assert_eq!(settlements, 1);
 }
+
+#[tokio::test]
+async fn bounded_inference_requires_a_supported_approval() {
+    use task_runtime_core::records::grant::Delegation;
+    for class in [
+        "operator_confirm",
+        "hardware_key_step_up",
+        "dual_party_hardware",
+    ] {
+        let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+        let h = Harness::build(lane_setup(&lanes));
+        h.write_policy(|v|{
+v["allow_bounded_delegation"]=json!(true);
+v["rules"]=json!([{"rule_id":"infer","adapter_id":"inference","methods":["inference"],"targets":["inference/local-1"],"approval":"required","budget_mode":"hard_cap","retry_reuses_approval":false}]);
+});
+        let mut r = inference_grant_request(1, 1, TOKENS);
+        r.delegation = Delegation::Bounded {
+            max_remaining_depth: 1,
+            max_direct_children: 1,
+            max_tree_grants: 2,
+        };
+        r.context_limits = vec!["source".into(), "policy".into()];
+        r.required_approval_class = class.into();
+        let (_lane, _run) = started_with(&h, &lanes, 1, r).await;
+        let refusal = h
+            .runtime
+            .request_inference(&task_id(1), 1, request(256, 56))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refusal.reason_code, ReasonCode::ApprovalRequired);
+        assert!(no_inference_rows(&h));
+    }
+}
+
+#[tokio::test]
+async fn rotated_root_and_child_inference_charge_their_own_ledgers() {
+    use task_runtime_core::records::grant::{DelegatedApproval, Delegation};
+    use task_runtime_runtime::delegation::ChildRequest;
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let h = Harness::build(lane_setup(&lanes));
+    h.write_policy(|v|{
+v["allow_bounded_delegation"]=json!(true);
+v["rules"]=json!([{"rule_id":"infer","adapter_id":"inference","methods":["inference"],"targets":["inference/local-1"],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false}]);
+});
+    let mut r = inference_grant_request(1, 1, TOKENS);
+    r.delegation = Delegation::Bounded {
+        max_remaining_depth: 1,
+        max_direct_children: 1,
+        max_tree_grants: 2,
+    };
+    r.context_limits = vec!["source".into(), "policy".into()];
+    r.required_approval_class = "none".into();
+    let rt = &h.runtime;
+    let issuer = principal(ISSUER);
+    rt.create_task(&issuer, create_request(1)).await.unwrap();
+    rt.issue_grant(&issuer, &r.task_id, r.clone())
+        .await
+        .unwrap();
+    r.grant_version = 2;
+    let root = rt
+        .issue_grant(&issuer, &r.task_id, r.clone())
+        .await
+        .unwrap();
+    let channel = rt.root_channel(&issuer, &root.grant_id).await.unwrap();
+    let mut rotation = r.clone();
+    let (g, child) = rt
+        .spawn_child(
+            &channel,
+            &ChildRequest {
+                actions: r.actions,
+                targets: r.targets,
+                context_limits: r.context_limits,
+                budget_limits: units(&[("tokens", 300)]),
+                approval: DelegatedApproval::None,
+                not_before: r.not_before,
+                expires_at: r.not_before.plus_seconds(120),
+                delegation: Delegation::None,
+            },
+            "a",
+        )
+        .await
+        .unwrap();
+    let _run = rt.start_task(&issuer, &r.task_id).await.unwrap();
+    let _lane = lanes.take_lane();
+    rt.request_inference(&r.task_id, 1, request(256, 56))
+        .await
+        .unwrap();
+    rt.delegated_inference(&child, 1, request(256, 56))
+        .await
+        .unwrap();
+    let mut tampered = g.clone();
+    tampered.lineage.as_mut().unwrap().grant_chain_sha256 =
+        task_runtime_core::digest::Digest::sha256(b"changed");
+    let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+    let replace = |grant: &task_runtime_core::records::grant::AuthorityGrant| {
+        assert_eq!(
+            db.execute(
+                "UPDATE grants SET record=? WHERE grant_id=?",
+                rusqlite::params![
+                    task_runtime_core::canonical::bytes(grant).unwrap(),
+                    grant.grant_id.as_str()
+                ]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    replace(&tampered);
+    assert!(rt
+        .delegated_inference(&child, 1, request(256, 56))
+        .await
+        .is_err());
+    assert_eq!(rows(&h, InferenceState::Settled).len(), 2);
+    replace(&g);
+    rotation.grant_id = root.grant_id.clone();
+    rotation.grant_version = 3;
+    let next = rt.issue_grant(&issuer, &r.task_id, rotation).await.unwrap();
+    let ledger = h
+        .admin
+        .read(|tx| tx.get_ledger_versioned(&next.org_id, &next.grant_id))
+        .unwrap()
+        .unwrap()
+        .ledger;
+    assert_eq!(ledger.settled.get("tokens"), 14);
+    for grant in [root, g] {
+        let stored = h
+            .admin
+            .read(|tx| tx.get_ledger_versioned(&grant.org_id, &grant.grant_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.ledger.settled.get("tokens"), 7);
+    }
+}
+
+#[tokio::test]
+async fn overrun_holds_budget_until_reconciliation() {
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let (adapter, _) = openai(vec![Ok(completion(56, 201))]);
+    let h = Harness::build(Setup {
+        inference: Some(adapter),
+        ..lane_setup(&lanes)
+    });
+    use task_runtime_core::records::grant::Delegation;
+    h.write_policy(|v|{
+v["allow_bounded_delegation"]=json!(true);
+v["rules"]=json!([{"rule_id":"infer","adapter_id":"inference","methods":["inference"],"targets":["inference/local-1"],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false}]);
+});
+    let mut r = inference_grant_request(5, 5, 256);
+    r.delegation = Delegation::Bounded {
+        max_remaining_depth: 1,
+        max_direct_children: 1,
+        max_tree_grants: 2,
+    };
+    r.context_limits = vec!["source".into(), "policy".into()];
+    r.required_approval_class = "none".into();
+    let (_lane, _run) = started_with(&h, &lanes, 5, r.clone()).await;
+    let result = h
+        .runtime
+        .request_inference(&task_id(5), 1, request(256, 56))
+        .await;
+    assert_eq!(reason(result.unwrap_err()), ReasonCode::OutcomeUnknown);
+    assert!(rows(&h, InferenceState::Reserved).is_empty());
+    assert_eq!(rows(&h, InferenceState::Unknown).len(), 1);
+    assert_eq!(ledger_of(&h, 5).reserved.get("tokens"), 256);
+    let row = rows(&h, InferenceState::Unknown).pop().unwrap();
+    r.grant_version = 2;
+    let next = h
+        .runtime
+        .issue_grant(&principal(ISSUER), &task_id(5), r)
+        .await
+        .unwrap();
+    let ledger = || {
+        h.admin
+            .read(|tx| tx.get_ledger_versioned(&next.org_id, &next.grant_id))
+            .unwrap()
+            .unwrap()
+            .ledger
+    };
+    assert_eq!(ledger().reserved.get("tokens"), 256);
+    h.runtime
+        .settle_unknown_inference(
+            &principal(RECONCILER),
+            &row.inference_id,
+            charging(&h, &row, 200),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ledger().available("tokens"), 56);
+    assert_eq!(ledger().reserved.get("tokens"), 0);
+}
+
+#[tokio::test]
+async fn root_rotation_preserves_spend_and_replay() {
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let (adapter, _) = openai(vec![Ok(completion(50, 150))]);
+    let h = Harness::build(Setup {
+        inference: Some(adapter),
+        ..lane_setup(&lanes)
+    });
+    use task_runtime_core::records::grant::Delegation;
+    h.write_policy(|v|{
+v["allow_bounded_delegation"]=json!(true);
+v["rules"]=json!([{"rule_id":"infer","adapter_id":"inference","methods":["inference"],"targets":["inference/local-1"],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false}]);
+});
+    let mut r = inference_grant_request(5, 5, 256);
+    r.delegation = Delegation::Bounded {
+        max_remaining_depth: 1,
+        max_direct_children: 1,
+        max_tree_grants: 2,
+    };
+    r.context_limits = vec!["source".into(), "policy".into()];
+    r.required_approval_class = "none".into();
+
+    let (_lane, _run) = started_with(&h, &lanes, 5, r.clone()).await;
+    let rt = &h.runtime;
+    rt.request_inference(&task_id(5), 1, request(256, 56))
+        .await
+        .unwrap();
+    r.grant_version = 2;
+    let blocked = h.dir.path().join("runtime-revocations.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let new = rt
+        .issue_grant(&principal(ISSUER), &task_id(5), r.clone())
+        .await
+        .unwrap();
+    let ledger = h
+        .admin
+        .read(|tx| tx.get_ledger_versioned(&new.org_id, &new.grant_id))
+        .unwrap()
+        .unwrap()
+        .ledger;
+    tokio::time::timeout(std::time::Duration::from_secs(2), _run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(lanes.stops(), 1);
+    assert_eq!(ledger.available("tokens"), 56);
+    assert_eq!(ledger.settled.get("tokens"), 200);
+    assert_eq!(
+        rt.issue_grant(&principal(ISSUER), &task_id(5), r)
+            .await
+            .unwrap(),
+        new
+    );
+}

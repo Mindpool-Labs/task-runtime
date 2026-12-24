@@ -616,6 +616,7 @@ fn no_effect_receipt(
     now: Instant,
 ) -> ActionReceipt {
     ActionReceipt {
+        lineage: None,
         schema_version: attempt.schema_version,
         receipt_id: receipt_id.clone(),
         action_id: attempt.action_id.clone(),
@@ -705,13 +706,14 @@ fn marker(tx: &mut Tx<'_>, req: &MarkerRequest) -> Result<MarkerOutcome, StoreEr
             reservation: ReservationDisposition::Unknown,
             usage: BudgetValues::new(Vec::new())?,
         };
-        let receipt = no_effect_receipt(
+        let mut receipt = no_effect_receipt(
             &attempt,
             &req.denial_receipt_id,
             ReasonCode::PreDispatchCheckDenied,
             closing,
             at,
         );
+        receipt.lineage = tx.receipt_lineage(&attempt)?;
         tx.insert_receipt(&receipt)?;
         let mut next = attempt.clone();
         next.state = ActionState::KnownNoEffect;
@@ -1017,7 +1019,8 @@ fn no_effect(tx: &mut Tx<'_>, req: &NoEffectRequest) -> Result<ActionReceipt, St
         reservation,
         usage,
     };
-    let receipt = no_effect_receipt(&attempt, &req.receipt_id, req.reason, closing, req.now);
+    let mut receipt = no_effect_receipt(&attempt, &req.receipt_id, req.reason, closing, req.now);
+    receipt.lineage = tx.receipt_lineage(&attempt)?;
     tx.insert_receipt(&receipt)?;
     let mut next = attempt.clone();
     next.state = ActionState::KnownNoEffect;

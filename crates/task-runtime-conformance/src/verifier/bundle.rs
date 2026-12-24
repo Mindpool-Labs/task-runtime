@@ -393,7 +393,10 @@ fn parse_record(
     bytes: &[u8],
     redacted: bool,
 ) -> Result<(Parsed, Digest), Hard> {
-    let value = parse_checked(bytes, path)?;
+    let value = parse_strict(bytes, path)?;
+    if kind != "grants" || value["schema_version"] != "2.0" {
+        check_schema_member(&value, path)?;
+    }
     let fail = |code| {
         Hard::Input(format!(
             "{path} does not parse as a record of {kind}: {code}"

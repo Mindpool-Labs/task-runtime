@@ -111,7 +111,7 @@ pub struct CreateTaskRequest {
 }
 
 /// A request to issue an authority grant to a task.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct GrantRequest {
     /// The grant identifier.
     pub grant_id: Id,
@@ -413,6 +413,15 @@ impl Runtime {
         task_id: &Id,
         request: GrantRequest,
     ) -> Result<AuthorityGrant, RuntimeError> {
+        self.issue_root(principal, task_id, request, None).await
+    }
+    pub(crate) async fn issue_root(
+        &self,
+        principal: &Principal,
+        task_id: &Id,
+        request: GrantRequest,
+        origin: Option<(&str, &str)>,
+    ) -> Result<AuthorityGrant, RuntimeError> {
         self.refuse_while_restoring()?;
         self.map_peer(principal, Role::Issuer).await?;
         let task = self.load_task(task_id)?;
@@ -443,15 +452,60 @@ impl Runtime {
             .await
             .map_err(from_reason)?;
         let now = self.time()?.instant;
-        let acceptance = acceptance_ref(&request.grant_id, request.grant_version, &person, now)?;
+        let _guard = self.handoff(task_id).lock_owned().await;
+        self.reconcile_revocations().await?;
+        let previous = self.read(|tx| tx.current_grant(&request.grant_id))?;
+        let replace = previous
+            .as_ref()
+            .filter(|old| old.bounded_tree() || request.delegation != Delegation::None);
+        let request_digest =
+            Digest::sha256(&canonical::bytes(&(&request, &person, origin)).map_err(from_reason)?)
+                .to_string();
+        if let Some(old) = replace {
+            if let Some(saved) =
+                self.read(|tx| tx.rotation_result(&old.grant_id, &request_digest))?
+            {
+                drop(_guard);
+                self.drain_revocations().await?;
+                return Ok(saved);
+            }
+            if old.lineage.is_some()
+                || request.subject != task.initiator_subject
+                || old.task_id != task.task_id
+                || old.org_id != task.org_id
+                || request.grant_version <= old.grant_version
+                || request.delegation == Delegation::None
+                || !task.grant_ids.contains(&old.grant_id)
+            {
+                return Err(from_reason(ReasonCode::GrantMissing));
+            }
+        }
+        let grant_id = if replace.is_some() {
+            mint("grt").map_err(from_reason)?
+        } else {
+            request.grant_id.clone()
+        };
+        let acceptance = acceptance_ref(&grant_id, request.grant_version, &person, now)?;
         let mut grant = AuthorityGrant {
-            schema_version: SchemaVersion { major: 1, minor: 0 },
-            grant_id: request.grant_id.clone(),
+            schema_version: SchemaVersion {
+                major: if request.delegation == Delegation::None {
+                    1
+                } else {
+                    2
+                },
+                minor: 0,
+            },
+            grant_id,
+            lineage: None,
             grant_version: request.grant_version,
             org_id: request.org_id.clone(),
             task_id: request.task_id.clone(),
             issuer_subject: person,
-            subject: request.subject,
+            subject: if replace.is_some() {
+                format!("agent:{}", crate::ids::nonce())
+            } else {
+                request.subject
+            },
             audience: request.audience,
             actions: request.actions,
             targets: request.targets,
@@ -469,8 +523,16 @@ impl Runtime {
             grant_digest: policy.policy_digest.clone(),
             acceptance_ref: acceptance,
         };
+        if grant.bounded_tree() {
+            grant
+                .check_delegation_policy(&policy)
+                .map_err(from_reason)?;
+        }
         grant.grant_digest = grant.digest().map_err(from_reason)?;
         let mut next = task.clone();
+        if let Some(old) = replace {
+            next.grant_ids.retain(|id| id != &old.grant_id);
+        }
         if !next.grant_ids.contains(&grant.grant_id) {
             next.grant_ids.push(grant.grant_id.clone());
         }
@@ -479,6 +541,17 @@ impl Runtime {
         let actor = principal_actor(principal);
         self.immediate(|tx| {
             insert_policy_if_absent(tx, &policy, &actor, now)?;
+            if let Some(old) = replace {
+                tx.check_lineage(old)?;
+                if tx.root_channel_subject(old, &task.initiator_subject)? != old.subject {
+                    return Err(ReasonCode::GrantMissing.into());
+                }
+                tx.revoke_lineage(&old.grant_id, &actor, now)?;
+                tx.rotate_root_channel(&grant, &task.initiator_subject)?;
+            }
+            if let Some((coordinator, request)) = origin {
+                tx.bind_root_import(coordinator, request, &grant)?;
+            }
             tx.insert_grant(&grant)?;
             chain(
                 tx,
@@ -499,6 +572,9 @@ impl Runtime {
             let ledger_kind = match stored_ledger {
                 None => {
                     tx.insert_ledger_for(&grant)?;
+                    if let Some(old) = replace {
+                        tx.carry_tree_usage(&old.grant_id, &grant, &request_digest)?;
+                    }
                     "ledger.inserted"
                 }
                 Some(stored) => {
@@ -530,9 +606,36 @@ impl Runtime {
                 None,
                 now,
                 None,
-            )
+            )?;
+            if replace.is_some() {
+                Self::close_revoked_run(tx, &next, now, false)?;
+            }
+            Ok(())
         })?;
+        drop(_guard);
+        if replace.is_some() {
+            self.drain_revocations().await?;
+        }
         Ok(grant)
+    }
+
+    fn close_revoked_run(
+        tx: &mut Tx<'_>,
+        task: &TaskRun,
+        now: Instant,
+        has_live_root: bool,
+    ) -> Result<TaskRun, StoreError> {
+        let governed = crate::governance::close_run(tx, &task.task_id, task.run_epoch, now, None)?;
+        if !governed && has_live_root {
+            return Ok(task.clone());
+        }
+        Self::pause_in_transaction(
+            tx,
+            task,
+            crate::recovery::LeaseStep::Stop(ReasonCode::GrantRevoked),
+            now,
+            true,
+        )
     }
 
     /// Removes a grant from the task, so that no later call finds it. The grant row does not
@@ -549,6 +652,21 @@ impl Runtime {
         self.authorize(principal, Role::Issuer, &task.org_id)
             .await?;
         let _guard = self.handoff(task_id).lock_owned().await;
+        let target = self.load_grant(grant_id)?;
+        if target.org_id != task.org_id || target.task_id != task.task_id {
+            return Err(from_reason(ReasonCode::GrantMissing));
+        }
+        if target.lineage.is_some() {
+            self.commit_revocation(&target, &principal_actor(principal))?;
+            drop(_guard);
+            self.drain_revocations().await?;
+            return Ok(task);
+        }
+        if !task.grant_ids.contains(grant_id) && self.read(|tx| tx.is_tombstoned(grant_id))? {
+            drop(_guard);
+            self.drain_revocations().await?;
+            return Ok(task);
+        }
         if task.state.is_terminal() || !task.grant_ids.contains(grant_id) {
             return Err(error(
                 ReasonCode::InputAmbiguous,
@@ -561,7 +679,15 @@ impl Runtime {
         next.state_version = task.state_version + 1;
         next.updated_at = now;
         let actor = principal_actor(principal);
-        let closed = self.immediate(|tx| {
+        let mut has_live_root = false;
+        for root in &next.grant_ids {
+            if self.check_root(&next, root, now).await.is_ok() {
+                has_live_root = true;
+                break;
+            }
+        }
+        let next = self.immediate(|tx| {
+            tx.revoke_lineage(grant_id, &actor, now)?;
             tx.update_task(&next, task.state_version)?;
             chain(
                 tx,
@@ -572,13 +698,10 @@ impl Runtime {
                 now,
                 None,
             )?;
-            crate::governance::close_run(tx, task_id, next.run_epoch, now, None)
+            Self::close_revoked_run(tx, &next, now, has_live_root)
         })?;
         drop(_guard);
-        if closed {
-            self.signal_run(task_id);
-            self.stop_children(task_id, next.run_epoch).await?;
-        }
+        self.drain_revocations().await?;
         Ok(next)
     }
 
@@ -850,34 +973,48 @@ impl Runtime {
             refusal.state_version = Some(cancelled.state_version);
             return Err(refusal);
         }
-        self.check_grants_alive(&task).await?;
+        // Preserve refusal order before profile evaluation. Admission repeats this
+        // check at commit because profile reads can take arbitrary time.
+        {
+            let _guard = self.handoff(task_id).lock_owned().await;
+            self.check_grants_alive(&task).await?;
+        }
         self.begin_run(crate::admission::RunEntry::Resume, &actor, task, None)
             .await
     }
 
-    /// Checks that every grant of the task is still valid now: inside its validity window and not
-    /// revoked.
-    async fn check_grants_alive(&self, task: &TaskRun) -> Result<(), RuntimeError> {
+    /// Resume verifies each root before issuing a new lease.
+    pub(crate) async fn check_grants_alive(&self, task: &TaskRun) -> Result<(), RuntimeError> {
         let now = self.time()?.instant;
-        let revocation = &self.inner.adapters.revocation;
-        let version = revocation
+        for id in &task.grant_ids {
+            self.check_root(task, id, now).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_root(
+        &self,
+        task: &TaskRun,
+        id: &Id,
+        now: Instant,
+    ) -> Result<(), RuntimeError> {
+        let grant = self.load_grant(id)?;
+        if grant.lineage.is_some() {
+            return Err(from_reason(ReasonCode::GrantMissing));
+        }
+        let version = self
+            .inner
+            .adapters
+            .revocation
             .version(&task.org_id)
             .await
             .map_err(from_reason)?;
-        for grant_id in &task.grant_ids {
-            let grant = self
-                .read(|tx| tx.current_grant(grant_id))?
-                .ok_or_else(|| error(ReasonCode::InputAmbiguous, "a listed grant is not stored"))?;
-            let revoked = revocation
-                .is_revoked(&grant.grant_id)
-                .await
-                .map_err(from_reason)?;
-            if revoked || version > grant.revocation_version {
-                return Err(from_reason(ReasonCode::GrantRevoked));
-            }
-            if now < grant.not_before || now >= grant.expires_at {
-                return Err(from_reason(ReasonCode::GrantExpired));
-            }
+        self.admit_grant(&grant).await?;
+        if version > grant.revocation_version {
+            return Err(from_reason(ReasonCode::GrantRevoked));
+        }
+        if now < grant.not_before || now >= grant.expires_at {
+            return Err(from_reason(ReasonCode::GrantExpired));
         }
         Ok(())
     }

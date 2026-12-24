@@ -617,3 +617,272 @@ async fn policy_cannot_promote_an_unowned_endpoint() {
         ReasonCode::CompactionDenied
     );
 }
+
+#[tokio::test]
+async fn subtree_revocation_stops_only_attached_critics() {
+    use task_runtime_core::records::grant::{DelegatedApproval, Delegation};
+    use task_runtime_runtime::delegation::ChildRequest;
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let h = Harness::build(lane_setup(&lanes));
+    h.write_policy(|v| {
+        v["allow_bounded_delegation"] = json!(true);
+        v["rules"][0]["budget_mode"] = json!("hard_cap");
+    });
+    let mut r = grant_request(1, 1);
+    r.context_limits = vec!["source".into(), "policy".into()];
+    r.required_approval_class = "operator_confirm".into();
+    r.delegation = Delegation::Bounded {
+        max_remaining_depth: 1,
+        max_direct_children: 2,
+        max_tree_grants: 3,
+    };
+    let (_lane, _run) = started_with(&h, &lanes, 1, r.clone()).await;
+    let rt = &h.runtime;
+    rt.enable_v03(&r.task_id, 1, policy()).await.unwrap();
+    let root = rt
+        .root_channel(&principal(ISSUER), &r.grant_id)
+        .await
+        .unwrap();
+    let req = ChildRequest {
+        actions: r.actions,
+        targets: r.targets,
+        context_limits: r.context_limits,
+        budget_limits: r.budget_limits,
+        approval: DelegatedApproval::OperatorConfirm,
+        not_before: r.not_before,
+        expires_at: r.not_before.plus_seconds(120),
+        delegation: Delegation::None,
+    };
+    let (g, c) = rt.spawn_child(&root, &req, "child").await.unwrap();
+    let k = rt.authorize_review(auth(1)).unwrap();
+    rt.request_delegated_critic(&c, 1, k.as_str(), files())
+        .await
+        .unwrap();
+    let mut unrelated = auth(1);
+    unrelated.lease_expires_at_ms += 1;
+    let second = rt.authorize_review(unrelated).unwrap();
+    rt.request_critic(&r.task_id, 1, second.as_str(), files())
+        .await
+        .unwrap();
+    rt.revoke_descendant(&c, &g.grant_id).await.unwrap();
+    let state = stored(&h, 1);
+    assert_eq!(state["children"][k.as_str()]["terminal"], true);
+    assert_eq!(state["children"][second.as_str()]["terminal"], false);
+    let sidecar = h.dir.path().join("runtime-revocations.json");
+    std::fs::rename(&sidecar, h.dir.path().join("saved.json")).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    for _ in 0..2 {
+        rt.revoke_grant(&principal(ISSUER), &r.task_id, &r.grant_id)
+            .await
+            .unwrap();
+    }
+    assert_eq!(stored(&h, 1)["children"][second.as_str()]["terminal"], true);
+    assert_eq!(
+        h.admin
+            .evidence_walk(0)
+            .unwrap()
+            .iter()
+            .filter(|row| row.entry.kind == "grant.revoked")
+            .count(),
+        2
+    );
+    let restarted = h.restart();
+    restarted.recover().await.unwrap();
+    assert!(!h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir(&sidecar).unwrap();
+    restarted.authority_tick().await.unwrap();
+    for id in [&g.grant_id, &r.grant_id] {
+        assert!(h.parts.revocation.is_revoked(id).await.unwrap());
+    }
+    assert!(h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn critic_checks_its_grant_before_each_inference() {
+    use task_runtime_core::records::grant::{DelegatedApproval, Delegation};
+    use task_runtime_runtime::delegation::ChildRequest;
+    for external in [false, true] {
+        let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+        let h = Harness::build(Setup {
+            owned_placement: true,
+            inference: Some(Arc::new(FakeInference::new(ENDPOINT, "ok", 5, 1, false))),
+            ..lane_setup(&lanes)
+        });
+        h.write_policy(|v|{
+            v["allow_bounded_delegation"]=json!(true);
+            v["rules"]=json!([{"rule_id":"infer","adapter_id":"inference","methods":["inference"],"targets":[ENDPOINT],"approval":"not_required","budget_mode":"hard_cap","retry_reuses_approval":false}]);
+        });
+        let mut r = inference_grant_request(1, 1, 1000);
+        r.context_limits = vec!["source".into(), "policy".into()];
+        r.delegation = Delegation::Bounded {
+            max_remaining_depth: 1,
+            max_direct_children: 1,
+            max_tree_grants: 2,
+        };
+        r.required_approval_class = "none".into();
+        let (_lane, _run) = started_with(&h, &lanes, 1, r.clone()).await;
+        let rt = &h.runtime;
+        rt.enable_v03(&r.task_id, 1, policy()).await.unwrap();
+        let root = rt
+            .root_channel(&principal(ISSUER), &r.grant_id)
+            .await
+            .unwrap();
+        let (g, c) = rt
+            .spawn_child(
+                &root,
+                &ChildRequest {
+                    actions: r.actions,
+                    targets: r.targets,
+                    context_limits: r.context_limits,
+                    budget_limits: units(&[("tokens", 200)]),
+                    approval: DelegatedApproval::None,
+                    not_before: r.not_before,
+                    expires_at: r.not_before.plus_seconds(10),
+                    delegation: Delegation::None,
+                },
+                "child",
+            )
+            .await
+            .unwrap();
+        let key = rt.authorize_review(auth(1)).unwrap();
+        let critic = rt
+            .request_delegated_critic(&c, 1, key.as_str(), files())
+            .await
+            .unwrap();
+        rt.critic_inference(&r.task_id, 1, &critic, request("review"))
+            .await
+            .unwrap();
+        let expected = if external {
+            h.parts.revocation.revoke(&g.grant_id).await.unwrap();
+            ReasonCode::GrantRevoked
+        } else {
+            h.clock.set(at(NOW).plus_seconds(11), 11000, 1);
+            ReasonCode::GrantExpired
+        };
+        let failure = rt
+            .critic_inference(&r.task_id, 1, &critic, request("review"))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.reason_code, expected);
+        if !external {
+            *lanes.fail_stop.lock().unwrap() = Some(critic.clone());
+            assert!(rt.authority_tick().await.is_err());
+            assert!(!h
+                .admin
+                .read(|tx| tx.get_reservation(&g.grant_id))
+                .unwrap()
+                .unwrap()
+                .held
+                .entries()
+                .is_empty());
+            *lanes.fail_stop.lock().unwrap() = None;
+        }
+        rt.authority_tick().await.unwrap();
+        assert!(h
+            .admin
+            .read(|tx| tx.get_reservation(&g.grant_id))
+            .unwrap()
+            .unwrap()
+            .held
+            .entries()
+            .is_empty());
+        assert_eq!(stored(&h, 1)["children"][key.as_str()]["terminal"], true);
+        assert_eq!(
+            h.task(&r.task_id).unwrap().state,
+            task_runtime_core::state::TaskState::Running
+        );
+    }
+}
+
+#[tokio::test]
+async fn authority_tick_retries_paused_critics_and_checks_later_roots() {
+    use task_runtime_core::records::grant::Delegation;
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let h = Harness::build(lane_setup(&lanes));
+    h.write_policy(|v| {
+        v["allow_bounded_delegation"] = json!(true);
+        v["rules"][0]["budget_mode"] = json!("hard_cap");
+    });
+    let rt = &h.runtime;
+    let mut runs = vec![];
+    let mut keys = vec![];
+    for n in 1..=2 {
+        let mut root = grant_request(n, n);
+        if n == 1 {
+            root.expires_at = at(NOW).plus_seconds(5);
+        }
+        runs.push(started_with(&h, &lanes, n, root).await);
+        rt.enable_v03(&task_id(n), 1, policy()).await.unwrap();
+        let key = rt.authorize_review(auth(n)).unwrap();
+        if n == 1 {
+            let critic = rt
+                .request_critic(&task_id(n), 1, key.as_str(), files())
+                .await
+                .unwrap();
+            *lanes.fail_stop.lock().unwrap() = Some(critic);
+        } else {
+            let mut later = grant_request(n, 3);
+            later.context_limits = vec!["source".into(), "policy".into()];
+            later.required_approval_class = "operator_confirm".into();
+            later.delegation = Delegation::Bounded {
+                max_remaining_depth: 1,
+                max_direct_children: 1,
+                max_tree_grants: 2,
+            };
+            let grant = rt
+                .issue_grant(&principal(ISSUER), &task_id(n), later)
+                .await
+                .unwrap();
+            let channel = rt
+                .root_channel(&principal(ISSUER), &grant.grant_id)
+                .await
+                .unwrap();
+            rt.request_delegated_critic(&channel, 1, key.as_str(), files())
+                .await
+                .unwrap();
+            h.parts.revocation.revoke(&grant.grant_id).await.unwrap();
+        }
+        keys.push(key);
+    }
+    h.clock.set(at(NOW).plus_seconds(6), 6000, 1);
+    rt.authority_tick().await.unwrap();
+    assert_eq!(
+        h.task(&task_id(1)).unwrap().state,
+        task_runtime_core::state::TaskState::PausedDependency
+    );
+    assert_eq!(
+        h.task(&task_id(2)).unwrap().state,
+        task_runtime_core::state::TaskState::Running
+    );
+    assert_eq!(
+        stored(&h, 2)["children"][keys[1].as_str()]["terminal"],
+        true
+    );
+    assert_eq!(
+        stored(&h, 1)["children"][keys[0].as_str()]["terminal"],
+        false
+    );
+    assert_eq!(
+        h.admin.read(|tx| tx.pending_revocations()).unwrap().len(),
+        1
+    );
+    *lanes.fail_stop.lock().unwrap() = None;
+    rt.authority_tick().await.unwrap();
+    assert_eq!(
+        stored(&h, 1)["children"][keys[0].as_str()]["terminal"],
+        true
+    );
+    assert!(h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+}
