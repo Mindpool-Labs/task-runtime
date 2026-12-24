@@ -25,7 +25,6 @@ use task_runtime_store::{
 };
 
 /// The view of a pending approval request that an approver reads before deciding.
-#[derive(Debug)]
 pub struct ApprovalView {
     /// The approval identifier.
     pub approval_id: Id,
@@ -37,6 +36,17 @@ pub struct ApprovalView {
     pub core_bytes: Vec<u8>,
     /// The digest of the binding fields.
     pub core_digest: Digest,
+    /// Authenticated local call details. Never export these with the approval record.
+    pub mcp: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl std::fmt::Debug for ApprovalView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalView")
+            .field("approval_id", &self.approval_id)
+            .field("core_digest", &self.core_digest)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Returns the assertion reference of an approval: the digest of the local assertion preimage.
@@ -94,6 +104,7 @@ impl Runtime {
         let core_bytes = canonical::bytes(&rebuilt.core).map_err(from_reason)?;
         let core_digest = rebuilt.core.digest().map_err(from_reason)?;
         Ok(ApprovalView {
+            mcp: self.approval_mcp(&attempt)?,
             approval_id: approval_id.clone(),
             nonce: request.nonce,
             core: rebuilt.core,

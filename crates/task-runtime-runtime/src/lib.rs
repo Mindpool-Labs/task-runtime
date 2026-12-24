@@ -25,6 +25,7 @@ pub mod inference;
 pub mod inspect;
 pub mod lease;
 pub mod lifecycle;
+mod mcp;
 pub mod profiles;
 pub mod reconcile;
 pub mod recovery;

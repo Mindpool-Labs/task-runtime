@@ -90,7 +90,7 @@ fn refused_v6(address: Ipv6Addr) -> bool {
 /// The certificate roots are the roots of the operating system store. The transport holds no
 /// credential, so its debug form shows nothing secret.
 pub struct RustlsHttpTransport {
-    connector: TlsConnector,
+    pub(super) connector: TlsConnector,
 }
 
 impl fmt::Debug for RustlsHttpTransport {
@@ -413,6 +413,14 @@ async fn read_response<R>(reader: &mut R, max_bytes: u64) -> Result<HttpResponse
 where
     R: AsyncRead + Unpin,
 {
+    read_framed(reader, max_bytes, false).await
+}
+pub(super) async fn read_framed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: u64,
+    mcp: bool,
+) -> Result<HttpResponse, TransportError> {
+    let mut json = false;
     let mut budget = MAX_HEAD_BYTES;
     let status_line = read_line(reader, &mut budget).await?;
     let status = parse_status_line(&status_line)?;
@@ -425,10 +433,23 @@ where
         }
         let (name, value) = parse_header(&line)?;
         match name.as_slice() {
+            b"content-encoding" if mcp => return Err(TransportError::Transport),
+            b"content-type" if mcp => {
+                if json
+                    || !trim_ows(value.split(|b| *b == b';').next().unwrap_or_default())
+                        .eq_ignore_ascii_case(b"application/json")
+                {
+                    return Err(TransportError::Transport);
+                }
+                json = true;
+            }
             b"content-length" => lengths.push(value),
             b"transfer-encoding" => codings.push(value),
             _ => {}
         }
+    }
+    if mcp && !json {
+        return Err(TransportError::Transport);
     }
     let framing = framing_of(&lengths, &codings)?;
     if status == 204 || status == 304 {

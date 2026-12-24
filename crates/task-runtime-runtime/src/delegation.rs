@@ -183,6 +183,7 @@ impl Runtime {
             if source.is_revoked(&id).await.map_err(from_reason)? {
                 let now = self.time()?.instant;
                 self.immediate(|tx| tx.revoke_lineage(&id, "external", now))?;
+                self.inner.gateway.revoke(&id);
             }
         }
         self.immediate(|tx| tx.check_lineage(g))
@@ -344,6 +345,9 @@ impl Runtime {
             }
             Ok(actual)
         })?;
+        if let Some(old) = &previous {
+            self.inner.gateway.revoke(&old.grant_id)
+        }
         drop(_guard);
         if previous.is_some() {
             self.drain_revocations().await?;
@@ -374,6 +378,7 @@ impl Runtime {
     pub(crate) fn commit_revocation(&self, g: &AuthorityGrant, actor: &str) -> Result<()> {
         let now = self.time()?.instant;
         self.immediate(|tx| tx.revoke_lineage(&g.grant_id, actor, now))?;
+        self.inner.gateway.revoke(&g.grant_id);
         Ok(())
     }
     /// Sweep leaves first, separately from constant-time revocation.

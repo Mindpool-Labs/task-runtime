@@ -178,14 +178,47 @@ impl HttpTransport for FakeCoordinator {
             ("POST", "/v1/coordination/projections") => {
                 if *self.refuse_projections.lock().unwrap() {
                     return envelope(
-                        503,
-                        json!({"ok": false, "error": {"code": "SERVICE_UNAVAILABLE", "retryable": true}, "meta": {}}),
+                        403,
+                        json!({"ok": false, "error": {"code": "COORDINATOR_REFUSED", "retryable": false}, "meta": {}}),
                     );
                 }
                 let batch: Value = serde_json::from_slice(body).unwrap();
-                let count = batch["events"].as_array().map_or(0, Vec::len);
-                self.projections.lock().unwrap().push(count);
-                envelope(200, json!({"ok": true, "data": {}, "meta": {}}))
+                if batch["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["event_type"] == "invalid")
+                {
+                    return envelope(
+                        400,
+                        json!({"ok":false,"error":{"code":"INVALID_PROJECTION_PAYLOAD","retryable":false}}),
+                    );
+                }
+                let results: Vec<_> = batch["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        let status = match e["event_type"].as_str().unwrap() {
+                            "display.refused" | "freeze.refused" => "refused",
+                            "duplicate" => "duplicate",
+                            "conflict" => "conflict",
+                            "retryable" => "retryable",
+                            "action_uncertain" => {
+                                assert_eq!(e["reconciliation_state"], "ReconcileNeeded");
+                                "accepted"
+                            }
+                            _ => "accepted",
+                        };
+                        json!({"event_id":e["event_id"],"outcome":status,"retryable":false})
+                    })
+                    .collect();
+                let results: Vec<_> = results.into_iter().rev().collect();
+                self.projections.lock().unwrap().push(results.len());
+                envelope(
+                    200,
+                    json!({"ok": true, "data": {"results":results}, "meta": {}}),
+                )
             }
             ("POST", _) => {
                 self.writes.lock().unwrap().push(path.clone());
@@ -1279,4 +1312,103 @@ async fn imported_root_scopes_subtree_commands_and_replay() {
         })
         .unwrap();
     assert_eq!(fx.h.task(&task.task_id).unwrap().state, task.state);
+}
+#[tokio::test]
+async fn freeze_precedes_permanently_refused_displays_and_ring_is_bounded() {
+    let fx = plain(414).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    for i in 0..=85 {
+        let freeze = i == 85;
+        service
+            .queue_projection(&ProjectionEvent {
+                event_id: format!("display-{i}"),
+                unit_id: task_id(414).to_string(),
+                event_type: if freeze {
+                    "action_uncertain"
+                } else {
+                    "display.refused"
+                }
+                .into(),
+                summary: "event".into(),
+                action_id: None,
+                reconciliation_state: freeze.then(|| "ReconcileNeeded".into()),
+                content_digest: None,
+                recorded_at: 1_700_000_000,
+                metadata: None,
+            })
+            .unwrap();
+    }
+    let peer = principal(COORDINATOR_ADAPTER);
+    service.poll_once(&peer).await.unwrap();
+    assert_eq!(*fake.projections.lock().unwrap(), vec![1]);
+    for _ in 0..5 {
+        assert_eq!(service.flush_projections(&peer).await.unwrap(), 0)
+    }
+    assert!(fx
+        .h
+        .admin
+        .read(|tx| tx.queued_projection_events("coordinator-1", 20))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fx.h.admin
+            .read(|tx| tx.display_dead_letter_count())
+            .unwrap(),
+        64
+    );
+}
+
+#[tokio::test]
+async fn mixed_results_and_invalid_payloads_are_isolated_by_event_id() {
+    let fx = plain(415).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    let peer = principal(COORDINATOR_ADAPTER);
+    let queue = |kind: &str| {
+        service
+            .queue_projection(&ProjectionEvent {
+                event_id: kind.into(),
+                unit_id: task_id(415).to_string(),
+                event_type: kind.into(),
+                summary: "event".into(),
+                action_id: None,
+                reconciliation_state: (kind == "freeze.refused").then(|| "ReconcileNeeded".into()),
+                content_digest: None,
+                recorded_at: 1_700_000_000,
+                metadata: None,
+            })
+            .unwrap()
+    };
+    for kind in [
+        "accepted",
+        "duplicate",
+        "conflict",
+        "display.refused",
+        "retryable",
+    ] {
+        queue(kind);
+    }
+    assert_eq!(service.flush_projections(&peer).await.unwrap(), 2);
+    let rows = || {
+        fx.h.admin
+            .read(|tx| tx.queued_projection_events("coordinator-1", 20))
+            .unwrap()
+    };
+    assert_eq!(rows().len(), 1);
+    assert_eq!(rows()[0].event_id, "retryable");
+    queue("invalid");
+    queue("valid");
+    assert_eq!(service.flush_projections(&peer).await.unwrap(), 1);
+    queue("freeze.refused");
+    assert!(service.flush_projections(&peer).await.is_err());
+    assert_eq!(rows()[0].event_id, "freeze.refused");
+    assert_eq!(
+        fx.h.admin
+            .read(|tx| tx.display_dead_letter_count())
+            .unwrap(),
+        3
+    );
 }

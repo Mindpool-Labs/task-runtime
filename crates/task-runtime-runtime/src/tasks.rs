@@ -81,7 +81,7 @@ pub(crate) fn stop_live_lease_for(
     }
 }
 
-/// The one workflow that the runtime accepts input for.
+/// Reference change review workflow.
 pub(crate) const CHANGE_REVIEW: &str = "change-review";
 
 /// A request to create a task. The input bytes are the strict JSON of the workflow input.
@@ -174,7 +174,7 @@ fn context_refs_of(
 
 /// Returns the input digest: the SHA-256 of the canonical bytes of the input with the domain
 /// member `task-runtime.task-input`.
-pub(crate) fn input_digest(input: &ChangeReviewInputV1) -> Result<Digest, ReasonCode> {
+pub(crate) fn input_digest(input: &impl serde::Serialize) -> Result<Digest, ReasonCode> {
     let mut value = serde_json::to_value(input).map_err(|_| ReasonCode::InputAmbiguous)?;
     value
         .as_object_mut()
@@ -241,7 +241,7 @@ pub(crate) fn insert_policy_if_absent(
 }
 
 impl Runtime {
-    /// Creates a task in the `Ready` state from a change-review input.
+    /// Creates a task in the `Ready` state from the registered workflow input.
     ///
     /// The caller must hold the issuer role for the organization. The head revision is checked by
     /// resolving the merge action before any row is written. The input file is written with mode
@@ -256,7 +256,10 @@ impl Runtime {
         let person = self
             .authorize(principal, Role::Issuer, &request.org_id)
             .await?;
-        if request.workflow_id != CHANGE_REVIEW {
+        if !matches!(
+            request.workflow_id.as_str(),
+            CHANGE_REVIEW | task_runtime_core::mcp::WORKFLOW
+        ) {
             return Err(from_reason(ReasonCode::SchemaUnsupported));
         }
         let contract = self.contract(&request.workflow_id, request.workflow_version)?;
@@ -266,9 +269,23 @@ impl Runtime {
                 "the task identifier has no task prefix",
             ));
         }
-        let input: ChangeReviewInputV1 =
-            strict_json::from_slice(&request.input, StrictMode::NoFloats).map_err(from_reason)?;
-        let refs = context_refs_of(&input, &request)?;
+        let (input, refs, merge) = if request.workflow_id == task_runtime_core::mcp::WORKFLOW {
+            if contract.action_classes.len() != 1
+                || contract.action_classes[0].adapter_id != task_runtime_core::mcp::ADAPTER
+                || contract.action_classes[0].version != 1
+                || !request.context_refs.is_empty()
+            {
+                return Err(from_reason(ReasonCode::InputAmbiguous));
+            }
+            let input = self.parse_mcp(&request.input)?;
+            (json!(input), vec![], None)
+        } else {
+            let input: ChangeReviewInputV1 =
+                strict_json::from_slice(&request.input, StrictMode::NoFloats)
+                    .map_err(from_reason)?;
+            let refs = context_refs_of(&input, &request)?;
+            (json!(input), refs, Some(input))
+        };
         if self.read(|tx| tx.get_task(&request.task_id))?.is_some() {
             return Err(error(
                 ReasonCode::InputAmbiguous,
@@ -291,21 +308,22 @@ impl Runtime {
                     "the action adapter is not present",
                 )
             })?;
-        let merge_method = serde_json::to_value(input.merge_method).map_err(|_| {
-            error(
-                ReasonCode::InputAmbiguous,
-                "the merge method does not serialize",
-            )
-        })?;
-        adapter
-            .resolve(&json!({
-                "repository": input.repository,
-                "change_number": input.change_number,
-                "head_revision": input.head_revision,
-                "merge_method": merge_method,
-            }))
-            .map_err(from_reason)?;
-
+        if let Some(input) = merge {
+            let merge_method = serde_json::to_value(input.merge_method).map_err(|_| {
+                error(
+                    ReasonCode::InputAmbiguous,
+                    "the merge method does not serialize",
+                )
+            })?;
+            adapter
+                .resolve(&json!({
+                    "repository": input.repository,
+                    "change_number": input.change_number,
+                    "head_revision": input.head_revision,
+                    "merge_method": merge_method,
+                }))
+                .map_err(from_reason)?;
+        }
         let policy = self
             .inner
             .adapters
@@ -612,6 +630,9 @@ impl Runtime {
             }
             Ok(())
         })?;
+        if let Some(old) = replace {
+            self.inner.gateway.revoke(&old.grant_id)
+        }
         drop(_guard);
         if replace.is_some() {
             self.drain_revocations().await?;
@@ -700,6 +721,7 @@ impl Runtime {
             )?;
             Self::close_revoked_run(tx, &next, now, has_live_root)
         })?;
+        self.inner.gateway.revoke(grant_id);
         drop(_guard);
         self.drain_revocations().await?;
         Ok(next)

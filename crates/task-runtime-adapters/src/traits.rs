@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::PathBuf;
 use task_runtime_core::coordinator::{
     ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage, GrantRequestBody,
-    ProjectionBatch,
+    ProjectionBatch, ProjectionReply,
 };
 use task_runtime_core::digest::Digest;
 use task_runtime_core::ids::Id;
@@ -477,6 +477,17 @@ pub trait InferenceAdapter: Send + Sync {
 /// Resolves raw action input and dispatches the resolved action to its target.
 #[async_trait]
 pub trait ActionAdapter: Send + Sync {
+    /// Signed MCP catalog, available only to the host broker.
+    fn mcp(&self) -> Option<&crate::reference::target_mcp::McpToolAction> {
+        None
+    }
+    /// Establish a credential-free authenticated connection to a pinned service.
+    async fn mcp_connect(
+        &self,
+        server: &crate::reference::target_mcp::McpServerConfig,
+    ) -> Result<Box<dyn crate::reference::target_mcp::Stream>, ReasonCode> {
+        crate::reference::target_mcp::connect(server).await
+    }
     /// Returns the identifier of the adapter.
     fn id(&self) -> &str;
     /// Returns the version of the adapter.
@@ -550,7 +561,10 @@ pub trait CoordinatorClient: Send + Sync {
     /// Submits a grant request.
     async fn submit_grant_request(&self, body: &GrantRequestBody) -> Result<(), ReasonCode>;
     /// Submits one projection batch.
-    async fn submit_projections(&self, batch: &ProjectionBatch) -> Result<(), ReasonCode>;
+    async fn submit_projections(
+        &self,
+        batch: &ProjectionBatch,
+    ) -> Result<ProjectionReply, ReasonCode>;
     /// Asks the coordinator whether the named authority stands now.
     async fn current_authority(
         &self,

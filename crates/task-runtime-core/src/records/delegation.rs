@@ -216,7 +216,12 @@ impl AuthorityGrant {
             return Err(ReasonCode::PolicyChanged);
         }
         for a in &self.actions {
-            let (adapter, method) = a.split_once('.').unwrap_or((&self.audience, a));
+            let (adapter, method) = if self.audience == crate::mcp::ADAPTER && a.starts_with("mcp.")
+            {
+                (self.audience.as_str(), a.as_str())
+            } else {
+                a.split_once('.').unwrap_or((&self.audience, a))
+            };
             if adapter != self.audience {
                 return Err(Invalid);
             }

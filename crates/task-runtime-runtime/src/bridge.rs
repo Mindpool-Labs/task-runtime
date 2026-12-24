@@ -469,7 +469,11 @@ impl Runtime {
     /// input digest.
     fn task_context(&self, task_id: &Id) -> Result<Value, RuntimeError> {
         let task = self.load_task(task_id)?;
-        let input = self.stored_input(&task)?;
+        let input = if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
+            json!(self.mcp_input(&task)?)
+        } else {
+            json!(self.stored_input(&task)?)
+        };
         let refs = self.read(|tx| {
             task.context_refs
                 .iter()

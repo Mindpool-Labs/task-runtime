@@ -25,13 +25,19 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The longest frame, in bytes, with its line break.
-pub const MAX_FRAME_BYTES: usize = 1 << 20;
+pub const MAX_LOCAL_IPC_FRAME_BYTES: usize = 2 << 20;
+/// Common frame limit for local readers and writers.
+pub const MAX_FRAME_BYTES: usize = MAX_LOCAL_IPC_FRAME_BYTES;
 
 /// The longest request identifier, in bytes.
 pub const MAX_REQUEST_ID_BYTES: usize = 64;
 
 /// The name of every method, in the order of [`Call`].
-pub const METHODS: [&str; 33] = [
+pub const METHODS: [&str; 37] = [
+    "mcp.open",
+    "mcp.list",
+    "mcp.call",
+    "mcp.cancel",
     "health",
     "status",
     "profile.accept",
@@ -452,10 +458,55 @@ pub struct BackupParams {
     pub dest: String,
 }
 
+/// A local issuer selects a root or delegated grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOpen {
+    /// UID permitted to use the channel. Defaults to the issuer.
+    #[serde(default)]
+    pub holder_uid: Option<u32>,
+    /// Authority grant identifier.
+    pub grant_id: Id,
+}
+/// A capability held by the calling UID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCancel {
+    /// Opaque channel.
+    pub mcp_channel_handle: String,
+}
+/// Listing uses the same capability as cancellation.
+pub type McpList = McpCancel;
+/// No authority or destination headers are supplied by the guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCall {
+    /// Opaque channel.
+    pub mcp_channel_handle: String,
+    /// Signed service slug.
+    pub service: String,
+    /// Signed tool name.
+    pub tool: String,
+    /// Omission means an empty object. Explicit null is rejected by the broker.
+    #[serde(default = "empty_object")]
+    pub arguments: Value,
+}
 /// One call: a method with its parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Call {
+    /// Open a new generation.
+    #[serde(rename = "mcp.open")]
+    McpOpen(McpOpen),
+    /// Inspect the signed tools of a live handle.
+    #[serde(rename = "mcp.list")]
+    McpList(McpList),
+    /// Invoke one tool.
+    #[serde(rename = "mcp.call")]
+    McpCall(McpCall),
+    /// Retire a channel.
+    #[serde(rename = "mcp.cancel")]
+    McpCancel(McpCancel),
     /// Answers that the daemon serves.
     #[serde(rename = "health")]
     Health(Empty),
@@ -604,20 +655,55 @@ impl Call {
 /// A line that is longer than [`MAX_FRAME_BYTES`], that is not strict JSON, or that is not a
 /// request frame is `INPUT_AMBIGUOUS`.
 pub fn decode_request(line: &[u8]) -> Result<RequestFrame, ReasonCode> {
-    decode(line)
+    let frame: RequestFrame = decode(line, StrictMode::NoFloats)?;
+    // The strict decoder checks lexical forms first. Check the source span as well,
+    // since reserialization removes whitespace and shortens escape sequences.
+    if frame.method == "mcp.call" {
+        if let Some(args) = frame.params.get("arguments") {
+            let span = member_span(line, "params")
+                .and_then(|params| member_span(params, "arguments"))
+                .ok_or(ReasonCode::InputAmbiguous)?;
+            if !args.is_object() || span.len() > crate::mcp::MAX_ARGS {
+                return Err(ReasonCode::InputAmbiguous);
+            }
+        }
+    }
+    Ok(frame)
+}
+
+// Only used after strict validation. Let the JSON decoder skip complete values
+// so escaped keys, nested objects and punctuation inside strings keep their meaning.
+fn member_span<'a>(object: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let mut rest = object.trim_ascii_start().strip_prefix(b"{")?;
+    loop {
+        let mut keys = serde_json::Deserializer::from_slice(rest).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        rest = rest[keys.byte_offset()..]
+            .trim_ascii_start()
+            .strip_prefix(b":")?
+            .trim_ascii_start();
+        let mut values =
+            serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
+        values.next()?.ok()?;
+        let (value, tail) = rest.split_at(values.byte_offset());
+        if key == name {
+            return Some(value);
+        }
+        rest = tail.trim_ascii_start().strip_prefix(b",")?;
+    }
 }
 
 /// Reads one response line, with or without its line break, through the strict JSON reader.
 pub fn decode_response(line: &[u8]) -> Result<ResponseFrame, ReasonCode> {
-    decode(line)
+    decode(line, StrictMode::FloatsAllowed)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, ReasonCode> {
+fn decode<T: serde::de::DeserializeOwned>(line: &[u8], mode: StrictMode) -> Result<T, ReasonCode> {
     if line.len() > MAX_FRAME_BYTES {
         return Err(ReasonCode::InputAmbiguous);
     }
     let line = line.strip_suffix(b"\n").unwrap_or(line);
-    strict_json::from_slice(line, StrictMode::NoFloats).map_err(|_| ReasonCode::InputAmbiguous)
+    strict_json::from_slice(line, mode).map_err(|_| ReasonCode::InputAmbiguous)
 }
 
 /// A writer that holds at most `limit` bytes and fails on the first write that would pass it.

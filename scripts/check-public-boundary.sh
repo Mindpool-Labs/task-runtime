@@ -11,6 +11,8 @@ set -u
 section_sign=$(printf '\302\247')
 pattern='docs/(superpowers|aegisvm-artifacts)|(prd|arch|standards|spec|design)[[:space:]]*'"$section_sign"'|prd[[:space:]]*(fr|nfr)-[0-9]+|(^|[^[:alnum:]_])(per[[:space:]]+)?(fr|nfr)-[0-9]+(\.[0-9]+)?|(^|[^[:alnum:]])phase[-_[:space:]]*[0-9]+([^[:alnum:]]|$)|(^|[^[:alnum:]_])p-0[1-9]([^[:alnum:]_]|$)|(^|[^[:alnum:]_])spike([^[:alnum:]_]|$)|(^|[^[:alnum:]])bring[-_[:space:]]*ups?([^[:alnum:]]|$)|research[[:space:]]+note[[:space:]]*'"$section_sign"'|audit[[:space:]-]*finding[[:space:]-]*(id[[:space:]-]*)?#[[:space:]]*[0-9]+|audit[[:space:]-]*finding[[:space:]-]*(id[[:space:]-]*)?[a-z]+-?[0-9]+|bsl-1\.1|neuronedge\.ai|design[[:space:]-]+partners?|joined[[:space:]]+mindpool|premium[[:space:]-]+tier|/users/[^/]+/(development|desktop|documents|downloads)/|commercial/ne-control-plane|(^|[^[:alnum:]_])lp-[1-4]([^[:alnum:]_]|$)|tenantstate|sessionstore|infrastacks'
 
+delivery='(^|[^[:alnum:]_])(P-1[0-9]|OD-[A-Z0-9-]+|Wave [A-Z][0-9])([^[:alnum:]_]|$)'
+
 matches_pattern() {
     printf '%s\n' "$1" | grep -E -i "$pattern" >/dev/null
 }
@@ -44,19 +46,35 @@ run_self_test() {
 run_self_test
 
 status=0
-for path in $(git ls-files); do
-    case "$path" in
-        scripts/check-public-boundary.sh|Cargo.lock|*.png|*.jpg|*.pdf|*.wasm)
-            continue
-            ;;
-    esac
-    if [ ! -f "$path" ]; then
-        continue
-    fi
-    if grep -E -i -n "$pattern" "$path"; then
-        echo "public-boundary violation in $path" >&2
-        status=1
-    fi
+for source in working index; do
+    for rule in public delivery; do
+        if [ "$rule" = public ]; then
+            set -- -I -n -E -i -e "$pattern"
+        else
+            set -- -I -n -E -e "$delivery"
+        fi
+        if [ "$source" = index ]; then
+            set -- --cached "$@"
+        else
+            set -- --untracked "$@"
+        fi
+        git grep "$@" -- . ':!scripts/check-public-boundary.sh'
+        case $? in
+            1) ;;
+            *) status=1 ;;
+        esac
+    done
 done
 
+# Check the incoming history. A shallow checkout still checks the tip.
+base=${PUBLIC_BOUNDARY_BASE:-main}
+if git rev-parse --verify -q "$base^{commit}" >/dev/null && [ "$(git rev-parse "$base")" != "$(git rev-parse HEAD)" ]; then
+    messages=$(git log --format=%B "$base..HEAD") || exit 2
+else
+    messages=$(git log -1 --format=%B) || exit 2
+fi
+if matches_pattern "$messages" || printf '%s\n' "$messages" | grep -E "$delivery" >/dev/null; then
+    echo "public-boundary violation in commit messages" >&2
+    status=1
+fi
 exit "$status"

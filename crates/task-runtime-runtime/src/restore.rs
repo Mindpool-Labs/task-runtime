@@ -662,7 +662,7 @@ fn write_unknown_receipt(
                 }),
                 None => false,
             };
-            let receipt = ActionReceipt {
+            let mut receipt = ActionReceipt {
                 lineage: tx.receipt_lineage(attempt)?,
                 schema_version: attempt.schema_version,
                 receipt_id: mint("rcpt").map_err(StoreError::Reason)?,
@@ -692,7 +692,9 @@ fn write_unknown_receipt(
                 durable_at: now,
                 evidence_refs: Vec::new(),
             };
+            tx.attach_mcp(&mut receipt)?;
             tx.insert_receipt(&receipt)?;
+            tx.finish_projection(attempt, &receipt)?;
             (receipt, "receipt.recorded")
         }
     };

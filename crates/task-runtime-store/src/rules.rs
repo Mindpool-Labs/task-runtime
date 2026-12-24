@@ -549,14 +549,35 @@ fn attempt_preconditions(
             if let Some(reference) = &next.approval_ref {
                 let approval: Approval = get(connection, &[("approval_id", text(&reference.id))])?
                     .ok_or_else(ambiguous)?;
-                refuse_unless(
-                    approval.state == ApprovalState::Consumed
-                        && approval.consumed_by_claim.as_ref() == Some(&next.claim_id),
-                )?;
+                if next.adapter_id == task_runtime_core::mcp::ADAPTER {
+                    refuse_unless(
+                        approval.state == ApprovalState::Approved
+                            && approval.binding_digest == next.approval_binding_digest
+                            && scope_is(&approval.binding.scope, next),
+                    )?;
+                } else {
+                    refuse_unless(
+                        approval.state == ApprovalState::Consumed
+                            && approval.consumed_by_claim.as_ref() == Some(&next.claim_id),
+                    )?;
+                }
             }
             gate_for_attempt(connection, next).map(|_| ())
         }
         (S::IntentRecorded, S::Dispatching) => {
+            if next.adapter_id == task_runtime_core::mcp::ADAPTER {
+                if let Some(reference) = &next.approval_ref {
+                    let approval: Approval =
+                        get(connection, &[("approval_id", text(&reference.id))])?
+                            .ok_or_else(ambiguous)?;
+                    refuse_unless(
+                        approval.state == ApprovalState::Consumed
+                            && approval.consumed_by_claim.as_ref() == Some(&next.claim_id)
+                            && approval.binding_digest == next.approval_binding_digest
+                            && scope_is(&approval.binding.scope, next),
+                    )?;
+                }
+            }
             reservation_fully_held(connection, next)?;
             let task = gate_for_attempt(connection, next)?;
             let snapshot = next
@@ -756,10 +777,19 @@ pub(crate) fn touch_attempt(
             next.action_id.as_str().to_owned(),
             next.attempt_id.as_str().to_owned(),
         ));
+    }
+    let mcp = next.adapter_id == task_runtime_core::mcp::ADAPTER;
+    if stored.is_some_and(|a| a.state == ActionState::Ready)
+        && next.state == ActionState::IntentRecorded
+        || mcp
+            && stored.is_some_and(|a| a.state == ActionState::IntentRecorded)
+            && next.state == ActionState::Dispatching
+    {
         touched.intents.insert((
             next.claim_id.as_str().to_owned(),
             next.approval_ref
                 .as_ref()
+                .filter(|_| !mcp || next.state == ActionState::Dispatching)
                 .map(|reference| reference.id.as_str().to_owned()),
         ));
     }

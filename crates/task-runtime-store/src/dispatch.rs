@@ -472,7 +472,9 @@ fn intent(tx: &mut Tx<'_>, req: &IntentRequest) -> Result<IntentOutcome, StoreEr
     if !tx.connection.query_row("SELECT EXISTS(SELECT 1 FROM operation_bindings WHERE operation_id=?1 AND canonical_request_digest=?2 AND target_id=?3 AND claim_id=?4)",binding,|r|r.get::<_,bool>(0))?{
         return Err(ReasonCode::IdempotencyConflict.into());
     }
-    let consumed = if let ApprovalPlan::Consume(approval, approval_version) = &plan {
+    let consumed = if attempt.adapter_id == task_runtime_core::mcp::ADAPTER {
+        None
+    } else if let ApprovalPlan::Consume(approval, approval_version) = &plan {
         let mut next = approval.as_ref().clone();
         next.state = ApprovalState::Consumed;
         next.consumed_by_claim = Some(attempt.claim_id.clone());
@@ -714,6 +716,7 @@ fn marker(tx: &mut Tx<'_>, req: &MarkerRequest) -> Result<MarkerOutcome, StoreEr
             at,
         );
         receipt.lineage = tx.receipt_lineage(&attempt)?;
+        tx.attach_mcp(&mut receipt)?;
         tx.insert_receipt(&receipt)?;
         let mut next = attempt.clone();
         next.state = ActionState::KnownNoEffect;
@@ -744,6 +747,40 @@ fn marker(tx: &mut Tx<'_>, req: &MarkerRequest) -> Result<MarkerOutcome, StoreEr
     }
 
     let mut next = attempt.clone();
+    tx.reserve_freeze(&task, &attempt)?;
+    if attempt.adapter_id == task_runtime_core::mcp::ADAPTER {
+        if let Some(reference) = &attempt.approval_ref {
+            let request = tx
+                .get_approval_request(&reference.id)?
+                .ok_or_else(ambiguous)?;
+            let presented = ApprovalUse {
+                approval_id: reference.id.clone(),
+                nonce: request.nonce,
+            };
+            let ApprovalPlan::Consume(mut approval, v) =
+                plan_approval(tx, &attempt, Some(&presented))?
+            else {
+                return Err(ReasonCode::ApprovalConsumed.into());
+            };
+            if approval.nonce != presented.nonce
+                || approval.binding.digest()? != attempt.approval_binding_digest
+            {
+                return Err(ambiguous());
+            }
+            approval.state = ApprovalState::Consumed;
+            approval.consumed_by_claim = Some(attempt.claim_id.clone());
+            tx.update_approval(&approval, v)?;
+            evidence(
+                tx,
+                "approval.consumed",
+                ObjectKind::Approvals,
+                key(&[reference.id.as_str()]),
+                None,
+                actor,
+                at,
+            )?;
+        }
+    }
     next.state = ActionState::Dispatching;
     next.dispatch_authority_snapshot = Some(req.snapshot.clone());
     next.dispatch_started_at = Some(at);
@@ -882,6 +919,13 @@ fn receipt(tx: &mut Tx<'_>, req: &ReceiptRequest) -> Result<ActionIntent, StoreE
         }
     };
 
+    if attempt.state == ActionState::Dispatching {
+        tx.finish_projection(&attempt, stored)?;
+    } else if attempt.state == ActionState::ReconcileNeeded
+        && stored.outcome_state != OutcomeState::Unknown
+    {
+        tx.project_reconciliation(&attempt, stored)?;
+    }
     let mut current = attempt.clone();
     for (step_version, state) in (version..).zip(steps) {
         let mut next = current.clone();
@@ -1021,6 +1065,7 @@ fn no_effect(tx: &mut Tx<'_>, req: &NoEffectRequest) -> Result<ActionReceipt, St
     };
     let mut receipt = no_effect_receipt(&attempt, &req.receipt_id, req.reason, closing, req.now);
     receipt.lineage = tx.receipt_lineage(&attempt)?;
+    tx.attach_mcp(&mut receipt)?;
     tx.insert_receipt(&receipt)?;
     let mut next = attempt.clone();
     next.state = ActionState::KnownNoEffect;

@@ -95,7 +95,25 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn disable_dumps() -> rustix::io::Result<()> {
+    use rustix::process::{setrlimit, Resource, Rlimit};
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )?;
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    if let Err(error) = disable_dumps() {
+        eprintln!("Cannot disable process dumps: {error}");
+        return ExitCode::FAILURE;
+    }
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)

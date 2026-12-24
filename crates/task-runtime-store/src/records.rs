@@ -1393,7 +1393,21 @@ impl Tx<'_> {
         record: &ActionIntent,
         expected_version: u64,
     ) -> Result<(), StoreError> {
-        update(self, record, expected_version)
+        update(self, record, expected_version)?;
+        if record.adapter_id == task_runtime_core::mcp::ADAPTER
+            && matches!(
+                record.state,
+                task_runtime_core::records::action_intent::ActionState::KnownNoEffect
+                    | task_runtime_core::records::action_intent::ActionState::Denied
+                    | task_runtime_core::records::action_intent::ActionState::Cancelled
+            )
+        {
+            self.writable()?.execute(
+                "DELETE FROM mcp_ephemeral_args WHERE attempt_id=?1",
+                [record.attempt_id.as_str()],
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns the current attempt of each action of the task, ordered by that attempt's

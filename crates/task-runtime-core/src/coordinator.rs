@@ -179,6 +179,64 @@ pub struct GrantRequestBody {
     pub idempotency_key: String,
 }
 
+/// The coordinator decision for a single event.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionStatus {
+    /// Stored.
+    Accepted,
+    /// Already stored.
+    Duplicate,
+    /// Identifier reused with different bytes.
+    Conflict,
+    /// Refused by the coordinator.
+    Refused,
+    /// Try again later.
+    Retryable,
+}
+/// A decision bound to its event identifier.
+#[derive(Deserialize)]
+pub struct ProjectionResult {
+    /// Original event identifier.
+    pub event_id: String,
+    /// Disposition for this event only.
+    #[serde(rename = "outcome", alias = "status", alias = "result")]
+    pub status: ProjectionStatus,
+    /// A temporary refusal stays in the queue.
+    #[serde(default)]
+    pub retryable: bool,
+}
+/// Distinguish a malformed batch from transport and credential errors.
+pub enum ProjectionReply {
+    /// The coordinator identified individual events.
+    Decisions(Vec<ProjectionResult>),
+    /// Only this explicit permanent error allows isolation of malformed payloads.
+    InvalidPayload,
+}
+
+/// Decode projection results without interpreting a credential refusal as an event decision.
+pub fn read_projection_reply(status: u16, body: &[u8]) -> Result<ProjectionReply, ReasonCode> {
+    let envelope: Envelope<ProjectionResults> =
+        strict_json::from_slice(body, StrictMode::FloatsAllowed)
+            .map_err(|_| ReasonCode::CoordinatorUnavailable)?;
+    match (status, envelope.ok, envelope.data, envelope.error) {
+        (200, true, Some(data), None) => Ok(ProjectionReply::Decisions(data.results)),
+        (_, false, None, Some(e)) if status != 200 && !e.retryable => {
+            if e.code == "INVALID_PROJECTION_PAYLOAD" {
+                Ok(ProjectionReply::InvalidPayload)
+            } else {
+                Err(map_error_code(&e.code))
+            }
+        }
+        _ => Err(ReasonCode::CoordinatorUnavailable),
+    }
+}
+/// Successful projection response data.
+#[derive(Deserialize)]
+struct ProjectionResults {
+    /// One result per submitted event, in any order.
+    pub results: Vec<ProjectionResult>,
+}
 /// One event of a projection batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionEvent {

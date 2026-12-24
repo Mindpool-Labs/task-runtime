@@ -18,6 +18,7 @@ mod fault;
 mod idempotency;
 mod inference;
 pub mod local_authority;
+mod mcp;
 mod migrations;
 mod open;
 mod profile_decisions;

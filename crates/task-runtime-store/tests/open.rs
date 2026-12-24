@@ -93,7 +93,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 7)
+        .pragma_update(None, "user_version", 9)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -130,7 +130,7 @@ fn a_busy_timeout_sqlite_cannot_hold_is_refused() {
 /// Puts a new database back at the schema before the second migration. The later coordinator
 /// objects go too, so the rewind leaves the first schema.
 const DROP_THE_SECOND_MIGRATION: &str =
-    "DROP TABLE revocation_work; DROP TABLE root_rotations; DROP TABLE rotated_root_channels; DROP TABLE coordinator_grant_origins; DROP TABLE subtree_command_results; DROP TRIGGER fence_restored_grants; DROP TABLE child_issuance; DROP TABLE budget_reclamations;
+    "DROP TABLE mcp_ephemeral_args; DROP TABLE freeze_reservations; DROP TABLE projection_dead_letters; DROP TABLE revocation_work; DROP TABLE root_rotations; DROP TABLE rotated_root_channels; DROP TABLE coordinator_grant_origins; DROP TABLE subtree_command_results; DROP TRIGGER fence_restored_grants; DROP TABLE child_issuance; DROP TABLE budget_reclamations;
      DROP TABLE revoked_grant_ancestors; DROP TABLE lineage_counters;
      DROP INDEX grants_by_root; DROP INDEX grants_by_parent;
      ALTER TABLE grants DROP COLUMN root_grant_id; ALTER TABLE grants DROP COLUMN parent_grant_id;
@@ -191,7 +191,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), 8);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -209,7 +209,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), 8);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -296,4 +296,40 @@ fn rewind(connection: &Connection) {
                 ..initial.find("CREATE TABLE quarantines").unwrap()],
         )
         .unwrap();
+}
+
+#[test]
+fn upgrade_normalizes_queued_action_events_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let opts = || options("db_00000000000000000000000000000001");
+    drop(Store::open(&path, opts()).unwrap());
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "user_version", 7).unwrap();
+    for (id, body) in [
+        (
+            "a",
+            r#"{"event_type":"action.uncertain","reconciliation_state":"reconcile_needed"}"#,
+        ),
+        (
+            "b",
+            r#"{"event_type":"action.completed","summary":"action.uncertain"}"#,
+        ),
+    ] {
+        db.execute("INSERT INTO coordinator_projection_outbox(coordinator_id,event_id,unit_id,event_json,enqueued_at) VALUES ('local',?1,'unit',?2,'now')",rusqlite::params![id,body.as_bytes()]).unwrap();
+    }
+    drop(db);
+    let store = Store::open(&path, opts()).unwrap();
+    let rows = store
+        .read(|tx| tx.queued_projection_events("local", 20))
+        .unwrap();
+    assert!(rows[0].freeze);
+    assert_eq!(
+        rows[0].event_json,
+        br#"{"event_type":"action_uncertain","reconciliation_state":"ReconcileNeeded"}"#
+    );
+    assert_eq!(
+        rows[1].event_json,
+        br#"{"event_type":"action_dispatched","summary":"action.uncertain"}"#
+    );
 }

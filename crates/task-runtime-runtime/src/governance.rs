@@ -1034,6 +1034,7 @@ impl Runtime {
         &self,
         a: &task_runtime_core::records::action_intent::ActionIntent,
     ) -> Result<()> {
+        let operations = self.operation_units(&a.adapter_id, a.canonical_parameters.as_value())?;
         self.change(
             &a.task_id,
             a.run_epoch,
@@ -1043,7 +1044,7 @@ impl Runtime {
                 s.root.reserve(
                     a.attempt_id.as_str(),
                     Units {
-                        operations: 1,
+                        operations,
                         tokens: 0,
                     },
                     s.limit()?,
@@ -1067,6 +1068,7 @@ impl Runtime {
         a: &task_runtime_core::records::action_intent::ActionIntent,
         no_effect: bool,
     ) -> Result<()> {
+        let operations = self.operation_units(&a.adapter_id, a.canonical_parameters.as_value())?;
         let key = a.attempt_id.as_str();
         let now = self.time_or(a.intent_recorded_at);
         self.immediate(|tx| {
@@ -1076,7 +1078,7 @@ impl Runtime {
                 a.run_epoch,
                 key,
                 Units {
-                    operations: 1,
+                    operations,
                     tokens: 0,
                 },
                 now,

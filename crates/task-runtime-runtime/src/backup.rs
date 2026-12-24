@@ -660,8 +660,20 @@ impl Runtime {
         let state_dir = &self.inner.config.state_dir;
         let input = std::fs::read(state_dir.join("inputs").join(format!("{id}.json")))
             .map_err(|_| unavailable(format!("the input file of task {id} is missing")))?;
-        let parsed: ChangeReviewInputV1 = strict_json::from_slice(&input, StrictMode::NoFloats)
-            .map_err(|_| unavailable(format!("the input file of task {id} does not read")))?;
+        let parsed = if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
+            // Check the stored input against its original digest. Only admission needs a live catalog.
+            serde_json::json!(strict_json::from_slice::<crate::mcp::Input>(
+                &input,
+                StrictMode::NoFloats
+            )
+            .map_err(from_reason)?)
+        } else {
+            serde_json::json!(strict_json::from_slice::<ChangeReviewInputV1>(
+                &input,
+                StrictMode::NoFloats
+            )
+            .map_err(|_| unavailable(format!("the input file of task {id} does not read")))?)
+        };
         if crate::tasks::input_digest(&parsed).map_err(from_reason)? != task.input_digest {
             return Err(unavailable(format!(
                 "the input file of task {id} does not match its record"

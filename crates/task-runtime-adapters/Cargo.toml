@@ -8,6 +8,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ipnet.workspace = true
+tracing.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 async-trait = { workspace = true }
 serde = { workspace = true }

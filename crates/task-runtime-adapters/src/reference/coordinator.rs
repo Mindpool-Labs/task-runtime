@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use task_runtime_core::base64::url_encode;
 use task_runtime_core::coordinator::{
     read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage,
-    GrantRequestBody, ProjectionBatch, GRANT_TTL_RANGE,
+    GrantRequestBody, ProjectionBatch, ProjectionReply, GRANT_TTL_RANGE,
 };
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::rfc9421::{sign, RequestParts, SignatureParams};
@@ -220,9 +220,19 @@ impl CoordinatorClient for HttpCoordinatorClient {
             .await
     }
 
-    async fn submit_projections(&self, batch: &ProjectionBatch) -> Result<(), ReasonCode> {
-        self.write("/v1/coordination/projections", strict_json::to_vec(batch))
-            .await
+    async fn submit_projections(
+        &self,
+        batch: &ProjectionBatch,
+    ) -> Result<ProjectionReply, ReasonCode> {
+        let response = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/projections",
+                None,
+                Some(strict_json::to_vec(batch)),
+            )
+            .await?;
+        task_runtime_core::coordinator::read_projection_reply(response.status, &response.body)
     }
 
     async fn current_authority(

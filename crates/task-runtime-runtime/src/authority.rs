@@ -108,11 +108,12 @@ pub(crate) fn entries_of(values: &BudgetValues) -> Result<Vec<BudgetValue>, Runt
         .map_err(|_| error(ReasonCode::InputAmbiguous, "the budget values do not parse"))
 }
 
-/// Returns the budget that an attempt reserves: one operation, and every other unit of the grant at
+/// Returns the budget that an attempt reserves: the policy operation count, and every other unit of the grant at
 /// zero. The bound is enforceable when the grant limits operations.
 pub(crate) fn reservation_request(
     grant: &AuthorityGrant,
     rule: &PolicyRule,
+    units: u64,
 ) -> Result<ReservationRequest, RuntimeError> {
     if grant.bounded_tree()
         && (rule.budget_mode != BudgetMode::HardCap
@@ -125,7 +126,7 @@ pub(crate) fn reservation_request(
     let enforceable_bound = values.iter().any(|entry| entry.unit == ACTION_UNIT);
     for entry in &mut values {
         if entry.unit == ACTION_UNIT {
-            entry.amount = 1;
+            entry.amount = units;
         }
     }
     Ok(ReservationRequest {
@@ -163,6 +164,12 @@ impl Runtime {
         operation_id: &Id,
         channel: Option<&crate::delegation::GrantChannel>,
     ) -> Result<Evaluation, RuntimeError> {
+        if (task.workflow_id == task_runtime_core::mcp::WORKFLOW)
+            != (adapter_id == task_runtime_core::mcp::ADAPTER)
+            || adapter_id == task_runtime_core::mcp::ADAPTER && channel.is_none()
+        {
+            return Err(from_reason(ReasonCode::GrantMissing));
+        }
         let members = raw
             .as_object()
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the proposal is not an object"))?;
@@ -229,7 +236,7 @@ impl Runtime {
             )
             .await?;
         self.check_context_classes(task, &grant)?;
-        let budget = reservation_request(&grant, &rule)?;
+        let budget = reservation_request(&grant, &rule, self.operation_units(adapter_id, raw)?)?;
         let execution_profile = self.execution_profile(task, false)?;
         let context = self.context_of(task)?;
         let core = ApprovalBindingCore::new(
@@ -308,14 +315,23 @@ impl Runtime {
         Ok(ApprovalBindingV1::new(rebuilt.core, member))
     }
 
-    /// Refuses merge parameters that differ from the stored input of a change-review task. The
-    /// repository, the change number, the head revision, and the merge method must equal the
-    /// input. Another workflow has no such binding, so its parameters pass.
+    /// Check the pinned service catalog or the exact change-review inputs.
     pub(crate) fn check_bound_to_input(
         &self,
         task: &TaskRun,
         parameters: &Value,
     ) -> Result<(), RuntimeError> {
+        if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
+            let input = self.mcp_input(task)?;
+            if !input
+                .allowed_services
+                .iter()
+                .any(|s| parameters["service"] == *s)
+            {
+                return Err(from_reason(ReasonCode::GrantMissing));
+            }
+            return Ok(());
+        }
         if task.workflow_id != CHANGE_REVIEW {
             return Ok(());
         }

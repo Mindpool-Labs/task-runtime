@@ -321,6 +321,12 @@ impl CoordinatorService {
                 _ => None,
             };
             let outcome = self.import(item)?;
+            if subtree && outcome == ImportedOutcome::Applied {
+                let command: task_runtime_core::coordinator::SubtreeRevocation =
+                    serde_json::from_value(item.payload.clone())
+                        .map_err(|_| from_reason(ReasonCode::InputAmbiguous))?;
+                self.runtime.inner.gateway.revoke(&command.target_grant_id);
+            }
             drop(guard);
             if subtree && outcome == ImportedOutcome::Applied {
                 self.runtime.drain_revocations().await?;
@@ -335,6 +341,7 @@ impl CoordinatorService {
         report.cursor = self
             .runtime
             .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
+        self.flush_projections(principal).await?;
         Ok(report)
     }
 
@@ -435,8 +442,8 @@ impl CoordinatorService {
     }
 
     /// Sends up to twenty queued projection events in one batch, and removes them when the
-    /// coordinator accepts the batch. A refused batch leaves every event queued. Returns the
-    /// number of events sent.
+    /// coordinator accepts the batch. Freeze events are sent first. Permanent display
+    /// refusals are isolated and retained locally. Returns the number accepted.
     pub async fn flush_projections(&self, principal: &Principal) -> Result<usize, RuntimeError> {
         self.runtime
             .map_peer(principal, Role::CoordinatorAdapter)
@@ -447,20 +454,89 @@ impl CoordinatorService {
         if rows.is_empty() {
             return Ok(0);
         }
-        let events = rows
-            .iter()
-            .map(|row| serde_json::from_slice::<ProjectionEvent>(&row.event_json))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| from_reason(ReasonCode::InputAmbiguous))?;
+        let freeze = rows[0].freeze;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .take_while(|r| r.freeze == freeze)
+            .collect();
+        use task_runtime_core::coordinator::{ProjectionReply::*, ProjectionStatus::*};
+        let mut events = Vec::new();
+        let mut pending = Vec::new();
+        for row in rows {
+            match serde_json::from_slice::<ProjectionEvent>(&row.event_json) {
+                Ok(e) if e.event_id == row.event_id && e.validate().is_ok() => {
+                    events.push(e);
+                    pending.push(row);
+                }
+                _ if !freeze => self
+                    .runtime
+                    .immediate(|tx| tx.reject_display(&self.coordinator_id, row.outbox_seq))?,
+                _ => return Err(from_reason(ReasonCode::InputAmbiguous)),
+            }
+        }
+        if events.is_empty() {
+            return Ok(0);
+        }
         let batch = ProjectionBatch::new(events).map_err(from_reason)?;
-        self.client
-            .submit_projections(&batch)
-            .await
-            .map_err(from_reason)?;
-        let seqs: Vec<u64> = rows.iter().map(|row| row.outbox_seq).collect();
-        self.runtime
-            .immediate(|tx| tx.remove_sent_projection_events(&self.coordinator_id, &seqs))?;
-        Ok(seqs.len())
+        let results = match self.client.submit_projections(&batch).await {
+            Ok(Decisions(results)) => results,
+            Ok(InvalidPayload) if freeze => return Err(from_reason(ReasonCode::InputAmbiguous)),
+            Ok(InvalidPayload) => {
+                let mut results = Vec::new();
+                for event in batch.events {
+                    let id = event.event_id.clone();
+                    let single = ProjectionBatch::new(vec![event]).map_err(from_reason)?;
+                    match self.client.submit_projections(&single).await {
+                        Ok(Decisions(mut data)) if data.len() == 1 && data[0].event_id == id => {
+                            results.append(&mut data)
+                        }
+                        Ok(Decisions(_)) => {
+                            return Err(from_reason(ReasonCode::CoordinatorUnavailable))
+                        }
+                        Ok(InvalidPayload) => {
+                            results.push(task_runtime_core::coordinator::ProjectionResult {
+                                event_id: id,
+                                status: Refused,
+                                retryable: false,
+                            })
+                        }
+                        Err(e) => return Err(from_reason(e)),
+                    }
+                }
+                results
+            }
+            Err(e) => return Err(from_reason(e)),
+        };
+        // Check the complete identity set before making any acknowledgement durable.
+        if results.len() != pending.len() {
+            return Err(from_reason(ReasonCode::CoordinatorUnavailable));
+        }
+        let mut sent = Vec::new();
+        let mut rejected = Vec::new();
+        let mut blocked = false;
+        for row in pending {
+            let result = results
+                .iter()
+                .find(|x| x.event_id == row.event_id)
+                .ok_or_else(|| from_reason(ReasonCode::CoordinatorUnavailable))?;
+            match result.status {
+                Accepted | Duplicate => sent.push(row.outbox_seq),
+                Retryable => (),
+                Conflict | Refused if result.retryable => (),
+                Conflict | Refused if freeze => blocked = true,
+                Conflict | Refused => rejected.push(row.outbox_seq),
+            }
+        }
+        self.runtime.immediate(|tx| {
+            for seq in rejected {
+                tx.reject_display(&self.coordinator_id, seq)?;
+            }
+            tx.remove_sent_projection_events(&self.coordinator_id, &sent)
+        })?;
+        if blocked {
+            return Err(from_reason(ReasonCode::CoordinatorRefused));
+        }
+        Ok(sent.len())
     }
 
     /// Submits an approval request for a task that names this coordinator.

@@ -215,6 +215,8 @@ pub enum ImportResult {
 pub struct OutboxRow {
     /// The position in the outbox. It rises for each event.
     pub outbox_seq: u64,
+    /// A freeze must be delivered independently of display events.
+    pub freeze: bool,
     /// The event identifier.
     pub event_id: String,
     /// The unit of work of the event.
@@ -542,25 +544,36 @@ impl Tx<'_> {
         }
         let (rows, bytes): (i64, i64) = self.connection.query_row(
             "SELECT COUNT(*), COALESCE(SUM(length(event_json)), 0) \
-             FROM coordinator_projection_outbox WHERE coordinator_id = ?1",
+             FROM coordinator_projection_outbox WHERE coordinator_id = ?1 AND freeze=0",
             [coordinator_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let added = u64::try_from(event_json.len()).map_err(|_| ambiguous())?;
         let rows = from_i64(rows)?;
         let bytes = from_i64(bytes)?;
-        if rows + 1 > OUTBOX_MAX_ROWS || bytes.saturating_add(added) > OUTBOX_MAX_BYTES {
+        let freeze =
+            serde_json::from_slice::<task_runtime_core::coordinator::ProjectionEvent>(event_json)
+                .is_ok_and(|e| {
+                    e.reconciliation_state.as_deref() == Some("ReconcileNeeded")
+                        || e.event_type == "action_uncertain"
+                });
+        if if freeze {
+            added > 16384 || self.freeze_slots(coordinator_id)? >= 256
+        } else {
+            rows + 1 > OUTBOX_MAX_ROWS || bytes.saturating_add(added) > OUTBOX_MAX_BYTES
+        } {
             return Err(StoreError::Reason(ReasonCode::CoordinatorUnavailable));
         }
         self.writable()?.execute(
             "INSERT INTO coordinator_projection_outbox (coordinator_id, event_id, unit_id, \
-             event_json, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+             event_json, enqueued_at,freeze) VALUES (?1, ?2, ?3, ?4, ?5,?6)",
             params![
                 coordinator_id,
                 event_id,
                 unit_id,
                 event_json,
-                now.to_string()
+                now.to_string(),
+                freeze
             ],
         )?;
         Ok(())
@@ -573,8 +586,8 @@ impl Tx<'_> {
         limit: u32,
     ) -> Result<Vec<OutboxRow>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT outbox_seq, event_id, unit_id, event_json FROM coordinator_projection_outbox \
-             WHERE coordinator_id = ?1 ORDER BY outbox_seq LIMIT ?2",
+            "SELECT outbox_seq, event_id, unit_id, event_json,freeze FROM coordinator_projection_outbox \
+             WHERE coordinator_id = ?1 ORDER BY freeze DESC,outbox_seq LIMIT ?2",
         )?;
         let rows = statement.query_map(params![coordinator_id, i64::from(limit)], |row| {
             Ok((
@@ -582,12 +595,14 @@ impl Tx<'_> {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, event_id, unit_id, event_json) = row?;
+            let (seq, event_id, unit_id, event_json, freeze) = row?;
             out.push(OutboxRow {
+                freeze,
                 outbox_seq: from_i64(seq)?,
                 event_id,
                 unit_id,

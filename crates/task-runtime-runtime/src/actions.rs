@@ -128,6 +128,7 @@ impl Runtime {
             adapter_id,
             request_idempotency_key,
             None,
+            None,
         )
         .await
     }
@@ -141,10 +142,11 @@ impl Runtime {
         key: &str,
     ) -> Result<ActionIntent, RuntimeError> {
         let g = self.pinned(c)?;
-        self.propose_bound(&g.task_id, run_epoch, raw, adapter, key, Some(c))
+        self.propose_bound(&g.task_id, run_epoch, raw, adapter, key, Some(c), None)
             .await
     }
-    async fn propose_bound(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn propose_bound(
         &self,
         task_id: &Id,
         run_epoch: u64,
@@ -152,8 +154,12 @@ impl Runtime {
         adapter_id: &str,
         request_idempotency_key: &str,
         channel: Option<&crate::delegation::GrantChannel>,
+        mcp: Option<crate::mcp::Proposal>,
     ) -> Result<ActionIntent, RuntimeError> {
         self.refuse_while_restoring()?;
+        if (adapter_id == task_runtime_core::mcp::ADAPTER) != mcp.is_some() {
+            return Err(from_reason(ReasonCode::GrantMissing));
+        }
         if !valid_id(request_idempotency_key) {
             return Err(error(
                 ReasonCode::InputAmbiguous,
@@ -287,7 +293,10 @@ impl Runtime {
             task_id: task.task_id.clone(),
             action_id: action_id.clone(),
             attempt_id: attempt_id.clone(),
-            nonce: nonce(),
+            nonce: mcp
+                .as_ref()
+                .map(|p| p.binding.approval_nonce.clone())
+                .unwrap_or_else(nonce),
             created_at: now,
         };
         let mut next = task.clone();
@@ -300,7 +309,22 @@ impl Runtime {
         next.state_version = task.state_version + 1;
         next.updated_at = now;
         let actor = format!("bridge:{}", task.task_id.as_str());
+        let _handoff = if let Some(p) = &mcp {
+            let guard = self.handoff(task_id).lock_owned().await;
+            if !self.inner.gateway.active(&p.generation) {
+                return Err(from_reason(ReasonCode::GrantRevoked));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let sealed = mcp
+            .map(|p| p.seal(&self.inner.gateway, &attempt_id))
+            .transpose()?;
         self.immediate(|tx| {
+            if let Some((e, c)) = &sealed {
+                tx.insert_mcp(e, c)?;
+            }
             insert_policy_if_absent(tx, &evaluation.policy, &actor, now)?;
             tx.insert_action(&proposed)?;
             if required {

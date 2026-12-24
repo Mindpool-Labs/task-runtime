@@ -73,6 +73,8 @@ pub struct Store {
 /// What a transaction wrote, for the checks that run once before it commits.
 #[derive(Debug, Default)]
 pub(crate) struct Touched {
+    /// Retained display failures per coordinator, reported only after commit.
+    pub(crate) dead_letters: std::collections::BTreeMap<String, i64>,
     /// Every task whose row, attempts, or inference requests the transaction wrote.
     pub(crate) tasks: BTreeSet<String>,
     /// Every ledger, by `(org_id, grant_id)`, whose row or reservations the transaction wrote.
@@ -168,7 +170,12 @@ impl Store {
         self.transaction(TransactionBehavior::Immediate, |tx| {
             let value = f(tx)?;
             crate::rules::audit(tx)?;
-            Ok(value)
+            Ok((value, std::mem::take(&mut tx.touched.dead_letters)))
+        }).map(|(value, alerts)| {
+            for (coordinator_id, display_dead_letter_count) in alerts {
+                tracing::warn!(%coordinator_id, display_dead_letter_count, "display projections moved to the dead-letter ring");
+            }
+            value
         })
     }
 

@@ -29,6 +29,7 @@ rust-version = "1.98"
 # The outbound HTTP transport uses rustls with the ring provider. Certificate roots come from
 # the operating system store only, so no bundled root set (and no MPL-2.0 or CDLA-licensed
 # root data) enters the dependency tree.
+ipnet = { version = "2.12", features = ["serde"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

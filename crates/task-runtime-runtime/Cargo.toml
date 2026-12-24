@@ -8,6 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ring.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-store = { path = "../task-runtime-store" }
 task-runtime-adapters = { path = "../task-runtime-adapters" }
@@ -26,6 +27,8 @@ thiserror = { workspace = true }
 time = { workspace = true }
 
 [dev-dependencies]
+# Check the local approval response against an actual encrypted proposal.
+task-runtime-daemon = { path = "../task-runtime-daemon" }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }

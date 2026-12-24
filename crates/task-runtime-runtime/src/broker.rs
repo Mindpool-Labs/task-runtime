@@ -243,11 +243,22 @@ impl Runtime {
         task_id: &Id,
         action_id: &Id,
     ) -> Result<ActionReceipt, RuntimeError> {
+        self.dispatch_bound(task_id, action_id, None).await
+    }
+    pub(crate) async fn dispatch_bound(
+        &self,
+        task_id: &Id,
+        action_id: &Id,
+        mut call: Option<&mut crate::mcp::Call>,
+    ) -> Result<ActionReceipt, RuntimeError> {
         self.refuse_while_restoring()?;
         let task = self.load_task(task_id)?;
         let (attempt, version) = self
             .read(|tx| tx.get_action_versioned(action_id))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the action is not stored"))?;
+        if (attempt.adapter_id == task_runtime_core::mcp::ADAPTER) != call.is_some() {
+            return Err(from_reason(ReasonCode::GrantMissing));
+        }
         if attempt.task_id != task.task_id {
             return Err(error(
                 ReasonCode::InputAmbiguous,
@@ -307,7 +318,12 @@ impl Runtime {
         }
 
         let marked = match self
-            .mark(&committed, committed_version, &recorded.reservation)
+            .mark(
+                &committed,
+                committed_version,
+                &recorded.reservation,
+                call.as_deref_mut(),
+            )
             .await
         {
             Ok(marked) => marked,
@@ -324,7 +340,7 @@ impl Runtime {
                 "the dispatch stopped after its marker, so the attempt may have been sent",
             ));
         }
-        self.send_and_record(&marked, &prepared).await
+        self.send_and_record(&marked, &prepared, call).await
     }
 
     /// Retries an action whose current attempt is known to have had no effect, and returns the
@@ -380,6 +396,9 @@ impl Runtime {
         }
         let now = self.time()?.instant;
         self.accepted_now(&task)?;
+        if old.adapter_id == task_runtime_core::mcp::ADAPTER {
+            return Err(from_reason(ReasonCode::GrantMissing));
+        }
         let original = self.load_grant(&old.grant_ref.id)?;
         let pinned = original.bounded_tree().then(|| self.channel_for(&original));
         let evaluation = self
@@ -565,7 +584,11 @@ impl Runtime {
         let grant = self
             .read(|tx| tx.get_grant(&attempt.grant_ref.id, attempt.grant_ref.version))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the grant is not stored"))?;
-        let reservation = reservation_request(&grant, &rule)?;
+        let reservation = reservation_request(
+            &grant,
+            &rule,
+            self.operation_units(&attempt.adapter_id, attempt.canonical_parameters.as_value())?,
+        )?;
         let adapter = self
             .inner
             .adapters
@@ -616,6 +639,15 @@ impl Runtime {
             .await
             .map_err(from_reason)?;
         check_trust_source(&acceptance, &trust)?;
+        if attempt.adapter_id == task_runtime_core::mcp::ADAPTER {
+            return Ok(Prepared {
+                adapter,
+                credential_ref: String::new(),
+                reservation,
+                approval,
+                now,
+            });
+        }
         let credential_ref = self
             .inner
             .config
@@ -717,12 +749,28 @@ impl Runtime {
         committed: &ActionIntent,
         committed_version: u64,
         reservation: &StoredReservation,
+        call: Option<&mut crate::mcp::Call>,
     ) -> Result<ActionIntent, RuntimeError> {
-        let snapshot = match self.final_check(committed).await {
+        let mut call = call;
+        let snapshot = match self.final_check(committed, call.as_deref_mut()).await {
             Ok(checked) => checked,
             Err(halt) => {
                 return Err(self.close_intent(committed, committed_version, reservation, halt))
             }
+        };
+        let _handoff = if let Some(c) = call {
+            let guard = self.handoff(&committed.task_id).lock_owned().await;
+            if c.retired() {
+                return Err(self.close_intent(
+                    committed,
+                    committed_version,
+                    reservation,
+                    from_reason(ReasonCode::GrantRevoked).into(),
+                ));
+            }
+            Some(guard)
+        } else {
+            None
         };
         let request = MarkerRequest {
             action_id: committed.action_id.clone(),
@@ -762,7 +810,11 @@ impl Runtime {
     ///
     /// The stored rows are read first and the external reads follow, so a withdrawal that commits
     /// in between is found by the transaction of the marker, which has the last word.
-    async fn final_check(&self, committed: &ActionIntent) -> Result<Checked, Halt> {
+    async fn final_check(
+        &self,
+        committed: &ActionIntent,
+        call: Option<&mut crate::mcp::Call>,
+    ) -> Result<Checked, Halt> {
         let task = self.load_task(&committed.task_id)?;
         let (digest, _) = self.current_binding(&task, committed).await?;
         if digest != committed.approval_binding_digest {
@@ -883,6 +935,9 @@ impl Runtime {
             monotonic_elapsed_seconds,
         )
         .map_err(from_reason)?;
+        if let Some(c) = call {
+            self.arm_mcp(committed, c)?;
+        }
         Ok(Checked {
             snapshot,
             acceptance_version: acceptance.acceptance_version,
@@ -895,8 +950,27 @@ impl Runtime {
         &self,
         marked: &ActionIntent,
         prepared: &Prepared,
+        call: Option<&mut crate::mcp::Call>,
     ) -> Result<ActionReceipt, RuntimeError> {
-        let answer = self.send(marked, prepared).await;
+        let answer = if let Some(c) = call {
+            match self.send_mcp(marked, c).await {
+                Ok(r) => Answer {
+                    response_digest: Some(r.digest),
+                    acknowledgement: AckState::Accepted,
+                    outcome: r.outcome,
+                    next_state: if r.outcome == OutcomeState::Succeeded {
+                        ActionState::Succeeded
+                    } else {
+                        ActionState::Failed
+                    },
+                    ..Answer::unknown()
+                },
+                Err(reason) if !c.sent => Answer::not_sent(reason),
+                Err(_) => Answer::unknown(),
+            }
+        } else {
+            self.send(marked, prepared).await
+        };
         match self.record_answer(marked, &answer) {
             Ok(receipt) => {
                 if answer.outcome != OutcomeState::Unknown
@@ -1036,7 +1110,7 @@ impl Runtime {
         } else {
             self.task_update(marked, now, ambiguous)?
         };
-        let receipt = ActionReceipt {
+        let mut receipt = ActionReceipt {
             lineage: self.read(|tx| tx.receipt_lineage(marked))?,
             schema_version: marked.schema_version,
             receipt_id: mint("rcpt").map_err(from_reason)?,
@@ -1072,6 +1146,7 @@ impl Runtime {
             durable_at: now,
             evidence_refs: Vec::new(),
         };
+        self.read(|tx| tx.attach_mcp(&mut receipt))?;
         let request = ReceiptRequest {
             receipt: receipt.clone(),
             next_state: answer.next_state,
@@ -1089,7 +1164,7 @@ impl Runtime {
     }
 
     /// Returns the settlement of a known outcome: every reserved unit, from the reported usage or
-    /// at zero, with one operation when the target reported no usage, and any unit that the usage
+    /// at zero, with the reserved operations when the target reported no usage, and any unit that the usage
     /// reports beyond the reservation.
     pub(crate) fn settlement_of(
         &self,
@@ -1107,7 +1182,7 @@ impl Runtime {
                 unit: entry.unit.clone(),
                 amount: match &reported {
                     Some(values) => amount_of(values, &entry.unit),
-                    None if entry.unit == crate::authority::ACTION_UNIT => 1,
+                    None if entry.unit == crate::authority::ACTION_UNIT => entry.amount,
                     None => 0,
                 },
             })

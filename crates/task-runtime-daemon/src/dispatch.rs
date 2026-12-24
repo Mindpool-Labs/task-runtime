@@ -130,6 +130,27 @@ pub async fn handle(
     call: Call,
 ) -> Result<Value, RuntimeError> {
     match call {
+        Call::McpOpen(x) => {
+            runtime
+                .mcp_open_for(principal, &x.grant_id, x.holder_uid)
+                .await
+        }
+        Call::McpList(x) => runtime.mcp_list(principal, &x.mcp_channel_handle),
+        Call::McpCancel(x) => {
+            runtime.mcp_cancel(principal, &x.mcp_channel_handle).await?;
+            Ok(json!({}))
+        }
+        Call::McpCall(x) => {
+            runtime
+                .mcp_call(
+                    principal,
+                    &x.mcp_channel_handle,
+                    &x.service,
+                    &x.tool,
+                    Some(&task_runtime_core::strict_json::to_vec(&x.arguments)),
+                )
+                .await
+        }
         Call::Health(_) => {
             runtime.peer(principal).await?;
             Ok(json!({"serving": true}))
@@ -259,12 +280,16 @@ pub async fn handle(
             let view = runtime
                 .get_approval_request(principal, &params.approval_id)
                 .await?;
-            Ok(json!({
+            let mut response = json!({
                 "approval_id": view.approval_id,
                 "nonce": view.nonce,
                 "core": to_json(&view.core)?,
                 "core_digest": view.core_digest.to_string(),
-            }))
+            });
+            if let Some(details) = view.mcp {
+                response.as_object_mut().unwrap().extend(details);
+            }
+            Ok(response)
         }
         Call::ApprovalApprove(params) => {
             let approval = runtime

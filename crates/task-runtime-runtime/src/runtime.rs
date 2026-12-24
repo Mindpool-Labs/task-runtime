@@ -83,6 +83,7 @@ type RunLocks = BTreeMap<(Id, u8), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// The shared state of one runtime.
 pub(crate) struct Inner {
+    pub(crate) gateway: crate::mcp::Gateway,
     pub(crate) store: Store,
     pub(crate) lineage_ready: tokio::sync::OnceCell<()>,
     pub(crate) handoffs: Mutex<RunLocks>,
@@ -182,6 +183,13 @@ impl Runtime {
                 "the lock guards another directory than the state directory",
             ));
         }
+        if let Some(adapter) = adapters.actions.get(task_runtime_core::mcp::ADAPTER) {
+            adapter
+                .mcp()
+                .ok_or_else(|| from_reason(ReasonCode::InputAmbiguous))?
+                .separate(&config.action_credential_refs)
+                .map_err(from_reason)?;
+        }
         for contract in &config.workflows {
             workflow_digest(contract).map_err(from_reason)?;
         }
@@ -225,6 +233,7 @@ impl Runtime {
             .map_err(from_store)?;
         Ok(Self {
             inner: Arc::new(Inner {
+                gateway: crate::mcp::Gateway::new()?,
                 recovery_required: std::sync::atomic::AtomicBool::new(recovering),
                 store,
                 adapters,
@@ -465,7 +474,9 @@ impl Runtime {
             .get(task_id)
             .is_some_and(|slot| Arc::ptr_eq(&slot.notify, notify))
         {
-            runs.remove(task_id);
+            if let Some(slot) = runs.remove(task_id) {
+                self.inner.gateway.end_run(task_id, slot.epoch)
+            }
         }
     }
 

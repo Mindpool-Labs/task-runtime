@@ -380,6 +380,42 @@ fn references_are_sound(loaded: &Loaded) -> Check {
     Ok(())
 }
 
+fn verify_mcp(
+    a: &task_runtime_core::records::action_intent::ActionIntent,
+    r: &task_runtime_core::records::action_receipt::ActionReceipt,
+) -> Check {
+    use task_runtime_core::{canonical, digest::Digest, mcp::McpCallEvidence};
+    let v = r
+        .bounded_result
+        .as_ref()
+        .ok_or("missing MCP evidence")?
+        .as_value();
+    let e: McpCallEvidence =
+        serde_json::from_value(v.clone()).map_err(|_| "invalid MCP evidence")?;
+    let hash = Digest::sha256(&canonical::bytes(v).map_err(|_| "invalid MCP evidence")?);
+    let b = &e.binding;
+    let p = a.canonical_parameters.as_value();
+    if e.version != "v1"
+        || e.attempt_id != a.attempt_id
+        || !r.evidence_refs.contains(&hash.to_string())
+        || b.task_id != a.task_id
+        || b.org_id != a.org_id
+        || b.run_epoch != a.run_epoch
+        || b.grant_id != a.grant_ref.id
+        || b.grant_digest != a.grant_ref.digest
+        || b.caller != a.subject
+        || b.normalized_target != a.normalized_target
+        || a.method != format!("mcp.{}.{}", b.destination_service, b.operation)
+        || p["service"] != b.destination_service
+        || p["tool"] != b.tool_name
+        || p["target"] != b.normalized_target
+        || p["args_sha256"] != b.args_sha256.to_string()
+        || p["binding_digest"] != b.digest().map_err(|_| "invalid MCP binding")?.to_string()
+    {
+        return Err("MCP receipt binding mismatch".into());
+    }
+    Ok(())
+}
 fn delegated_receipts(loaded: &Loaded, rows: &[Row]) -> Check {
     use task_runtime_core::records::grant::{verify_delegated_receipt, OfflineStatus};
     use task_runtime_store::KeyPart;
@@ -395,7 +431,7 @@ fn delegated_receipts(loaded: &Loaded, rows: &[Row]) -> Check {
                 policies.insert((&p.policy_id, p.policy_version), p.as_ref());
             }
             Parsed::Action(a) => {
-                actions.insert((&a.action_id, &a.attempt_id), &a.grant_ref);
+                actions.insert((&a.action_id, &a.attempt_id), a.as_ref());
             }
             _ => {}
         }
@@ -413,7 +449,11 @@ fn delegated_receipts(loaded: &Loaded, rows: &[Row]) -> Check {
         let Parsed::Receipt(receipt) = &record.parsed else {
             continue;
         };
-        let action = actions.get(&(&receipt.action_id, &receipt.attempt_id));
+        let attempt = actions.get(&(&receipt.action_id, &receipt.attempt_id));
+        if let Some(a) = attempt.filter(|a| a.adapter_id == task_runtime_core::mcp::ADAPTER) {
+            verify_mcp(a, receipt)?;
+        }
+        let action = attempt.map(|a| &a.grant_ref);
         let Some(meta) = &receipt.lineage else {
             if action
                 .and_then(|a| grants.get(&a.id))

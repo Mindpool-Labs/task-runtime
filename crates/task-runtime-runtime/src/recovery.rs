@@ -235,7 +235,7 @@ impl Runtime {
     fn record_unknown_outcome(&self, attempt: &ActionIntent) -> Result<(), RuntimeError> {
         let now = self.time()?.instant;
         let stored = self.read(|tx| tx.get_receipt_for(&attempt.action_id, &attempt.attempt_id))?;
-        let receipt = match stored {
+        let mut receipt = match stored {
             Some((mut receipt, _)) => {
                 receipt.reservation_disposition = ReservationDisposition::Unknown;
                 receipt.observed_at = receipt.observed_at.max(now);
@@ -272,6 +272,7 @@ impl Runtime {
                 evidence_refs: Vec::new(),
             },
         };
+        self.read(|tx| tx.attach_mcp(&mut receipt))?;
         let task = self.task_update(attempt, now, true)?;
         self.inner
             .store
@@ -495,6 +496,15 @@ impl Runtime {
         next.updated_at = now;
         match attempt.state {
             ActionState::Proposed | ActionState::ApprovalPending => {
+                if attempt.adapter_id == task_runtime_core::mcp::ADAPTER
+                    && task.state == TaskState::PausedApproval
+                {
+                    next.state = task_runtime_core::state::task_transition(
+                        task.state,
+                        &task_runtime_core::state::TaskEvent::ApprovalStored,
+                    )
+                    .map_err(from_reason)?;
+                }
                 let mut cancelled = attempt.clone();
                 cancelled.state =
                     action_transition(attempt.state, &ActionEvent::Cancel).map_err(from_reason)?;

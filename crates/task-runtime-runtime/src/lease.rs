@@ -231,6 +231,7 @@ impl Runtime {
                 Err(e) => {
                     reason = e.reason_code;
                     if matches!(reason, ReasonCode::GrantExpired | ReasonCode::GrantRevoked) {
+                        self.inner.gateway.revoke(root);
                         invalid.push(root);
                     }
                 }

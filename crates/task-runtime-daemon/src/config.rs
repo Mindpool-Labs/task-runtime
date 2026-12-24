@@ -113,6 +113,7 @@ fn default_bridge_line() -> usize {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DaemonFile {
+    mcp: Option<CatalogFile>,
     state_dir: PathBuf,
     socket_path: PathBuf,
     #[serde(default = "default_socket_mode")]
@@ -152,6 +153,15 @@ struct DaemonFile {
     tick_ms: u64,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogFile {
+    path: PathBuf,
+    public_key: String,
+    signature: String,
+    #[serde(default)]
+    dev: bool,
+}
 /// The paths of the file sources that the reference adapters read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourcePaths {
@@ -176,6 +186,7 @@ pub struct SourcePaths {
 /// The checked daemon configuration.
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
+    mcp: Option<CatalogFile>,
     /// The socket path of the local API.
     pub socket_path: PathBuf,
     /// The mode of the socket.
@@ -306,6 +317,10 @@ impl DaemonConfig {
             inference_message_overhead_units: file.inference_message_overhead_units,
         };
         Ok(Self {
+            mcp: file.mcp.map(|mut c| {
+                c.path = resolve(base, c.path);
+                c
+            }),
             socket_path,
             socket_mode: file.socket_mode,
             sources: SourcePaths {
@@ -372,7 +387,7 @@ impl DaemonConfig {
         let inference = OpenAiInference::new(self.adapters.inference_openai.clone(), None)
             .map_err(|reason| build(format!("the inference adapter is refused: {reason}")))?;
         let sources = &self.sources;
-        let adapters = Adapters {
+        let mut adapters = Adapters {
             identity: Arc::new(FileIdentitySource {
                 path: sources.role_map.clone(),
             }),
@@ -408,6 +423,20 @@ impl DaemonConfig {
                 merge as Arc<dyn TargetStatus>,
             )]),
         };
+        if let Some(c) = &self.mcp {
+            let bytes =
+                std::fs::read(&c.path).map_err(|_| build("cannot read MCP catalog".into()))?;
+            let catalog = task_runtime_adapters::reference::target_mcp::McpToolAction::signed(
+                &bytes,
+                &c.public_key,
+                &c.signature,
+                c.dev,
+            )
+            .map_err(|_| build("invalid MCP catalog".into()))?;
+            adapters
+                .actions
+                .insert(task_runtime_core::mcp::ADAPTER.into(), Arc::new(catalog));
+        }
         Runtime::new(store, adapters, self.runtime.clone(), lock)
             .map_err(|failure| build(failure.message))
     }
