@@ -21,6 +21,7 @@ pub mod local_authority;
 mod mcp;
 mod migrations;
 mod open;
+mod org_budget;
 mod profile_decisions;
 mod quarantine;
 mod records;

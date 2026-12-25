@@ -115,6 +115,9 @@ pub struct GrantCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityGrant {
+    /// Unit charged for operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_unit_id: Option<String>,
     /// The record schema version.
     pub schema_version: SchemaVersion,
     /// The grant identifier.
@@ -178,6 +181,7 @@ pub struct AuthorityGrant {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthorityGrantWire {
+    org_unit_id: Option<String>,
     schema_version: SchemaVersion,
     grant_id: Id,
     grant_version: u64,
@@ -224,6 +228,7 @@ impl<'de> Deserialize<'de> for AuthorityGrant {
             schema_version: wire.schema_version,
             grant_id: wire.grant_id,
             grant_version: wire.grant_version,
+            org_unit_id: wire.org_unit_id,
             org_id: wire.org_id,
             task_id: wire.task_id,
             issuer_subject: wire.issuer_subject,
@@ -262,6 +267,13 @@ impl AuthorityGrant {
         let object = value.as_object_mut().ok_or(ReasonCode::InputAmbiguous)?;
         object.remove("grant_digest");
         self.validate_shape()?;
+        if self
+            .org_unit_id
+            .as_deref()
+            .is_some_and(|u| !crate::org_policy::unit_id(u))
+        {
+            return Err(ReasonCode::OrgUnitUnknown);
+        }
         if let Some(Value::Object(path)) = object.get_mut("lineage") {
             path.remove("grant_chain_sha256");
         }
@@ -319,6 +331,7 @@ mod tests {
 
     fn grant() -> AuthorityGrant {
         let mut grant = AuthorityGrant {
+            org_unit_id: None,
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             grant_id: id("grant", '1'),
             grant_version: 1,

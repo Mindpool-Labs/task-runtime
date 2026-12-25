@@ -300,6 +300,10 @@ impl Runtime {
         }
         let recorded = match self.inner.store.record_intent(&intent) {
             Ok(outcome) => outcome,
+            // No intent was committed. Further votes must name this exact attempt.
+            Err(StoreError::Reason(ReasonCode::OrgThresholdUnsatisfied)) => {
+                return Err(from_reason(ReasonCode::OrgThresholdUnsatisfied))
+            }
             Err(failure) => {
                 return Err(self.close_ready(&attempt, version, Halt::from_store(failure)))
             }
@@ -483,6 +487,9 @@ impl Runtime {
         self.immediate(|tx| {
             insert_policy_if_absent(tx, &evaluation.policy, RUNTIME_ACTOR, now)?;
             tx.insert_action(&next)?;
+            if let Some(binding) = &evaluation.not_required {
+                tx.pin_org_binding(&next, binding)?;
+            }
             chain(
                 tx,
                 "action.retry-proposed",

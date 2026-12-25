@@ -214,7 +214,14 @@ fn read_input(path: &Path, what: &str) -> Result<(Vec<u8>, String), Hard> {
 /// The members of a JSON input and its schema version, read before any typed parse.
 fn read_json_input(path: &Path, what: &str) -> Result<(serde_json::Value, String), Hard> {
     let (bytes, digest) = read_input(path, what)?;
-    let value = parse_strict(&bytes, what)?;
+    parse_json_input(&bytes, digest, what)
+}
+fn parse_json_input(
+    bytes: &[u8],
+    digest: String,
+    what: &str,
+) -> Result<(serde_json::Value, String), Hard> {
+    let value = parse_strict(bytes, what)?;
     let version = value
         .get("schema_version")
         .and_then(serde_json::Value::as_str)
@@ -237,7 +244,20 @@ pub fn load_policy(path: &Path) -> Result<Input<Policy>, Hard> {
 
 /// Reads the status history file.
 pub fn load_history(path: &Path) -> Result<Input<History>, Hard> {
-    let (value, digest) = read_json_input(path, "the status history")?;
+    load_history_limited(path, false)
+}
+pub fn load_history_limited(path: &Path, export: bool) -> Result<Input<History>, Hard> {
+    let (value, digest) = if export {
+        let bytes = read_bounded(path, super::bundle::RECORD_LIMIT)?;
+        super::bundle::check_depth(&bytes)?;
+        parse_json_input(
+            &bytes,
+            Digest::sha256(&bytes).to_string(),
+            "the status history",
+        )?
+    } else {
+        read_json_input(path, "the status history")?
+    };
     let file: HistoryFile = serde_json::from_value(value)
         .map_err(|failure| Hard::Input(format!("the status history does not parse: {failure}")))?;
     let _ = file.schema_version;
@@ -285,7 +305,7 @@ pub fn load_history(path: &Path) -> Result<Input<History>, Hard> {
 
 /// The public keys that the verifier trusts, by identifier.
 #[derive(Debug)]
-pub struct KeyStore(BTreeMap<String, String>);
+pub struct KeyStore(pub(super) BTreeMap<String, String>);
 
 impl KeyStore {
     /// The text of the public key for an identifier.

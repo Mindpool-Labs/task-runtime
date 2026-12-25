@@ -130,6 +130,11 @@ pub async fn handle(
     call: Call,
 ) -> Result<Value, RuntimeError> {
     match call {
+        Call::OrgApply(x) => runtime.org_apply(principal, x).await,
+        Call::OrgShow(x) => runtime.org_inspect(principal, x, false).await,
+        Call::OrgSnapshot(x) => runtime.org_inspect(principal, x, true).await,
+        Call::OrgClear(x) => runtime.org_clear(principal, x).await,
+        Call::OrgApprove(x) => runtime.org_approve(principal, x).await,
         Call::McpOpen(x) => {
             runtime
                 .mcp_open_for(principal, &x.grant_id, x.holder_uid)
@@ -224,6 +229,7 @@ pub async fn handle(
         Call::TaskGrant(params) => {
             let task_id = params.task_id.clone();
             let request = GrantRequest {
+                org_unit_id: params.org_unit_id,
                 grant_id: params.grant_id,
                 grant_version: params.grant_version,
                 org_id: params.org_id,

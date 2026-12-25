@@ -192,6 +192,7 @@ pub fn policy() -> PolicyRecord {
 pub fn grant() -> AuthorityGrant {
     let policy = policy();
     let mut grant = AuthorityGrant {
+        org_unit_id: None,
         schema_version: SchemaVersion::parse("1.0").unwrap(),
         grant_id: id("grant_00000000000000000000000000000001"),
         grant_version: 1,

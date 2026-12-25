@@ -1212,3 +1212,88 @@ async fn an_action_that_waits_for_approval_is_refused_and_not_closed() {
     );
     assert_eq!(f.kinds_since(before), Vec::new());
 }
+
+#[tokio::test]
+async fn missing_organization_votes_keep_the_exact_attempt_open() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use task_runtime_core::{local_api::OrgVote, org_policy::*};
+    use task_runtime_store::{OpenOptions, Store};
+    const UNIT: &str = "ou_00000000000000000000000000000001";
+    let f = world(
+        42,
+        Setup::default(),
+        Some(not_required),
+        Some(|g| g.org_unit_id = Some(UNIT.into())),
+    )
+    .await;
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let config = OrgConfig {
+        org_id: id(ORG),
+        min_policy_revision: 1,
+        trust_roots: vec![OrgTrustRoot {
+            key_id: "local".into(),
+            purpose: "org_policy".into(),
+            public_key_hex: hex::encode(key.verifying_key().to_bytes()),
+        }],
+    };
+    let writer = Store::open(
+        &f.h.dir.path().join("store.db"),
+        OpenOptions {
+            busy_timeout_ms: 2000,
+            new_epoch: f.h.admin.database_epoch().clone(),
+        },
+    )
+    .unwrap()
+    .with_org_config(vec![config])
+    .unwrap();
+    let raw=json!({
+    "org_id":ORG,"schema_version":"1.0","policy_revision":1,
+    "effective_at_unix":1,"expires_at_unix":2000000000,
+    "org_units":[{"org_unit_id":UNIT,"status":"active","parent_unit_id":null}],
+    "role_bindings":[
+      {"org_unit_id":UNIT,"person_subject":"local:operator-1","org_role":"unit_owner"},
+      {"org_unit_id":UNIT,"person_subject":"local:operator-4","org_role":"risk_officer"}
+    ],
+    "budget_envelopes":[{"org_unit_id":UNIT,"period_id":"2026-10","unit":"operations","hard_cap":2}],
+    "threshold_rules":[{"org_unit_id":UNIT,"threshold_id":"tr_00000000000000000000000000000001",
+      "action_class":"merge","unit":"operations","min_amount":1,"required_approvals":1,
+      "required_roles":["risk_officer"],"allow_ancestor_approval":false}]
+ }).to_string();
+    let (_, digest) = OrgPolicyBundle::parse(raw.as_bytes()).unwrap();
+    let sig = OrgSignature {
+        key_id: "local".into(),
+        signature_hex: hex::encode(
+            key.sign(format!("{DOMAIN}\n{digest}").as_bytes())
+                .to_bytes(),
+        ),
+    };
+    writer
+        .immediate(|tx| tx.apply_org_policy(&id(ORG), raw.as_bytes(), &sig, at(NOW)))
+        .unwrap();
+    let a = ready_attempt(&f.h, 42, 42).await;
+    assert_eq!(
+        f.dispatch(&a).await.unwrap_err().reason_code,
+        ReasonCode::OrgThresholdUnsatisfied
+    );
+    assert_eq!(f.h.target.sent(), 0);
+    assert_eq!(f.h.attempt(&a.action_id).state, ActionState::Ready);
+    assert!(f.reservation(&a).is_none());
+    let binding =
+        f.h.runtime
+            .rebuild_binding(&a.task_id, &a.action_id)
+            .await
+            .unwrap();
+    f.h.runtime
+        .org_approve(
+            &principal(APPROVER),
+            OrgVote {
+                action_id: a.action_id.clone(),
+                attempt_id: a.attempt_id.clone(),
+                binding_core_digest: binding.core().digest().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    f.dispatch(&a).await.unwrap();
+    assert_eq!(f.h.target.sent(), 1);
+}

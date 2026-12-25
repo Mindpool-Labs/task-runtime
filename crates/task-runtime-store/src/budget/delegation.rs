@@ -249,6 +249,7 @@ impl Tx<'_> {
             return self.current_grant(&parse_id(&id)?)?.ok_or_else(ambiguous);
         }
         parent.check_child(child, policy, now)?;
+        self.check_org_grant(child, now)?;
         let Delegation::Bounded {
             max_direct_children,
             max_tree_grants,

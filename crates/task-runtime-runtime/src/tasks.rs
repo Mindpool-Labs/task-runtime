@@ -113,6 +113,9 @@ pub struct CreateTaskRequest {
 /// A request to issue an authority grant to a task.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct GrantRequest {
+    /// Unit charged for operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_unit_id: Option<String>,
     /// The grant identifier.
     pub grant_id: Id,
     /// The grant version.
@@ -473,6 +476,12 @@ impl Runtime {
         let _guard = self.handoff(task_id).lock_owned().await;
         self.reconcile_revocations().await?;
         let previous = self.read(|tx| tx.current_grant(&request.grant_id))?;
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.org_unit_id.is_some() && old.org_unit_id != request.org_unit_id)
+        {
+            return Err(from_reason(ReasonCode::OrgUnitUnknown));
+        }
         let replace = previous
             .as_ref()
             .filter(|old| old.bounded_tree() || request.delegation != Delegation::None);
@@ -505,6 +514,7 @@ impl Runtime {
         };
         let acceptance = acceptance_ref(&grant_id, request.grant_version, &person, now)?;
         let mut grant = AuthorityGrant {
+            org_unit_id: request.org_unit_id.clone(),
             schema_version: SchemaVersion {
                 major: if request.delegation == Delegation::None {
                     1
@@ -570,6 +580,7 @@ impl Runtime {
             if let Some((coordinator, request)) = origin {
                 tx.bind_root_import(coordinator, request, &grant)?;
             }
+            tx.check_org_grant(&grant, now)?;
             tx.insert_grant(&grant)?;
             chain(
                 tx,

@@ -33,7 +33,12 @@ pub const MAX_FRAME_BYTES: usize = MAX_LOCAL_IPC_FRAME_BYTES;
 pub const MAX_REQUEST_ID_BYTES: usize = 64;
 
 /// The name of every method, in the order of [`Call`].
-pub const METHODS: [&str; 37] = [
+pub const METHODS: [&str; 42] = [
+    "org_policy.apply",
+    "org_policy.show",
+    "org_policy.clear_restore_fence",
+    "org_budget.snapshot",
+    "org_action.approve",
     "mcp.open",
     "mcp.list",
     "mcp.call",
@@ -289,6 +294,9 @@ pub struct TaskCreateParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskGrantParams {
+    /// Unit charged for operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_unit_id: Option<String>,
     /// The grant identifier.
     pub grant_id: Id,
     /// The grant version.
@@ -491,10 +499,67 @@ pub struct McpCall {
     #[serde(default = "empty_object")]
     pub arguments: Value,
 }
+/// A local organization operation. The authenticated peer supplies the person identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgApply {
+    /// Original UTF-8 JSON, including all whitespace.
+    pub bundle_json: String,
+    /// Detached signature.
+    pub signature: crate::org_policy::OrgSignature,
+}
+/// Organization selection for local inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgQuery {
+    /// Optional for peers with one organization.
+    pub org_id: Option<Id>,
+    /// Unit filter.
+    pub unit: Option<String>,
+    /// UTC month filter.
+    pub period: Option<String>,
+}
+/// Restore clearance for a specific database and revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgClear {
+    /// Organization scope.
+    pub org_id: Id,
+    /// Expected database epoch.
+    pub database_epoch: Id,
+    /// Expected new revision.
+    pub policy_revision: u64,
+}
+/// An additional decision on a specific action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgVote {
+    /// Action identifier.
+    pub action_id: Id,
+    /// Exact attempt.
+    pub attempt_id: Id,
+    /// Digest reviewed by this person.
+    pub binding_core_digest: crate::digest::Digest,
+}
 /// One call: a method with its parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Call {
+    /// Install a signed policy.
+    #[serde(rename = "org_policy.apply")]
+    OrgApply(OrgApply),
+    /// Read the current policy.
+    #[serde(rename = "org_policy.show")]
+    OrgShow(OrgQuery),
+    /// Inspect monthly limits.
+    #[serde(rename = "org_budget.snapshot")]
+    OrgSnapshot(OrgQuery),
+    /// Release a restore fence.
+    #[serde(rename = "org_policy.clear_restore_fence")]
+    OrgClear(OrgClear),
+    /// Approve an exact attempt.
+    #[serde(rename = "org_action.approve")]
+    OrgApprove(OrgVote),
     /// Open a new generation.
     #[serde(rename = "mcp.open")]
     McpOpen(McpOpen),

@@ -40,6 +40,8 @@ pub type Connect<'a> = &'a dyn Fn(&Path) -> io::Result<UnixStream>;
 
 /// What one subcommand does.
 enum Plan {
+    Export(crate::args::ExportArgs, Option<String>),
+    Disclosure(PathBuf, PathBuf, Option<Anchor>),
     /// Sends one call to the daemon.
     Call(&'static str, Value),
     /// Verifies a bundle offline.
@@ -105,6 +107,27 @@ fn trigger_name(kind: TriggerKind) -> &'static str {
 fn plan(command: Command) -> Result<Plan, Usage> {
     use Plan::Call;
     Ok(match command {
+        Command::OrgPolicy(crate::args::OrgPolicyCommand::Apply { file, sig }) => {
+            let raw = read_text(&file)?;
+            if raw.len() > task_runtime_core::org_policy::MAX_BYTES {
+                return Err(Usage("policy exceeds 65536 bytes".into()));
+            }
+            Call(
+                "org_policy.apply",
+                json!({"bundle_json":raw,"signature":read_json(&sig)?}),
+            )
+        }
+        Command::OrgPolicy(crate::args::OrgPolicyCommand::Show { org_id }) => {
+            Call("org_policy.show", json!({"org_id":org_id}))
+        }
+        Command::OrgBudget(crate::args::OrgBudgetCommand::Status {
+            org_id,
+            unit,
+            period,
+        }) => Call(
+            "org_budget.snapshot",
+            json!({"org_id":org_id,"unit":unit,"period":period}),
+        ),
         Command::Health => Call("health", json!({})),
         Command::Status => Call("status", json!({})),
         Command::Recover => Call("recover", json!({})),
@@ -266,6 +289,23 @@ fn plan(command: Command) -> Result<Plan, Usage> {
                 json!({"task_id": task_id, "name": name, "sign_with": sign_with}),
             ),
             EvidenceCommand::Verify(args) => Plan::Verify(args),
+            EvidenceCommand::ExportCounterparty { source, sign_with } => {
+                Plan::Export(source, Some(sign_with))
+            }
+            EvidenceCommand::ExportOcsf(source) => Plan::Export(source, None),
+            EvidenceCommand::VerifyCounterparty {
+                disclosure,
+                trust,
+                expected_head,
+            } => Plan::Disclosure(
+                disclosure,
+                trust,
+                expected_head
+                    .as_deref()
+                    .map(Anchor::parse)
+                    .transpose()
+                    .map_err(Usage)?,
+            ),
         },
         Command::Backup(BackupArgs { dest, verify }) => {
             let dest = absolute(dest)?;
@@ -488,6 +528,22 @@ pub fn run(cli: Cli, connect: Connect<'_>, out: &mut dyn Write, err: &mut dyn Wr
     };
     let (method, params) = match plan {
         Plan::Call(method, params) => (method, params),
+        Plan::Disclosure(path, trust, head) => {
+            let report = task_runtime_conformance::verifier::counterparty::verify_counterparty(
+                &path,
+                &trust,
+                head.as_ref(),
+            );
+            print_value(out, cli.json, &json!(report));
+            return report.exit_status();
+        }
+        Plan::Export(args, key) => {
+            if let Err(text) = run_export(args, key) {
+                let _ = writeln!(err, "task-runtime: {text}");
+                return EXIT_USAGE;
+            }
+            return EXIT_OK;
+        }
         Plan::Verify(args) => return run_verify(args, cli.json, out, err),
         Plan::BackupVerify(dir) => {
             let checked = task_runtime_runtime::backup::verify_backup(&dir);
@@ -536,5 +592,43 @@ pub fn run(cli: Cli, connect: Connect<'_>, out: &mut dyn Write, err: &mut dyn Wr
             );
             EXIT_UNREACHABLE
         }
+    }
+}
+
+fn run_export(args: crate::args::ExportArgs, key: Option<String>) -> Result<(), &'static str> {
+    use time::{
+        format_description::well_known::Rfc3339, macros::format_description, OffsetDateTime,
+        UtcOffset,
+    };
+    let utc = OffsetDateTime::parse(&args.at, &Rfc3339)
+        .map_err(|_| "invalid --at")?
+        .checked_to_offset(UtcOffset::UTC)
+        .ok_or("invalid --at")?;
+    let text = utc
+        .format(format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]+00:00"
+        ))
+        .map_err(|_| "invalid --at")?;
+    let at = Instant::parse(&text).map_err(|_| "invalid --at")?;
+    if let Some(id) = key {
+        let seed = std::env::var_os("TASK_RUNTIME_DISCLOSURE_KEY_FILE")
+            .ok_or("set TASK_RUNTIME_DISCLOSURE_KEY_FILE to the local hex seed file")?;
+        task_runtime_conformance::verifier::counterparty::export_counterparty(
+            &args.bundle,
+            &args.trust,
+            &args.history,
+            at,
+            &id,
+            Path::new(&seed),
+            &args.out,
+        )
+    } else {
+        task_runtime_conformance::ocsf::export_ocsf(
+            &args.bundle,
+            &args.trust,
+            &args.history,
+            at,
+            &args.out,
+        )
     }
 }

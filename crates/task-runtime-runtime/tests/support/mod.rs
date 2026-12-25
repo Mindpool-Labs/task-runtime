@@ -156,6 +156,7 @@ pub fn inference_grant_request(
     task_runtime_runtime::tasks::GrantRequest {
         grant_id: id(&format!("grt_{:032x}", 0x200 + grant_seq)),
         grant_version: 1,
+        org_unit_id: None,
         org_id: id(ORG),
         task_id: task_id(n),
         subject: "local:operator-1".to_owned(),
@@ -186,6 +187,7 @@ pub fn grant_request(n: u32, grant_seq: u32) -> task_runtime_runtime::tasks::Gra
     task_runtime_runtime::tasks::GrantRequest {
         grant_id: id(&format!("grt_{:032x}", 0x100 + grant_seq)),
         grant_version: 1,
+        org_unit_id: None,
         org_id: id(ORG),
         task_id: task_id(n),
         subject: "local:operator-1".to_owned(),

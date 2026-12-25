@@ -259,3 +259,86 @@ async fn a_task_runs_through_the_command_line_to_a_verified_bundle() {
     assert_eq!(withdrawn["decision"], json!("withdrawn"));
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_policy_round_trip_preserves_the_payload_and_filters_the_ledger() {
+    use task_runtime_core::org_policy::{OrgConfig, OrgTrustRoot};
+    let config = OrgConfig {
+        org_id: id(ORG),
+        min_policy_revision: 1,
+        trust_roots: vec![OrgTrustRoot {
+            purpose: "org_policy".into(),
+            key_id: "test".into(),
+            public_key_hex: "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+                .into(),
+        }],
+    };
+    let mut daemon =
+        Daemon::start_configured(task_runtime_daemon::server::ServeOptions::new, vec![config])
+            .await;
+    let file = daemon.root.join("bundle.json");
+    let sig = daemon.root.join("sig.json");
+    // Independent Ed25519 test vector. File whitespace is outside the digest.
+    std::fs::write(
+        &file,
+        r#"{
+  "schema_version": "1.0",
+  "org_id": "org_00000000000000000000000000000001",
+  "policy_revision": 1,
+  "effective_at_unix": 1,
+  "expires_at_unix": 2000000000,
+  "org_units": [
+    {
+      "org_unit_id": "ou_11111111111111111111111111111111",
+      "parent_unit_id": null,
+      "status": "active"
+    }
+  ],
+  "role_bindings": [],
+  "budget_envelopes": [
+    {
+      "org_unit_id": "ou_11111111111111111111111111111111",
+      "period_id": "2026-10",
+      "unit": "operations",
+      "hard_cap": 27
+    }
+  ],
+  "threshold_rules": []
+}"#,
+    )
+    .unwrap();
+    std::fs::write(&sig,r#"{"key_id":"test","signature_hex":"5c001ad2e8430e1f6fa46cc70b94f292e6540ef0d1b7d9eef0be87c5b172e68b450432cdce7e4fa91889cdd811dcf14949e4da0df1c47e5785487ce6e781de0e"}"#).unwrap();
+    let applied = ok(
+        &daemon,
+        &[
+            "org-policy",
+            "apply",
+            "--file",
+            file.to_str().unwrap(),
+            "--sig",
+            sig.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(
+        applied["bundle_sha256"],
+        "sha-256:857c3e97f05178a3fb825c08a861f938120454562d41226f152ae72f3152345b"
+    );
+    assert_eq!(ok(&daemon, &["org-policy", "show"]).await, applied);
+    let status = ok(
+        &daemon,
+        &[
+            "org-budget",
+            "status",
+            "--unit",
+            "ou_11111111111111111111111111111111",
+            "--period",
+            "2026-10",
+        ],
+    )
+    .await;
+    assert_eq!(status["ledgers"][0]["available"], 27);
+    let empty = ok(&daemon, &["org-budget", "status", "--period", "2026-11"]).await;
+    assert_eq!(empty["ledgers"], json!([]));
+    daemon.shutdown().await;
+}

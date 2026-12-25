@@ -161,6 +161,10 @@ pub enum ObjectKind {
     Quarantines,
     /// A restore epoch.
     RestoreEpochs,
+    /// A signed organization policy revision.
+    OrgPolicyRevisions,
+    /// An organization's restore fence.
+    OrgRestoreFence,
     /// A database metadata row.
     Meta,
     /// A refused acceptance decision, which has no row.
@@ -314,6 +318,13 @@ impl ObjectKind {
                 Self::RestoreEpochs => {
                     ("restore_epochs", &[("restore_epoch", Text)], Zero, Columns)
                 }
+                Self::OrgPolicyRevisions => (
+                    "org_policy_revisions",
+                    &[("org_id", Text), ("policy_revision", Integer)],
+                    Zero,
+                    Columns,
+                ),
+                Self::OrgRestoreFence => ("org_restore_fence", &[("org_id", Text)], Zero, Columns),
                 Self::Meta => ("meta", &[("key", Text)], Zero, Columns),
                 Self::RejectedAcceptance => (
                     "rejected_acceptance",
@@ -480,13 +491,22 @@ struct RawEntry {
     reason: Option<String>,
     at: Instant,
     #[serde(deserialize_with = "present")]
-    details: Option<BoundedValue>,
+    details: Option<Value>,
 }
 
 impl TryFrom<RawEntry> for EvidenceEntry {
     type Error = ReasonCode;
 
     fn try_from(raw: RawEntry) -> Result<Self, Self::Error> {
+        let details = raw
+            .details
+            .map(|value| match raw.kind.as_str() {
+                "action.intent-recorded" | "action.dispatch-marked" => {
+                    BoundedValue::action_details(value)
+                }
+                _ => BoundedValue::new(value),
+            })
+            .transpose()?;
         let entry = Self {
             kind: raw.kind,
             object: raw.object,
@@ -495,7 +515,7 @@ impl TryFrom<RawEntry> for EvidenceEntry {
             actor: raw.actor,
             reason: raw.reason,
             at: raw.at,
-            details: raw.details,
+            details,
         };
         entry.check()?;
         Ok(entry)
@@ -505,7 +525,10 @@ impl TryFrom<RawEntry> for EvidenceEntry {
 impl EvidenceEntry {
     fn check(&self) -> Result<(), ReasonCode> {
         let kind = self.kind.as_bytes();
-        let kind_ok = !kind.is_empty()
+        let kind_ok = matches!(
+            self.kind.as_str(),
+            "org_policy_applied" | "org_restore_fence_cleared"
+        ) || !kind.is_empty()
             && kind.len() <= 64
             && kind[0].is_ascii_lowercase()
             && kind[1..].iter().all(|byte| {
@@ -773,7 +796,8 @@ impl Tx<'_> {
                 "seq" => {}
                 // Keep legacy reservation evidence stable across the schema upgrade.
                 "owner_kind" if spec.table == "reservations" => {}
-                "child_grant_id" if matches!(value, ValueRef::Null) => {}
+                "child_grant_id" | "org_unit_id" | "org_period_id" | "org_charged_path_json"
+                    if matches!(value, ValueRef::Null) => {}
                 "row_version" => match value {
                     ValueRef::Integer(number) => version = to_u64(number)?,
                     _ => return Err(ambiguous()),

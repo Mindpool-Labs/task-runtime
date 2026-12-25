@@ -66,6 +66,7 @@ fn commit_error(error: rusqlite::Error) -> StoreError {
 pub struct Store {
     connection: Mutex<Connection>,
     database_epoch: Id,
+    pub(crate) org_config: Vec<task_runtime_core::org_policy::OrgConfig>,
     #[cfg(feature = "fault-injection")]
     pub(crate) fault: Mutex<Option<crate::FaultPoint>>,
 }
@@ -101,6 +102,7 @@ pub(crate) struct Touched {
 #[derive(Debug)]
 pub struct Tx<'a> {
     pub(crate) connection: &'a Connection,
+    pub(crate) org_config: &'a [task_runtime_core::org_policy::OrgConfig],
     pub(crate) touched: Touched,
     #[cfg(feature = "fault-injection")]
     pub(crate) fault: Option<crate::FaultPoint>,
@@ -126,6 +128,7 @@ impl Store {
         Self {
             connection: Mutex::new(connection),
             database_epoch,
+            org_config: Vec::new(),
             #[cfg(feature = "fault-injection")]
             fault: Mutex::new(None),
         }
@@ -199,6 +202,7 @@ impl Store {
         let transaction = locked.connection.transaction_with_behavior(behavior)?;
         let result = f(&mut Tx {
             connection: &transaction,
+            org_config: &self.org_config,
             touched: Touched::default(),
             #[cfg(feature = "fault-injection")]
             fault: *self.fault.lock().unwrap_or_else(PoisonError::into_inner),

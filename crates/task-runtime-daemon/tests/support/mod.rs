@@ -270,6 +270,13 @@ impl Daemon {
 
     /// Builds the runtime and serves it with the limits that `options` gives.
     pub async fn start_with(options: impl FnOnce(PathBuf) -> ServeOptions) -> Daemon {
+        Self::start_configured(options, Vec::new()).await
+    }
+
+    pub async fn start_configured(
+        options: impl FnOnce(PathBuf) -> ServeOptions,
+        org_config: Vec<task_runtime_core::org_policy::OrgConfig>,
+    ) -> Daemon {
         let dir = tempfile::tempdir().expect("a temporary directory");
         // The runtime compares the canonical state directory with the one that its lock guards.
         let root = fs::canonicalize(dir.path()).expect("the root is canonical");
@@ -318,7 +325,9 @@ impl Daemon {
                 new_epoch: id("db_00000000000000000000000000000001"),
             },
         )
-        .expect("the store opens");
+        .expect("the store opens")
+        .with_org_config(org_config)
+        .unwrap();
         let target =
             Arc::new(FakeTarget::new(merge_config(), Script::Accept).expect("the target builds"));
         let adapters = Adapters {

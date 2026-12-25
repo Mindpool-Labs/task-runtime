@@ -184,10 +184,11 @@ impl Runtime {
         if rebuilt.core.digest().map_err(from_reason)? != attempt.approval_binding_digest {
             return Err(from_reason(ReasonCode::ApprovalDigestMismatch));
         }
+        let person = self.person_of(principal, &request).await?;
         let approval = self.decided_approval(
             &request,
             principal.uid,
-            self.person_of(principal, &request).await?,
+            person.clone(),
             rebuilt.core,
             ApprovalState::Approved,
             now,
@@ -211,6 +212,9 @@ impl Runtime {
         })?;
         let actor = principal_actor(principal);
         self.immediate(|tx| {
+            if tx.org_governed(&attempt.org_id)? {
+                tx.count_org_approval(&attempt, &person, now)?;
+            }
             write_decision(
                 tx,
                 &approval,

@@ -113,6 +113,8 @@ fn default_bridge_line() -> usize {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DaemonFile {
+    #[serde(default)]
+    org_policy: Vec<task_runtime_core::org_policy::OrgConfig>,
     mcp: Option<CatalogFile>,
     state_dir: PathBuf,
     socket_path: PathBuf,
@@ -186,6 +188,7 @@ pub struct SourcePaths {
 /// The checked daemon configuration.
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
+    org_policy: Vec<task_runtime_core::org_policy::OrgConfig>,
     mcp: Option<CatalogFile>,
     /// The socket path of the local API.
     pub socket_path: PathBuf,
@@ -317,6 +320,7 @@ impl DaemonConfig {
             inference_message_overhead_units: file.inference_message_overhead_units,
         };
         Ok(Self {
+            org_policy: file.org_policy,
             mcp: file.mcp.map(|mut c| {
                 c.path = resolve(base, c.path);
                 c
@@ -365,6 +369,7 @@ impl DaemonConfig {
                 new_epoch: mint("db").map_err(|reason| build(reason.to_string()))?,
             },
         )
+        .and_then(|store| store.with_org_config(self.org_policy.clone()))
         .map_err(|failure| build(format!("the database does not open: {failure:?}")))?;
         let clock: Arc<dyn TrustedTime> = Arc::new(
             SystemTrustedTime::new(self.max_clock_skew_ms)

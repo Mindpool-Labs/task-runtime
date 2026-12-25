@@ -273,6 +273,7 @@ impl AuthorityGrant {
             || self.acceptance_ref != c.acceptance_ref
             || self.revocation_version != c.revocation_version
             || self.revocation_source != c.revocation_source
+            || self.org_unit_id != c.org_unit_id
             || self.subject != c.issuer_subject
             || self.subject == c.subject
             || now < self.not_before

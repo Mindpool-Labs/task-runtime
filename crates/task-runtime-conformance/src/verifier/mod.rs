@@ -12,8 +12,9 @@
 //! | 5 | an input cannot be read, or is malformed or unsafe |
 //! | 6 | a dispatch was not authorized at the time of its marker |
 
-mod bundle;
-mod chain;
+pub(crate) mod bundle;
+pub(crate) mod chain;
+pub mod counterparty;
 mod dispatch;
 mod governance;
 pub mod report;
@@ -150,7 +151,17 @@ fn keep<T>(
 /// Verifies the bundle in `bundle`. It never panics and never returns an error: every failure is
 /// a report with an exit status.
 pub fn verify(bundle: &Path, inputs: &VerifierInputs) -> VerifierReport {
-    let mut hards: Vec<Hard> = Vec::new();
+    let mut hards = Vec::new();
+    let loaded = bundle::load(bundle, &mut hards);
+    evaluate(&loaded, inputs, hards, None).0
+}
+
+fn evaluate(
+    loaded: &bundle::Loaded,
+    inputs: &VerifierInputs,
+    mut hards: Vec<Hard>,
+    pinned: Option<trust::KeyStore>,
+) -> (VerifierReport, Vec<chain::Row>) {
     let mut external = ExternalInputs {
         trust_store_digest: None,
         status_history_digest: None,
@@ -159,7 +170,7 @@ pub fn verify(bundle: &Path, inputs: &VerifierInputs) -> VerifierReport {
         anchor: inputs.expected_head.as_ref().map(Anchor::text),
     };
 
-    let policy: Policy = match &inputs.verifier_policy {
+    let mut policy: Policy = match &inputs.verifier_policy {
         Some(path) => keep(
             trust::load_policy(path),
             &mut external.verifier_policy_digest,
@@ -170,20 +181,25 @@ pub fn verify(bundle: &Path, inputs: &VerifierInputs) -> VerifierReport {
     };
     let history = inputs.status_history.as_ref().and_then(|path| {
         keep(
-            trust::load_history(path),
+            if pinned.is_some() {
+                trust::load_history_limited(path, true)
+            } else {
+                trust::load_history(path)
+            },
             &mut external.status_history_digest,
             &mut hards,
         )
     });
-    let keys = inputs.trust_store.as_ref().and_then(|path| {
-        keep(
-            trust::load_keys(path),
-            &mut external.trust_store_digest,
-            &mut hards,
-        )
+    policy.require_signature |= pinned.is_some();
+    let keys = pinned.or_else(|| {
+        inputs.trust_store.as_ref().and_then(|path| {
+            keep(
+                trust::load_keys(path),
+                &mut external.trust_store_digest,
+                &mut hards,
+            )
+        })
     });
-
-    let loaded = bundle::load(bundle, &mut hards);
     let ids = loaded
         .manifest
         .as_ref()
@@ -200,16 +216,16 @@ pub fn verify(bundle: &Path, inputs: &VerifierInputs) -> VerifierReport {
         .map(|bytes| chain::parse_rows(bytes, &mut hards))
         .unwrap_or_default();
     let Some(manifest) = loaded.manifest.as_ref().filter(|_| hards.is_empty()) else {
-        return stopped(&hards, inputs, external, ids);
+        return (stopped(&hards, inputs, external, ids), rows);
     };
 
     let reports =
-        dispatch::Evidence::new(&loaded, history.as_ref()).reports(&rows, inputs.evaluation_time);
+        dispatch::Evidence::new(loaded, history.as_ref()).reports(&rows, inputs.evaluation_time);
     let (dispatches, dispatch_failure) = match reports {
         Ok(reports) => (reports, None),
         Err(dispatch::DispatchFailure::Chain(text)) => (Vec::new(), Some(text)),
         Err(dispatch::DispatchFailure::Hard(hard)) => {
-            return stopped(&[hard], inputs, external, ids);
+            return (stopped(&[hard], inputs, external, ids), rows);
         }
     };
 
@@ -218,7 +234,7 @@ pub fn verify(bundle: &Path, inputs: &VerifierInputs) -> VerifierReport {
     } else {
         Axis::invalid(None, loaded.mismatches.join("; "))
     };
-    let mut chain_axis = chain::check(&loaded, &rows);
+    let mut chain_axis = chain::check(loaded, &rows);
     if let (AxisResult::Valid, Some(text)) = (chain_axis.result, dispatch_failure) {
         chain_axis = Axis::invalid(None, text);
     }
@@ -252,7 +268,7 @@ pub fn verify(bundle: &Path, inputs: &VerifierInputs) -> VerifierReport {
         exit_status: 0,
     };
     report.exit_status = exit_status(&report, &policy, outcome.is_signed());
-    report
+    (report, rows)
 }
 
 /// The freshness axis when no anchor was given. An old bundle is `unknown`, never `invalid`.

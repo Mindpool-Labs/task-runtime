@@ -73,6 +73,13 @@ fn the_schema_holds_every_table() {
         "leases",
         "ledgers",
         "meta",
+        "org_units",
+        "org_role_bindings",
+        "org_restore_fence",
+        "org_policy_revisions",
+        "org_budget_ledgers",
+        "org_threshold_rules",
+        "org_action_approvals",
         "placements",
         "policies",
         "profiles",
@@ -93,7 +100,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -103,7 +110,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 9)
+        .pragma_update(None, "user_version", 10)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -191,7 +198,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 8);
+    assert_eq!(store.schema_version().unwrap(), 9);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -209,7 +216,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -276,7 +283,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 8);
+    assert_eq!(store.schema_version().unwrap(), 9);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -287,7 +294,20 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     ));
 }
 
+fn undo_org_schema(db: &Connection) {
+    db.execute_batch(
+        "DROP TABLE org_policy_revisions; DROP TABLE org_units;
+DROP TABLE org_role_bindings; DROP TABLE org_budget_ledgers;
+DROP TABLE org_threshold_rules; DROP TABLE org_action_approvals; DROP TABLE org_restore_fence;
+ALTER TABLE actions DROP COLUMN org_binding_core_digest;
+ALTER TABLE reservations DROP COLUMN org_unit_id;
+ALTER TABLE reservations DROP COLUMN org_period_id;
+ALTER TABLE reservations DROP COLUMN org_charged_path_json;",
+    )
+    .unwrap();
+}
 fn rewind(connection: &Connection) {
+    undo_org_schema(connection);
     connection.execute_batch(DROP_THE_SECOND_MIGRATION).unwrap();
     let initial = include_str!("../migrations/0001_initial.sql");
     connection
@@ -305,6 +325,7 @@ fn upgrade_normalizes_queued_action_events_only() {
     let opts = || options("db_00000000000000000000000000000001");
     drop(Store::open(&path, opts()).unwrap());
     let db = Connection::open(&path).unwrap();
+    undo_org_schema(&db);
     db.pragma_update(None, "user_version", 7).unwrap();
     for (id, body) in [
         (

@@ -836,6 +836,7 @@ mod tests {
             .classify("merge_change", "merge", "repository/1")
             .unwrap();
         let grant = AuthorityGrant {
+            org_unit_id: None,
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             grant_id: Id::parse("grant_00000000000000000000000000000001").unwrap(),
             grant_version: 1,

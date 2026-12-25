@@ -1246,6 +1246,8 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "ring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1258,6 +1260,7 @@ dependencies = [
  "time",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -1345,6 +1348,7 @@ dependencies = [
 name = "task-runtime-store"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
  "hex",
  "proptest",
  "rusqlite",

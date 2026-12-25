@@ -368,7 +368,7 @@ impl Tx<'_> {
                 params![restore_epoch.as_str(), now.to_string()],
             )
             .map_err(|error| records::unique_as(error, ReasonCode::IdempotencyConflict))?;
-        Ok(())
+        self.fence_orgs(restore_epoch)
     }
 
     /// Returns the current restore epoch, or `None` before any restore.

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::poll_fn,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 use task_runtime_adapters::reference::target_mcp::{
@@ -594,17 +597,28 @@ impl Runtime {
         if self.governed(&a.task_id, a.run_epoch)? {
             self.claim_effect(a)?
         }
-        if Instant::now() >= c.deadline || self.time()?.instant >= grant.expires_at {
-            return Err(from_reason(GrantExpired));
-        }
-        let written = stream
-            .write(head.bytes())
-            .await
-            .map_err(|_| from_reason(DependencyUnavailable))?;
-        if written == 0 {
-            return Err(from_reason(DependencyUnavailable));
-        }
-        c.sent = true;
+        // Serialize each nonblocking first-write attempt with policy changes. A pending
+        // write releases the database lock and must pass all checks again on wake.
+        let written = poll_fn(|cx| {
+            self.immediate(|tx| {
+                let now = self.time().map_err(|e| e.reason_code)?.instant;
+                if Instant::now() >= c.deadline || now >= grant.expires_at {
+                    return Err(GrantExpired.into());
+                }
+                tx.check_org_handoff(a, now)?;
+                match Pin::new(&mut *stream).poll_write(cx, head.bytes()) {
+                    Poll::Pending => Ok(Poll::Pending),
+                    Poll::Ready(Err(_) | Ok(0)) => Err(DependencyUnavailable.into()),
+                    Poll::Ready(Ok(n)) => {
+                        // A later transaction error cannot undo a successful write.
+                        c.sent = true;
+                        Ok(Poll::Ready(n))
+                    }
+                }
+            })?
+            .map(Ok)
+        })
+        .await?;
         drop(guard);
         stream
             .write_all(&head.bytes()[written..])

@@ -327,7 +327,25 @@ fn evidence(
     actor: &str,
     at: Instant,
 ) -> Result<(), StoreError> {
-    let object = ObjectRef::new(object, parts)?;
+    append_entry(
+        tx,
+        kind,
+        ObjectRef::new(object, parts)?,
+        reason,
+        actor,
+        at,
+        None,
+    )
+}
+pub(crate) fn append_entry(
+    tx: &mut Tx<'_>,
+    kind: &str,
+    object: ObjectRef,
+    reason: Option<ReasonCode>,
+    actor: &str,
+    at: Instant,
+    details: Option<task_runtime_core::records::BoundedValue>,
+) -> Result<(), StoreError> {
     let state = tx.object_state(&object)?.ok_or_else(ambiguous)?;
     tx.evidence_append(&EvidenceEntry {
         kind: kind.to_owned(),
@@ -337,7 +355,7 @@ fn evidence(
         actor: actor.to_owned(),
         reason: reason.map(|reason| reason.to_string()),
         at,
-        details: None,
+        details,
     })?;
     Ok(())
 }
@@ -484,13 +502,14 @@ fn intent(tx: &mut Tx<'_>, req: &IntentRequest) -> Result<IntentOutcome, StoreEr
         None
     };
 
-    let reservation = tx.reserve(
+    let (reservation, details) = tx.reserve_at(
         &ReservationOwner::Attempt {
             action_id: attempt.action_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
         },
         &attempt.budget_reservation_id,
         &req.reservation,
+        Some(req.now),
     )?;
 
     let mut next = attempt.clone();
@@ -528,14 +547,14 @@ fn intent(tx: &mut Tx<'_>, req: &IntentRequest) -> Result<IntentOutcome, StoreEr
         actor,
         at,
     )?;
-    evidence(
+    append_entry(
         tx,
         "action.intent-recorded",
-        ObjectKind::Actions,
-        action_key(&next),
+        ObjectRef::new(ObjectKind::Actions, action_key(&next))?,
         None,
         actor,
         at,
+        details,
     )?;
     tx.fault(FaultPoint::BeforeIntentCommit)?;
     Ok(IntentOutcome {
@@ -695,13 +714,22 @@ fn marker(tx: &mut Tx<'_>, req: &MarkerRequest) -> Result<MarkerOutcome, StoreEr
     check_trusted_time(tx, &task, &req.snapshot)?;
     let (actor, at) = (req.actor.as_str(), req.now);
 
-    if let Some(reason) = marker_denial(
+    let mut details = None;
+    let mut denied = marker_denial(
         tx,
         &attempt,
         &task,
         &req.snapshot,
         req.expected_acceptance_version,
-    )? {
+    )?;
+    if denied.is_none() {
+        match tx.org_marker(&attempt, at) {
+            Ok(value) => details = value,
+            Err(StoreError::Reason(r)) => denied = Some(r),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(reason) = denied {
         let closing = Closing {
             claim: AuthorityDisposition::Retained,
             approval: approval_disposition(tx, &attempt)?,
@@ -785,14 +813,14 @@ fn marker(tx: &mut Tx<'_>, req: &MarkerRequest) -> Result<MarkerOutcome, StoreEr
     next.dispatch_authority_snapshot = Some(req.snapshot.clone());
     next.dispatch_started_at = Some(at);
     tx.update_action(&next, version)?;
-    evidence(
+    append_entry(
         tx,
         "action.dispatch-marked",
-        ObjectKind::Actions,
-        action_key(&next),
+        ObjectRef::new(ObjectKind::Actions, action_key(&next))?,
         None,
         actor,
         at,
+        details,
     )?;
     tx.fault(FaultPoint::BeforeMarkerCommit)?;
     Ok(MarkerOutcome::Dispatching(next))

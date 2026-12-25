@@ -30,6 +30,12 @@ pub struct Cli {
 /// A subcommand.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Manage signed organization policies.
+    #[command(subcommand)]
+    OrgPolicy(OrgPolicyCommand),
+    /// Inspect monthly operations.
+    #[command(subcommand)]
+    OrgBudget(OrgBudgetCommand),
     /// Checks that the daemon serves.
     Health,
     /// Shows the state of the runtime and the roles of this user.
@@ -314,6 +320,29 @@ pub enum AuthorityCommand {
 /// An evidence subcommand.
 #[derive(Debug, Subcommand)]
 pub enum EvidenceCommand {
+    /// Sign a disclosure with the hex seed in TASK_RUNTIME_DISCLOSURE_KEY_FILE.
+    ExportCounterparty {
+        /// Verified local input and output paths.
+        #[command(flatten)]
+        source: ExportArgs,
+        /// Trusted disclosure key identifier.
+        #[arg(long)]
+        sign_with: String,
+    },
+    /// Verify a signed disclosure offline.
+    VerifyCounterparty {
+        /// Canonical disclosure file.
+        #[arg(long)]
+        disclosure: PathBuf,
+        /// External signer table.
+        #[arg(long)]
+        trust: PathBuf,
+        /// Expected sequence and hash.
+        #[arg(long)]
+        expected_head: Option<String>,
+    },
+    /// Export OCSF 1.3.0 events from signed evidence.
+    ExportOcsf(ExportArgs),
     /// Writes the evidence bundle of one task in the export directory of the daemon.
     Export {
         /// The task identifier.
@@ -327,6 +356,26 @@ pub enum EvidenceCommand {
     },
     /// Verifies a bundle offline. The exit status is the exit status of the report.
     Verify(VerifyArgs),
+}
+
+/// Files for a verified offline export.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Source bundle directory.
+    #[arg(long)]
+    pub bundle: PathBuf,
+    /// External signer table.
+    #[arg(long)]
+    pub trust: PathBuf,
+    /// Profile and trust source history.
+    #[arg(long)]
+    pub history: PathBuf,
+    /// RFC 3339 evaluation time.
+    #[arg(long)]
+    pub at: String,
+    /// New output file.
+    #[arg(long)]
+    pub out: PathBuf,
 }
 
 /// The inputs of an offline verification.
@@ -419,5 +468,41 @@ pub enum ReconcileCommand {
     ClearQuarantine {
         /// The task identifier.
         task_id: String,
+    },
+}
+
+/// Local policy commands.
+#[derive(Debug, Subcommand)]
+pub enum OrgPolicyCommand {
+    /// Verify and install a policy.
+    Apply {
+        /// Original JSON payload.
+        #[arg(long)]
+        file: PathBuf,
+        /// Detached signature file.
+        #[arg(long)]
+        sig: PathBuf,
+    },
+    /// Show the latest policy.
+    Show {
+        /// Organization for a peer with several scopes.
+        #[arg(long)]
+        org_id: Option<String>,
+    },
+}
+/// Monthly operation counters.
+#[derive(Debug, Subcommand)]
+pub enum OrgBudgetCommand {
+    /// Show reserved, settled and available operations.
+    Status {
+        /// Organization for a peer with several scopes.
+        #[arg(long)]
+        org_id: Option<String>,
+        /// Limit the result to one unit.
+        #[arg(long)]
+        unit: Option<String>,
+        /// Limit the result to one UTC month.
+        #[arg(long)]
+        period: Option<String>,
     },
 }

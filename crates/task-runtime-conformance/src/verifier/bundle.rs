@@ -58,17 +58,56 @@ pub const KINDS: [&str; 12] = [
 /// Reads a regular file that is not a link, and no more than `limit` bytes. The read stops at the
 /// limit whatever the file says about its own size.
 pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Hard> {
+    let file = open_checked(path, false)
+        .map_err(|failure| Hard::Input(format!("{} cannot be read: {failure}", path.display())))?;
+    read_file(file, path, limit)
+}
+
+// Keep each parent open until its child is open. NOFOLLOW alone protects only the final component.
+fn open_checked(path: &Path, directory: bool) -> std::io::Result<fs::File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let start = if path.is_absolute() { "/" } else { "." };
+    let base = fs::File::from(open(start, flags, Mode::empty())?);
+    let relative = path.strip_prefix("/").unwrap_or(path);
+    // macOS provides these system paths as aliases into /private.
+    #[cfg(target_os = "macos")]
+    if path.is_absolute()
+        && ["tmp", "var", "etc"]
+            .iter()
+            .any(|p| relative.starts_with(p))
+    {
+        let private = open_relative(&base, Path::new("private"), true)?;
+        return open_relative(&private, relative, directory);
+    }
+    open_relative(&base, relative, directory)
+}
+
+fn open_relative(base: &fs::File, path: &Path, directory: bool) -> std::io::Result<fs::File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    let mut current = base.try_clone()?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if directory || parts.peek().is_some() {
+            flags |= OFlags::DIRECTORY;
+        }
+        current = fs::File::from(openat(&current, part.as_os_str(), flags, Mode::empty())?);
+    }
+    Ok(current)
+}
+
+fn read_file(file: fs::File, path: &Path, limit: u64) -> Result<Vec<u8>, Hard> {
     let name = path.display();
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|failure| Hard::Input(format!("{name} cannot be read: {failure}")))?;
-    if !metadata.file_type().is_file() {
+    let metadata = file
+        .metadata()
+        .map_err(|_| Hard::Input(format!("{name} cannot be inspected")))?;
+    if !metadata.is_file() {
         return Err(Hard::Input(format!("{name} is not a regular file")));
     }
     if metadata.len() > limit {
         return Err(Hard::Input(format!("{name} is larger than {limit} bytes")));
     }
-    let file = fs::File::open(path)
-        .map_err(|failure| Hard::Input(format!("{name} cannot be read: {failure}")))?;
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
@@ -77,6 +116,30 @@ pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Hard> {
         return Err(Hard::Input(format!("{name} is larger than {limit} bytes")));
     }
     Ok(bytes)
+}
+
+/// Bound nesting before parsing, including each row in a chain file.
+pub(super) fn check_depth(bytes: &[u8]) -> Result<(), Hard> {
+    let (mut depth, mut quoted, mut escape) = (0u32, false, false);
+    for &byte in bytes {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quoted => escape = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                depth += 1;
+                if depth > 16 {
+                    return Err(Hard::Input("JSON nesting exceeds 16".into()));
+                }
+            }
+            b']' | b'}' if !quoted => depth = depth.saturating_sub(1),
+            _ => (),
+        }
+    }
+    Ok(())
 }
 
 /// The members that hold free values: a caller, a target, or an evidence text. No text inside one
@@ -267,13 +330,20 @@ fn path_is_listable(path: &str) -> Option<&str> {
 type Entries = Box<dyn Iterator<Item = std::io::Result<(String, std::path::PathBuf)>>>;
 
 fn list_dir(path: &Path) -> std::io::Result<Entries> {
-    Ok(Box::new(fs::read_dir(path)?.map(|entry| {
-        entry.map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            )
-        })
+    use std::os::unix::ffi::OsStrExt;
+    let dir = rustix::fs::Dir::new(open_checked(path, true)?)?;
+    let path = path.to_owned();
+    Ok(Box::new(dir.filter_map(move |item| {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            return None;
+        }
+        let name = std::ffi::OsStr::from_bytes(bytes);
+        Some(Ok((name.to_string_lossy().into_owned(), path.join(name))))
     })))
 }
 
@@ -447,7 +517,42 @@ pub fn load(dir: &Path, hards: &mut Vec<Hard>) -> Loaded {
 /// Reads the bundle at `dir` as [`load`] does, and refuses a manifest that lists more than
 /// `max_records` record files.
 pub fn load_with(dir: &Path, hards: &mut Vec<Hard>, max_records: usize) -> Loaded {
+    load_limited(dir, hards, max_records, false)
+}
+
+pub(super) fn load_limited(
+    dir: &Path,
+    hards: &mut Vec<Hard>,
+    max_records: usize,
+    export: bool,
+) -> Loaded {
     let mut loaded = Loaded::default();
+    let root = if export {
+        match open_checked(dir, true) {
+            Ok(root) => Some(root),
+            Err(_) => {
+                hards.push(Hard::Input("unsafe bundle directory".into()));
+                return loaded;
+            }
+        }
+    } else {
+        None
+    };
+    let mut remaining = 16 << 20;
+    let mut read = |path: &Path, limit: u64| {
+        let Some(root) = &root else {
+            return read_bounded(path, limit);
+        };
+        let relative = path
+            .strip_prefix(dir)
+            .map_err(|_| Hard::Input("invalid path".into()))?;
+        let file = open_relative(root, relative, false)
+            .map_err(|_| Hard::Input("unsafe bundle file".into()))?;
+        let bytes = read_file(file, path, RECORD_LIMIT.min(remaining))?;
+        remaining -= bytes.len() as u64;
+        check_depth(&bytes)?;
+        Ok(bytes)
+    };
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -461,7 +566,7 @@ pub fn load_with(dir: &Path, hards: &mut Vec<Hard>, max_records: usize) -> Loade
             return loaded;
         }
     }
-    let manifest_bytes = match read_bounded(&dir.join(MANIFEST_FILE), MANIFEST_LIMIT) {
+    let manifest_bytes = match read(&dir.join(MANIFEST_FILE), MANIFEST_LIMIT) {
         Ok(bytes) => bytes,
         Err(hard) => {
             hards.push(hard);
@@ -546,6 +651,10 @@ pub fn load_with(dir: &Path, hards: &mut Vec<Hard>, max_records: usize) -> Loade
     }
 
     let present = walk(dir, hards, max_records + 1_000);
+    if export && (present.len() > 256 || !hards.is_empty()) {
+        hards.push(Hard::Input("unsafe or oversized bundle".into()));
+        return loaded;
+    }
     let mut listed: BTreeSet<&str> = BTreeSet::from([MANIFEST_FILE, CHAIN_FILE]);
     let mut mismatches = Vec::new();
     for record in &manifest.records {
@@ -589,7 +698,7 @@ pub fn load_with(dir: &Path, hards: &mut Vec<Hard>, max_records: usize) -> Loade
     for entry in &manifest.records {
         let kind = path_is_listable(&entry.path).unwrap_or("");
         let bytes = if present.contains(&entry.path) {
-            match read_bounded(&dir.join(&entry.path), RECORD_LIMIT) {
+            match read(&dir.join(&entry.path), RECORD_LIMIT) {
                 Ok(bytes) => bytes,
                 Err(hard) => {
                     hards.push(hard);
@@ -623,7 +732,7 @@ pub fn load_with(dir: &Path, hards: &mut Vec<Hard>, max_records: usize) -> Loade
         }
     }
 
-    match read_bounded(&dir.join(CHAIN_FILE), CHAIN_LIMIT) {
+    match read(&dir.join(CHAIN_FILE), CHAIN_LIMIT) {
         Ok(bytes) => {
             if Digest::sha256(&bytes) != chain.sha256 || bytes.len() as u64 != chain.bytes {
                 mismatches.push("chain.jsonl does not match its listing".to_owned());

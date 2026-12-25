@@ -25,3 +25,6 @@ toml = { workspace = true }
 async-trait = { workspace = true }
 # The conformance runner builds each case over a temporary state directory.
 tempfile = { workspace = true }
+rustix = { workspace = true }
+ring = { workspace = true }
+zeroize = { workspace = true }

@@ -43,6 +43,30 @@ impl BoundedValue {
         Ok(Self(value))
     }
 
+    /// Validates action evidence. Only the organization voter list can exceed 64 items.
+    pub fn action_details(mut value: Value) -> Result<Self, ReasonCode> {
+        let Some(people) = value
+            .get_mut("approver_person_subjects")
+            .and_then(Value::as_array_mut)
+        else {
+            return Self::new(value);
+        };
+        if people.len() <= 64 {
+            return Self::new(value);
+        }
+        if people.len() > 256
+            || !people
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+        {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        let people = std::mem::take(people);
+        validate_value(&value)?;
+        value["approver_person_subjects"] = Value::Array(people);
+        Ok(Self(value))
+    }
+
     /// Returns the validated JSON value.
     pub fn as_value(&self) -> &Value {
         &self.0
@@ -222,6 +246,17 @@ where
 fn parse_reason_code(value: &str) -> Option<ReasonCode> {
     use ReasonCode::*;
     Some(match value {
+        "ORG_RESTORE_FENCE_ACTIVE" => OrgRestoreFenceActive,
+        "ORG_THRESHOLD_UNSATISFIED" => OrgThresholdUnsatisfied,
+        "ORG_BUDGET_EXCEEDED" => OrgBudgetExceeded,
+        "ORG_BUDGET_ENVELOPE_MISSING" => OrgBudgetEnvelopeMissing,
+        "ORG_ISSUER_UNAUTHORIZED" => OrgIssuerUnauthorized,
+        "ORG_UNIT_FROZEN" => OrgUnitFrozen,
+        "ORG_UNIT_UNKNOWN" => OrgUnitUnknown,
+        "ORG_POLICY_OPEN_RESERVATIONS" => OrgPolicyOpenReservations,
+        "ORG_POLICY_CONFLICT" => OrgPolicyConflict,
+        "ORG_POLICY_EXPIRED" => OrgPolicyExpired,
+        "ORG_POLICY_ORG_MISMATCH" => OrgPolicyOrgMismatch,
         "AUTH_PEER_UNMAPPED" => AuthPeerUnmapped,
         "AUTH_ROLE_DENIED" => AuthRoleDenied,
         "SCHEMA_UNSUPPORTED" => SchemaUnsupported,
@@ -520,6 +555,7 @@ mod tests {
         policy.policy_digest = policy.digest().unwrap();
 
         let mut grant = grant::AuthorityGrant {
+            org_unit_id: Some("ou_00000000000000000000000000000001".into()),
             schema_version: SchemaVersion::parse("1.0").unwrap(),
             grant_id: Id::parse("grant_00000000000000000000000000000001").unwrap(),
             grant_version: 1,

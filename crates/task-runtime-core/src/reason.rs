@@ -40,6 +40,39 @@ pub enum Retry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReasonCode {
+    /// Recovery requires a newer policy and administrator clearance.
+    #[error("ORG_RESTORE_FENCE_ACTIVE")]
+    OrgRestoreFenceActive,
+    /// The attempt lacks independent approvals.
+    #[error("ORG_THRESHOLD_UNSATISFIED")]
+    OrgThresholdUnsatisfied,
+    /// A unit has insufficient operations remaining.
+    #[error("ORG_BUDGET_EXCEEDED")]
+    OrgBudgetExceeded,
+    /// A unit lacks an envelope for the charge month.
+    #[error("ORG_BUDGET_ENVELOPE_MISSING")]
+    OrgBudgetEnvelopeMissing,
+    /// The signing key or grant issuer lacks authority.
+    #[error("ORG_ISSUER_UNAUTHORIZED")]
+    OrgIssuerUnauthorized,
+    /// An ancestor or the selected unit is frozen.
+    #[error("ORG_UNIT_FROZEN")]
+    OrgUnitFrozen,
+    /// The selected unit does not exist.
+    #[error("ORG_UNIT_UNKNOWN")]
+    OrgUnitUnknown,
+    /// A unit with open reservations cannot be moved or removed.
+    #[error("ORG_POLICY_OPEN_RESERVATIONS")]
+    OrgPolicyOpenReservations,
+    /// The revision conflicts with an installed policy.
+    #[error("ORG_POLICY_CONFLICT")]
+    OrgPolicyConflict,
+    /// No current policy satisfies the configured revision floor.
+    #[error("ORG_POLICY_EXPIRED")]
+    OrgPolicyExpired,
+    /// The policy and the request name different organizations.
+    #[error("ORG_POLICY_ORG_MISMATCH")]
+    OrgPolicyOrgMismatch,
     /// No authorized local compaction supply is available.
     #[error("COMPACTION_DENIED")]
     CompactionDenied,
@@ -221,10 +254,12 @@ impl ReasonCode {
     pub fn retry(&self) -> Retry {
         match self {
             Self::AuthPeerUnmapped
+            | Self::OrgIssuerUnauthorized
             | Self::AuthRoleDenied
             | Self::CoordinatorAuthRejected
             | Self::AttestationUntrusted => Retry::AfterConfigurationChange,
             Self::SchemaUnsupported
+            | Self::OrgPolicyOrgMismatch
             | Self::InputAmbiguous
             | Self::UnknownSecurityField
             | Self::CoordinatorRefused
@@ -234,18 +269,27 @@ impl ReasonCode {
             | Self::Admitted
             | Self::LeaseActive
             | Self::NormalStop => Retry::NotRetryable,
-            Self::IdempotencyConflict | Self::StaleStateVersion => Retry::Conflict,
+            Self::OrgPolicyConflict
+            | Self::OrgPolicyOpenReservations
+            | Self::IdempotencyConflict
+            | Self::StaleStateVersion => Retry::Conflict,
             Self::GrantMissing
             | Self::GrantExpired
             | Self::GrantRevoked
+            | Self::OrgPolicyExpired
+            | Self::OrgUnitUnknown
+            | Self::OrgUnitFrozen
             | Self::PolicyChanged
             | Self::PreDispatchCheckDenied
             | Self::PreDispatchInterrupted => Retry::AfterFreshAuthority,
-            Self::ApprovalRequired
+            Self::OrgThresholdUnsatisfied
+            | Self::ApprovalRequired
             | Self::ApprovalExpired
             | Self::ApprovalDigestMismatch
             | Self::ApprovalConsumed => Retry::ExactApproval,
             Self::CompactionDenied
+            | Self::OrgBudgetEnvelopeMissing
+            | Self::OrgBudgetExceeded
             | Self::BudgetUnavailable
             | Self::PriceUnknown
             | Self::UsageBoundUnenforceable => Retry::AfterPolicyOrBoundChange,
@@ -266,7 +310,9 @@ impl ReasonCode {
             | Self::LifecycleDrainRequired => Retry::NewRunEpoch,
             Self::TargetDenied | Self::TargetConflict => Retry::NeverAutomatic,
             Self::OutcomeUnknown | Self::ReconciliationRequired => Retry::ReconciliationRequired,
-            Self::QuarantinedRestore | Self::QuarantinedInflight => Retry::AfterRecovery,
+            Self::OrgRestoreFenceActive | Self::QuarantinedRestore | Self::QuarantinedInflight => {
+                Retry::AfterRecovery
+            }
             Self::CoordinatorUnavailable => Retry::Backoff,
             Self::StatementInvalid
             | Self::CredentialUnaccepted
@@ -281,25 +327,25 @@ impl ReasonCode {
     /// Returns the exact condition text that governs retry for this reason.
     pub fn retry_condition(&self) -> &'static str {
         match self {
-            Self::AuthPeerUnmapped | Self::AuthRoleDenied => {
+            Self::AuthPeerUnmapped | Self::OrgIssuerUnauthorized | Self::AuthRoleDenied => {
                 "Not retryable until local role configuration or caller principal changes."
             }
-            Self::SchemaUnsupported | Self::InputAmbiguous | Self::UnknownSecurityField => {
+            Self::SchemaUnsupported | Self::OrgPolicyOrgMismatch | Self::InputAmbiguous | Self::UnknownSecurityField => {
                 "Not retryable with the same payload."
             }
-            Self::IdempotencyConflict | Self::StaleStateVersion => {
+            Self::OrgPolicyConflict | Self::OrgPolicyOpenReservations | Self::IdempotencyConflict | Self::StaleStateVersion => {
                 "Conflict; caller must read current state. Never retry a changed payload under the same key."
             }
-            Self::GrantMissing | Self::GrantExpired | Self::GrantRevoked | Self::PolicyChanged => {
+            Self::GrantMissing | Self::GrantExpired | Self::GrantRevoked | Self::OrgPolicyExpired | Self::OrgUnitUnknown | Self::OrgUnitFrozen | Self::PolicyChanged => {
                 "Retry only after accepted fresh authority; no automatic grant substitution."
             }
-            Self::ApprovalRequired
+            Self::OrgThresholdUnsatisfied | Self::ApprovalRequired
             | Self::ApprovalExpired
             | Self::ApprovalDigestMismatch
             | Self::ApprovalConsumed => {
                 "Pause for the exact required approval or read the existing bound claim."
             }
-            Self::CompactionDenied | Self::BudgetUnavailable | Self::PriceUnknown | Self::UsageBoundUnenforceable => {
+            Self::CompactionDenied | Self::OrgBudgetEnvelopeMissing | Self::OrgBudgetExceeded | Self::BudgetUnavailable | Self::PriceUnknown | Self::UsageBoundUnenforceable => {
                 "Retry only after policy or enforceable bound changes."
             }
             Self::DependencyUnavailable | Self::TargetAuthorizationUnavailable => {
@@ -330,7 +376,7 @@ impl ReasonCode {
             Self::OutcomeUnknown | Self::ReconciliationRequired => {
                 "Never automatic; authoritative query or named manual reconciliation required."
             }
-            Self::QuarantinedRestore | Self::QuarantinedInflight => {
+            Self::OrgRestoreFenceActive | Self::QuarantinedRestore | Self::QuarantinedInflight => {
                 "Never dispatch until recovery completes."
             }
             Self::CoordinatorUnavailable => {

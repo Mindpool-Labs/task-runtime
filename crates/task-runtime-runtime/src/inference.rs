@@ -365,7 +365,7 @@ impl Runtime {
                 None,
             )?;
             tx.insert_inference(&row)?;
-            tx.reserve(&owner, &reservation_id, &reservation_request)?;
+            tx.reserve_at(&owner, &reservation_id, &reservation_request, Some(now))?;
             chain(
                 tx,
                 "reservation.inserted",

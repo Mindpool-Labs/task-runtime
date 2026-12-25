@@ -9,6 +9,7 @@
 pub mod fake_inference;
 pub mod fake_target;
 pub mod http;
+pub mod ocsf;
 pub mod runner;
 pub mod standin;
 pub mod transport;

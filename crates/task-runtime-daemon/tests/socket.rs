@@ -412,3 +412,41 @@ async fn a_relative_backup_destination_is_refused() {
     assert_eq!(value["serving"], json!(true));
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn organization_methods_check_role_and_scope_on_every_call() {
+    let mut d = Daemon::start().await;
+    let mut client = d.connect().await;
+    let apply =
+        json!({"bundle_json":" ".repeat(65537),"signature":{"key_id":"test","signature_hex":"00"}});
+    assert_eq!(
+        reason(&client.call("org_policy.apply", apply.clone()).await),
+        "INPUT_AMBIGUOUS"
+    );
+    d.write_role_map(&role_map_for(d.uid, r#"["audit_consumer"]"#));
+    assert_eq!(
+        reason(&client.call("org_policy.apply", apply).await),
+        "AUTH_ROLE_DENIED"
+    );
+    assert_eq!(reason(&client.call("org_policy.clear_restore_fence",json!({"org_id":ORG,"database_epoch":"db_00000000000000000000000000000001","policy_revision":2})).await),"AUTH_ROLE_DENIED");
+    for method in ["org_policy.show", "org_budget.snapshot"] {
+        assert!(client.call(method, json!({})).await.ok);
+        assert_eq!(
+            reason(
+                &client
+                    .call(
+                        method,
+                        json!({"org_id":"org_ffffffffffffffffffffffffffffffff"})
+                    )
+                    .await
+            ),
+            "AUTH_ROLE_DENIED"
+        );
+    }
+    d.write_role_map(&role_map_for(d.uid, r#"["issuer"]"#));
+    assert_eq!(
+        reason(&client.call("org_budget.snapshot", json!({})).await),
+        "AUTH_ROLE_DENIED"
+    );
+    d.shutdown().await;
+}

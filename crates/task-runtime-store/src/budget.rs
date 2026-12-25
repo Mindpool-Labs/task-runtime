@@ -564,6 +564,23 @@ impl Tx<'_> {
         reservation_id: &Id,
         request: &ReservationRequest,
     ) -> Result<StoredReservation, StoreError> {
+        self.reserve_at(owner, reservation_id, request, None)
+            .map(|v| v.0)
+    }
+    /// Reserves against the trusted runtime time and returns policy evidence.
+    pub fn reserve_at(
+        &mut self,
+        owner: &ReservationOwner,
+        reservation_id: &Id,
+        request: &ReservationRequest,
+        now: Option<Instant>,
+    ) -> Result<
+        (
+            StoredReservation,
+            Option<task_runtime_core::records::BoundedValue>,
+        ),
+        StoreError,
+    > {
         let connection = self.writable()?;
         if reservation(connection, reservation_id)?.is_some() {
             return Err(StoreError::Reason(ReasonCode::IdempotencyConflict));
@@ -634,15 +651,25 @@ impl Tx<'_> {
             stored.grant_version,
             &next,
         )?;
-        Ok(StoredReservation {
-            held: reservation.values.clone(),
-            settled: empty()?,
-            reservation,
-            org_id: charge.org_id,
-            grant_id: charge.grant_id,
-            owner: owner.clone(),
-            row_version: 0,
-        })
+        let details = self.reserve_org(
+            &grant,
+            owner,
+            reservation_id,
+            reservation.values.get("operations"),
+            now,
+        )?;
+        Ok((
+            StoredReservation {
+                held: reservation.values.clone(),
+                settled: empty()?,
+                reservation,
+                org_id: charge.org_id,
+                grant_id: charge.grant_id,
+                owner: owner.clone(),
+                row_version: 0,
+            },
+            details,
+        ))
     }
 
     /// Returns the reservation with this identifier, if one is stored.
@@ -776,6 +803,14 @@ impl Tx<'_> {
                     inference::mark_settled(connection, inference_id, now)?;
                 }
             }
+        }
+        if let Some((_, actual)) = named.iter().find(|(unit, _)| unit == "operations") {
+            self.settle_org(
+                &stored.org_id,
+                reservation_id,
+                stored.held.get("operations"),
+                *actual,
+            )?;
         }
         let changed = connection.execute(
             "UPDATE reservations SET held = ?1, settled = ?4, row_version = row_version + 1 \

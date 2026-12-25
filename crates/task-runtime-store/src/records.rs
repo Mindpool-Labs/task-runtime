@@ -1258,6 +1258,9 @@ impl Tx<'_> {
     pub(crate) fn insert_tree_member(&mut self, record: &AuthorityGrant) -> Result<(), StoreError> {
         record.validate()?;
         if let Some(old) = self.current_grant(&record.grant_id)? {
+            if old.org_unit_id.is_some() && old.org_unit_id != record.org_unit_id {
+                return Err(ReasonCode::OrgUnitUnknown.into());
+            }
             self.check_lineage(&old)?;
             if old.bounded_tree() || record.bounded_tree() {
                 return Err(StoreError::Reason(ReasonCode::GrantRevoked));

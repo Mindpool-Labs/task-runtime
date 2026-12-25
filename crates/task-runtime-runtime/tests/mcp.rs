@@ -41,6 +41,7 @@ struct Mock {
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     reply: bool,
     received: Arc<tokio::sync::Notify>,
+    resume_write: Option<Arc<tokio::sync::Notify>>,
     hold: bool,
 }
 #[async_trait::async_trait]
@@ -70,7 +71,12 @@ impl ActionAdapter for Mock {
         panic!("ordinary dispatch is forbidden")
     }
     async fn mcp_connect(&self, _: &McpServerConfig) -> Result<Box<dyn Stream>, ReasonCode> {
-        let (client, mut server) = tokio::io::duplex(8192);
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let resume = self.resume_write.clone();
+        if resume.is_some() {
+            // Fill the duplex buffer so the first request write returns Pending.
+            client.write_all(&[0; 8192]).await.unwrap();
+        }
         let requests = self.requests.clone();
         let reply = self.reply;
         let received = self.received.clone();
@@ -78,12 +84,19 @@ impl ActionAdapter for Mock {
         tokio::spawn(async move {
             let mut data = vec![];
             let mut b = [0; 8192];
+            if let Some(resume) = resume {
+                received.notify_one();
+                resume.notified().await;
+                server.read_exact(&mut b).await.unwrap();
+                assert_eq!(b, [0; 8192]);
+            }
             loop {
                 let n = server.read(&mut b).await.unwrap_or_default();
                 if n == 0 {
                     if !data.is_empty() {
                         requests.lock().unwrap().push(data)
                     }
+                    received.notify_one();
                     return;
                 }
                 data.extend_from_slice(&b[..n]);
@@ -132,6 +145,15 @@ impl FixtureMcp {
     }
 }
 async fn setup(kind: &str, approval: bool, reply: bool, hold: bool) -> FixtureMcp {
+    setup_unit(kind, approval, reply, hold, None).await
+}
+async fn setup_unit(
+    kind: &str,
+    approval: bool,
+    reply: bool,
+    hold: bool,
+    unit: Option<&str>,
+) -> FixtureMcp {
     let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
     let mut options = lane_setup(&lanes);
     options.profile_mutation = Some(|p| {
@@ -167,6 +189,7 @@ async fn setup(kind: &str, approval: bool, reply: bool, hold: bool) -> FixtureMc
         hold,
         requests: Default::default(),
         received: Default::default(),
+        resume_write: unit.map(|_| Arc::default()),
     });
     h.parts.actions.insert(ADAPTER.into(), adapter.clone());
     let workflow = task_runtime_core::strict_json::from_slice(
@@ -216,22 +239,7 @@ async fn setup(kind: &str, approval: bool, reply: bool, hold: bool) -> FixtureMc
     request.input=serde_json::to_vec(&json!({"catalog_sha256":digest,"allowed_services":["forge"],"workspace_lease_required":true})).unwrap();
     let peer = principal(ISSUER);
     h.runtime.create_task(&peer, request).await.unwrap();
-    let mut r = grant_request(42, 1);
-    r.actions = vec![METHOD.into()];
-    r.targets = vec![TARGET_MCP.into()];
-    r.audience = ADAPTER.into();
-    r.context_limits = vec!["source".into()];
-    r.required_approval_class = if approval { "operator_confirm" } else { "none" }.into();
-    r.budget_limits = BudgetValues::new(vec![BudgetValue {
-        unit: "operations".into(),
-        amount: 20,
-    }])
-    .unwrap();
-    r.delegation = Delegation::Bounded {
-        max_remaining_depth: 2,
-        max_direct_children: 2,
-        max_tree_grants: 8,
-    };
+    let r = mcp_grant(approval, unit);
     let grant = h
         .runtime
         .issue_grant(&peer, &task_id(42), r)
@@ -763,4 +771,133 @@ async fn reconciliation_after_catalog_removal() {
     assert_eq!(event["event_type"], "action_reconciled");
     assert_eq!(event["reconciliation_state"], "SettledPositive");
     assert!(!rows[1].freeze);
+}
+
+const ROOT: &str = "ou_00000000000000000000000000000001";
+const LEAF: &str = "ou_00000000000000000000000000000002";
+
+fn apply_policy(h: &Harness, revision: u64, change: &str) {
+    use task_runtime_core::org_policy::*;
+    use task_runtime_store::{OpenOptions, Store};
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let writer = Store::open(
+        &h.dir.path().join("store.db"),
+        OpenOptions {
+            busy_timeout_ms: 2000,
+            new_epoch: h.admin.database_epoch().clone(),
+        },
+    )
+    .unwrap()
+    .with_org_config(vec![OrgConfig {
+        org_id: id(ORG),
+        min_policy_revision: 1,
+        trust_roots: vec![OrgTrustRoot {
+            key_id: "local".into(),
+            purpose: "org_policy".into(),
+            public_key_hex: hex::encode(key.verifying_key().to_bytes()),
+        }],
+    }])
+    .unwrap();
+    let mut policy = json!({
+        "org_id":ORG,"schema_version":"1.0","policy_revision":revision,
+        "effective_at_unix":1,"expires_at_unix":at(NOW).unix_seconds()+1,
+        "org_units":[{"org_unit_id":ROOT,"status":"active","parent_unit_id":null},
+                     {"org_unit_id":LEAF,"status":"active","parent_unit_id":ROOT}],
+        "role_bindings":[{"org_unit_id":ROOT,"person_subject":"local:operator-1","org_role":"unit_owner"},
+                         {"org_unit_id":LEAF,"person_subject":"local:operator-1","org_role":"unit_owner"}],
+        "budget_envelopes":[{"org_unit_id":ROOT,"period_id":"2026-10","unit":"operations","hard_cap":20},
+                            {"org_unit_id":LEAF,"period_id":"2026-10","unit":"operations","hard_cap":20}],
+        "threshold_rules":[]
+    });
+    match change {
+        "freeze" => policy["org_units"][0]["status"] = json!("frozen"),
+        "threshold" => {
+            policy["threshold_rules"] = json!([{"org_unit_id":ROOT,"threshold_id":"tr_00000000000000000000000000000001",
+          "action_class":"mcp.*","unit":"operations","min_amount":1,"required_approvals":1,
+          "required_roles":["risk_officer"],"allow_ancestor_approval":true}])
+        }
+        _ => {}
+    }
+    let raw = policy.to_string();
+    let (_, digest) = OrgPolicyBundle::parse(raw.as_bytes()).unwrap();
+    let sig = OrgSignature {
+        key_id: "local".into(),
+        signature_hex: hex::encode(
+            key.sign(format!("{DOMAIN}\n{digest}").as_bytes())
+                .to_bytes(),
+        ),
+    };
+    writer
+        .immediate(|tx| tx.apply_org_policy(&id(ORG), raw.as_bytes(), &sig, at(NOW)))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn organization_changes_after_marker_send_zero_bytes() {
+    for change in ["freeze", "threshold", "expiry", "unchanged"] {
+        let f = setup_unit("side_effect", false, true, false, Some(LEAF)).await;
+        apply_policy(&f.h, 1, "active");
+        let update = async {
+            f.adapter.received.notified().await;
+            assert_eq!(count_markers(&f.h.admin), 1);
+            match change {
+                "expiry" => f.h.clock.set(at(NOW).plus_seconds(1), 1000, 1),
+                "unchanged" => {}
+                _ => apply_policy(&f.h, 2, change),
+            }
+            f.adapter.resume_write.as_ref().unwrap().notify_one();
+        };
+        let (v, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(f.call(), update)
+        })
+        .await
+        .unwrap();
+        if change == "unchanged" {
+            assert_eq!(v["outcome"], "succeeded");
+        } else {
+            assert_eq!(v["outcome"], "known_no_effect", "{change}: {v}");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                f.adapter.received.notified(),
+            )
+            .await
+            .unwrap();
+            assert!(f.adapter.requests.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn organization_owner_cannot_rotate_into_another_unit() {
+    let f = setup_unit("side_effect", false, true, false, Some(LEAF)).await;
+    apply_policy(&f.h, 1, "active");
+    let mut r = mcp_grant(false, Some(ROOT));
+    r.grant_version = 2;
+    let err =
+        f.h.runtime
+            .issue_grant(&principal(ISSUER), &task_id(42), r)
+            .await
+            .unwrap_err();
+    assert_eq!(err.reason_code, ReasonCode::OrgUnitUnknown);
+}
+
+fn mcp_grant(approval: bool, unit: Option<&str>) -> task_runtime_runtime::tasks::GrantRequest {
+    let mut r = grant_request(42, 1);
+    r.org_unit_id = unit.map(str::to_owned);
+    r.actions = vec![METHOD.into()];
+    r.targets = vec![TARGET_MCP.into()];
+    r.audience = ADAPTER.into();
+    r.context_limits = vec!["source".into()];
+    r.required_approval_class = if approval { "operator_confirm" } else { "none" }.into();
+    r.budget_limits = BudgetValues::new(vec![BudgetValue {
+        unit: "operations".into(),
+        amount: 20,
+    }])
+    .unwrap();
+    r.delegation = Delegation::Bounded {
+        max_remaining_depth: 2,
+        max_direct_children: 2,
+        max_tree_grants: 8,
+    };
+    r
 }
