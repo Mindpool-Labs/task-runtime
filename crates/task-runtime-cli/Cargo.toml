@@ -1,4 +1,5 @@
 [package]
+build = "../../scripts/link-provider.rs"
 name = "task-runtime-cli"
 description = "The operator, issuer, approver, reconciler, and audit command line."
 edition.workspace = true
@@ -8,6 +9,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+neuronos-crypto-fips.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-conformance = { path = "../task-runtime-conformance" }
 # The offline backup check and restore preparation run the runtime functions directly.
@@ -31,3 +34,6 @@ async-trait = { workspace = true }
 [[bin]]
 name = "task-runtime"
 path = "src/main.rs"
+
+[features]
+fips = ["task-runtime-runtime/fips", "task-runtime-conformance/fips", "task-runtime-core/fips", "neuronos-crypto-fips/fips", "aws-lc-rs/fips"]

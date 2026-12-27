@@ -1,6 +1,6 @@
 use super::*;
-use ed25519_dalek::SigningKey;
 use std::{fs, os::unix::fs::symlink};
+use task_runtime_core::ed25519::SigningKey;
 
 fn vector() -> Value {
     serde_json::from_str(include_str!(

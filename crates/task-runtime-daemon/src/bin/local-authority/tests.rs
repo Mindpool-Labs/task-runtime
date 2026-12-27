@@ -81,7 +81,7 @@ fn vouch_signature_pins_strict_json_and_sliding_window() {
         .verifying_key()
         .verify_strict(
             &signed,
-            &ed25519_dalek::Signature::from_slice(&sig).unwrap(),
+            &task_runtime_core::ed25519::Signature::from_slice(&sig).unwrap(),
         )
         .unwrap();
     assert_eq!(v["hardware_evidence"], Value::Null);

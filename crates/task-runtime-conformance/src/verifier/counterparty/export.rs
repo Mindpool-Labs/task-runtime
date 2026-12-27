@@ -1,9 +1,9 @@
 use super::*;
-use ed25519_dalek::{Signer as _, SigningKey};
-use ring::{
+use aws_lc_rs::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
+use task_runtime_core::ed25519::{Signer as _, SigningKey};
 use task_runtime_core::records::{
     action_intent::{ActionIntent, ActionState},
     action_receipt::{ActionReceipt, OutcomeState},

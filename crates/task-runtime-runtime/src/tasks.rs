@@ -443,6 +443,40 @@ impl Runtime {
         request: GrantRequest,
         origin: Option<(&str, &str)>,
     ) -> Result<AuthorityGrant, RuntimeError> {
+        if self.strict().is_some() {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
+        self.issue_verified(principal, task_id, request, origin, None)
+            .await
+    }
+    /// Issue the signed request and advance its authenticator counter atomically.
+    pub async fn issue_grant_with_hardware_key(
+        &self,
+        principal: &Principal,
+        request: GrantRequest,
+        request_nonce: &str,
+        submission: &crate::HardwareKeySubmission,
+    ) -> Result<AuthorityGrant, RuntimeError> {
+        if self.strict().is_none() {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
+        self.issue_verified(
+            principal,
+            &request.task_id.clone(),
+            request,
+            None,
+            Some((submission, request_nonce)),
+        )
+        .await
+    }
+    async fn issue_verified(
+        &self,
+        principal: &Principal,
+        task_id: &Id,
+        request: GrantRequest,
+        origin: Option<(&str, &str)>,
+        submission: Option<(&crate::HardwareKeySubmission, &str)>,
+    ) -> Result<AuthorityGrant, RuntimeError> {
         self.refuse_while_restoring()?;
         self.map_peer(principal, Role::Issuer).await?;
         let task = self.load_task(task_id)?;
@@ -494,6 +528,9 @@ impl Runtime {
             {
                 drop(_guard);
                 self.drain_revocations().await?;
+                if submission.is_some() {
+                    return Err(from_reason(ReasonCode::AuthorityDenied));
+                }
                 return Ok(saved);
             }
             if old.lineage.is_some()
@@ -567,6 +604,7 @@ impl Runtime {
         next.state_version = task.state_version + 1;
         next.updated_at = now;
         let actor = principal_actor(principal);
+        let _lock = self.ledger_lock().await;
         self.immediate(|tx| {
             insert_policy_if_absent(tx, &policy, &actor, now)?;
             if let Some(old) = replace {
@@ -581,6 +619,28 @@ impl Runtime {
                 tx.bind_root_import(coordinator, request, &grant)?;
             }
             tx.check_org_grant(&grant, now)?;
+            if let Some((proof, nonce)) = submission {
+                let (ledger, epoch) = self.signing_identity(tx)?;
+                let challenge = crate::grant_hardware_challenge(
+                    &GrantRequest::from(&grant),
+                    &grant.policy_digest,
+                    &ledger,
+                    &epoch,
+                    nonce,
+                )
+                .map_err(|e| StoreError::Reason(e.reason_code))?;
+                let mut stored = self.verify_hardware(
+                    tx,
+                    proof,
+                    Role::Issuer,
+                    &grant.issuer_subject,
+                    &[&task.initiator_subject, &grant.subject],
+                    challenge,
+                )?;
+                stored.nonce = Some(nonce.into());
+                tx.bind_hardware_authority(&grant.grant_digest, &stored)?;
+                self.log_grant(tx, &grant, challenge, now)?;
+            }
             tx.insert_grant(&grant)?;
             chain(
                 tx,
@@ -917,10 +977,7 @@ impl Runtime {
             actor: actor.to_owned(),
             now,
         };
-        self.inner
-            .store
-            .known_no_effect(&request)
-            .map_err(from_store)?;
+        self.close_verified(&request).map_err(from_store)?;
         if let Some(reference) = &task.execution_lease_ref {
             let lease_id = reference.id.clone();
             self.immediate(|tx| stop_live_lease(tx, &lease_id, actor, now))?;

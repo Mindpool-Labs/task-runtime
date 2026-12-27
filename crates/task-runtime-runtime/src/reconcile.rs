@@ -168,6 +168,7 @@ impl Runtime {
             evidence_ref: None,
             settlement: None,
         };
+        let _lock = self.ledger_lock().await;
         self.record_resolution(
             actor,
             attempt,
@@ -336,21 +337,19 @@ impl Runtime {
         next.state_version = task.state_version + 1;
         next.updated_at = now;
 
-        self.inner
-            .store
-            .record_receipt(&ReceiptRequest {
-                receipt: receipt.clone(),
-                next_state,
-                settlement,
-                task: Some(TaskUpdate {
-                    next: next.clone(),
-                    expected_version: task.state_version,
-                }),
-                reply: None,
-                actor: actor.to_owned(),
-                now,
-            })
-            .map_err(from_store)?;
+        self.record_signed_outcome(&ReceiptRequest {
+            receipt: receipt.clone(),
+            next_state,
+            settlement,
+            task: Some(TaskUpdate {
+                next: next.clone(),
+                expected_version: task.state_version,
+            }),
+            reply: None,
+            actor: actor.to_owned(),
+            now,
+        })
+        .map_err(from_store)?;
         self.inner
             .store
             .fault(FaultPoint::AfterReceiptCommit)
@@ -584,6 +583,7 @@ impl Runtime {
             evidence_ref: Some(evidence_ref.to_owned()),
             settlement: None,
         };
+        let _lock = self.ledger_lock().await;
         self.record_resolution(
             &actor,
             &attempt,
@@ -676,6 +676,7 @@ impl Runtime {
             evidence_ref: None,
             settlement: Some(settlement),
         };
+        let _lock = self.ledger_lock().await;
         self.record_resolution(
             &principal_actor(principal),
             &attempt,

@@ -446,7 +446,8 @@ impl Tx<'_> {
         }
         Ok(())
     }
-    fn binding(&self, a: &ActionIntent) -> Result<Digest> {
+    /// Canonical core digest for an organization vote.
+    pub fn binding(&self, a: &ActionIntent) -> Result<Digest> {
         if let Some(reference) = &a.approval_ref {
             let approval = self
                 .get_approval(&reference.id)?
@@ -520,7 +521,7 @@ impl Tx<'_> {
             return Err(R::OrgThresholdUnsatisfied.into());
         }
         if db.execute(
-            "INSERT OR IGNORE INTO org_action_approvals VALUES (?,?,?,?,?)",
+            "INSERT OR IGNORE INTO org_action_approvals(org_id,attempt_id,approver_person_subject,binding_core_digest,approved_at_unix) VALUES (?,?,?,?,?)",
             params![
                 a.org_id.as_str(),
                 a.attempt_id.as_str(),
@@ -598,6 +599,10 @@ impl Tx<'_> {
                         || (rule.allow_ancestor_approval && scope.path.contains(&b.org_unit_id)))
                         && rule.required_roles.contains(&b.org_role)
                         && voters.contains(&b.person_subject)
+                        && self
+                            .verified_voters
+                            .as_ref()
+                            .is_none_or(|v| v.contains(&b.person_subject))
                         && !scope.excluded.contains(&b.person_subject)
                 })
                 .map(|b| &b.person_subject)

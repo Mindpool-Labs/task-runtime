@@ -15,6 +15,7 @@ mod coordinator;
 mod dispatch;
 mod evidence;
 mod fault;
+mod hardware;
 mod idempotency;
 mod inference;
 pub mod local_authority;
@@ -45,6 +46,7 @@ pub use evidence::{
     EvidenceRow, KeyPart, ObjectKind, ObjectRef, ObjectState,
 };
 pub use fault::FaultPoint;
+pub use hardware::{LiveAuthorization, StoredProof};
 pub use idempotency::{idempotency_check, IdempotencyDecision, IdempotencyRow, IdempotencyScope};
 pub use inference::{InferenceRequestRow, InferenceState};
 pub use open::OpenOptions;

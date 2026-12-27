@@ -1,13 +1,13 @@
 //! Exercise the full offline path with signed policy and action evidence.
 mod common;
 use common::*;
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 use task_runtime_conformance::{
     ocsf::export_ocsf,
     verifier::counterparty::{export_counterparty, verify_counterparty},
 };
+use task_runtime_core::ed25519::{Signer, SigningKey};
 use task_runtime_core::{canonical, records::grant::AuthorityGrant};
 use task_runtime_runtime::export::{signing_input, BundleManifest, ManifestSignature};
 use task_runtime_store::{entry_hash, row_digest, EntryHash};
@@ -26,7 +26,7 @@ fn governed_bundle(dir: &Path, marked: bool) {
         trust.push_str(&format!("[[trusted_signers]]\norg_id=\"{org}\"\nkey_id=\"local\"\npurpose=\"{purpose}\"\ned25519_pub_hex=\"{}\"\n",hex::encode(key.verifying_key().as_bytes())));
     }
     fs::write(dir.join("trust"), trust).unwrap();
-    fs::write(dir.join("seed"), hex::encode(key.to_bytes())).unwrap();
+    fs::write(dir.join("seed"), hex::encode([27u8; 32])).unwrap();
     let path = |kind: &str| bundle.join(format!("records/{kind}/000001.json"));
     let mut grant: AuthorityGrant = serde_json::from_value(read_json(&path("grants"))).unwrap();
     grant.org_unit_id = Some(unit.into());

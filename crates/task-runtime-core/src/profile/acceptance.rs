@@ -1,5 +1,6 @@
 //! Publisher provenance, local acceptance, and withdrawal decisions.
 
+use crate::ed25519::{Signature, VerifyingKey};
 use crate::ids::Id;
 use crate::instant::Instant;
 use crate::reason::ReasonCode;
@@ -7,7 +8,6 @@ use crate::records::acceptance::{AcceptanceDecision, ExecutionProfileAcceptance}
 use crate::records::profile::ExecutionAssuranceProfile;
 use crate::records::task_run::ExecutionProfileRef;
 use crate::schema::SchemaVersion;
-use ed25519_dalek::{Signature, VerifyingKey};
 
 use super::parse::{
     profile_digest, validate_publisher_provenance, withdrawal_behavior, PublisherProvenance,
@@ -369,10 +369,10 @@ fn validate_bounded_string(value: &str) -> Result<(), ReasonCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ed25519::{Signer, SigningKey};
     use crate::profile::{load_trust_source, parse_profile, profile_digest};
     use crate::records::acceptance::AcceptanceDecision;
     use crate::records::BoundedValue;
-    use ed25519_dalek::{Signer, SigningKey};
 
     const NOW: &str = "2026-09-17T12:00:00.000+00:00";
     const LATER: &str = "2026-09-18T12:00:00.000+00:00";

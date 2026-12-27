@@ -28,3 +28,7 @@ ignore = []
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = [
+    "https://github.com/Mindpool-Labs/mindpool-fips",
+    "https://github.com/Mindpool-Labs/neuronos",
+]

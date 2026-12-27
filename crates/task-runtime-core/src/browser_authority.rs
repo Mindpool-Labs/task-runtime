@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use ring::rand::{SecureRandom as _, SystemRandom};
+use crate::ed25519::{Signature, Signer as _, SigningKey, VerifyingKey};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 

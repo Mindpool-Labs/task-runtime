@@ -82,6 +82,9 @@ pub enum ReasonCode {
     /// The local principal lacks the required role.
     #[error("AUTH_ROLE_DENIED")]
     AuthRoleDenied,
+    /// A required independent authorization was missing or refused.
+    #[error("AUTHORITY_DENIED")]
+    AuthorityDenied,
     /// The schema or digest suite is unsupported.
     #[error("SCHEMA_UNSUPPORTED")]
     SchemaUnsupported,
@@ -255,6 +258,7 @@ impl ReasonCode {
         match self {
             Self::AuthPeerUnmapped
             | Self::OrgIssuerUnauthorized
+            | Self::AuthorityDenied
             | Self::AuthRoleDenied
             | Self::CoordinatorAuthRejected
             | Self::AttestationUntrusted => Retry::AfterConfigurationChange,
@@ -327,7 +331,7 @@ impl ReasonCode {
     /// Returns the exact condition text that governs retry for this reason.
     pub fn retry_condition(&self) -> &'static str {
         match self {
-            Self::AuthPeerUnmapped | Self::OrgIssuerUnauthorized | Self::AuthRoleDenied => {
+            Self::AuthPeerUnmapped | Self::OrgIssuerUnauthorized | Self::AuthorityDenied | Self::AuthRoleDenied => {
                 "Not retryable until local role configuration or caller principal changes."
             }
             Self::SchemaUnsupported | Self::OrgPolicyOrgMismatch | Self::InputAmbiguous | Self::UnknownSecurityField => {
@@ -422,6 +426,11 @@ mod tests {
     #[test]
     fn every_reason_has_the_specified_spelling_and_retry_rule() {
         let rows = [
+            (
+                ReasonCode::AuthorityDenied,
+                "AUTHORITY_DENIED",
+                Retry::AfterConfigurationChange,
+            ),
             (
                 ReasonCode::AuthPeerUnmapped,
                 "AUTH_PEER_UNMAPPED",
@@ -694,7 +703,7 @@ mod tests {
         ];
         // This count guards row drift, not variant coverage: it counts `rows`, not the enum, so a
         // variant added without a row here is still untested. Add the row when adding a variant.
-        assert_eq!(rows.len(), 57);
+        assert_eq!(rows.len(), 58);
         for (reason, spelling, retry) in rows {
             assert_eq!(reason.to_string(), spelling);
             assert_eq!(

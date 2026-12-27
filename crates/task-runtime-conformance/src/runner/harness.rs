@@ -911,6 +911,7 @@ fn runtime_config(
     message_overhead_units: u64,
 ) -> RuntimeConfig {
     RuntimeConfig {
+        authority_hardening: task_runtime_runtime::config::AuthorityHardening::Standard,
         state_dir,
         harness_command: vec!["/usr/bin/true".to_owned()],
         workflows: vec![fixtures.workflow()],

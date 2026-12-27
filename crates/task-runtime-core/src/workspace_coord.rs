@@ -7,12 +7,11 @@
 
 use std::collections::HashMap;
 
-use curve25519_dalek::constants::X25519_BASEPOINT;
-use curve25519_dalek::montgomery::MontgomeryPoint;
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use ring::hmac;
-use ring::rand::{SecureRandom as _, SystemRandom};
+use crate::ed25519::{Signature, Signer as _, SigningKey, VerifyingKey};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -480,7 +479,13 @@ pub fn compute_salted_commitment(
 /// Derives the 32-byte X25519 public key corresponding to a 32-byte private scalar.
 #[must_use]
 pub fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
-    X25519_BASEPOINT.mul_clamped(*secret).to_bytes()
+    PrivateKey::from_private_key(&X25519, secret)
+        .expect("X25519 private key")
+        .compute_public_key()
+        .expect("fixed-length X25519 scalar")
+        .as_ref()
+        .try_into()
+        .expect("X25519 public key")
 }
 
 /// Seals a valid UTF-8 JSON task payload into an [`HpkeTaskEnvelopeV1`] using fresh OS
@@ -661,13 +666,20 @@ fn x25519_dh(secret: &[u8; 32], peer_public: &[u8; 32]) -> Result<Zeroizing<[u8;
     if is_all_zero(peer_public) {
         return Err(ReasonCode::InputAmbiguous);
     }
-    let shared = MontgomeryPoint(*peer_public)
-        .mul_clamped(*secret)
-        .to_bytes();
-    if is_all_zero(&shared) {
+    let mut shared = Zeroizing::new([0u8; 32]);
+    agree(
+        &PrivateKey::from_private_key(&X25519, secret).map_err(|_| ReasonCode::InputAmbiguous)?,
+        UnparsedPublicKey::new(&X25519, peer_public),
+        ReasonCode::InputAmbiguous,
+        |b| {
+            shared.copy_from_slice(b);
+            Ok(())
+        },
+    )?;
+    if is_all_zero(shared.as_ref()) {
         return Err(ReasonCode::InputAmbiguous);
     }
-    Ok(Zeroizing::new(shared))
+    Ok(shared)
 }
 
 fn hpke_extract_and_expand(

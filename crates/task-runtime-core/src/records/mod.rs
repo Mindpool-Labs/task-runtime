@@ -259,6 +259,7 @@ fn parse_reason_code(value: &str) -> Option<ReasonCode> {
         "ORG_POLICY_ORG_MISMATCH" => OrgPolicyOrgMismatch,
         "AUTH_PEER_UNMAPPED" => AuthPeerUnmapped,
         "AUTH_ROLE_DENIED" => AuthRoleDenied,
+        "AUTHORITY_DENIED" => AuthorityDenied,
         "SCHEMA_UNSUPPORTED" => SchemaUnsupported,
         "INPUT_AMBIGUOUS" => InputAmbiguous,
         "UNKNOWN_SECURITY_FIELD" => UnknownSecurityField,

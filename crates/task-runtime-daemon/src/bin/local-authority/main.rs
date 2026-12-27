@@ -24,7 +24,6 @@ mod transport;
 mod workspace;
 
 use clap::Parser;
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,6 +34,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use task_runtime_core::ed25519::{SigningKey, VerifyingKey};
 use task_runtime_core::{base64::standard_decode, canonical, workspace_coord::*};
 use task_runtime_store::local_authority::AuthorityLedger;
 use workspace::{Admission, Workspace};
@@ -63,7 +63,7 @@ fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).map_err(|_| BAD)
 }
 fn random_id() -> Result<String> {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0; 32];
     SystemRandom::new().fill(&mut bytes).map_err(|_| BUSY)?;
     Ok(hex::encode(bytes))

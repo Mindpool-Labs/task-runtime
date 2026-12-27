@@ -147,16 +147,16 @@ fn admit(found: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, TransportError> {
     Ok(found)
 }
 
-/// Builds the client configuration with the classical ring provider. The provider has no
-/// post-quantum key exchange, which this transport does not use.
-#[allow(deprecated)]
+/// Build a TLS 1.3 client with a fresh handshake on every connection.
 fn client_config(roots: RootCertStore) -> Result<ClientConfig, ReasonCode> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| ReasonCode::DependencyUnavailable)?
         .with_root_certificates(roots)
-        .with_no_client_auth())
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(config)
 }
 
 #[async_trait]

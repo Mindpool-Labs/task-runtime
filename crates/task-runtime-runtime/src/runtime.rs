@@ -83,6 +83,7 @@ type RunLocks = BTreeMap<(Id, u8), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// The shared state of one runtime.
 pub(crate) struct Inner {
+    pub(crate) confirmation: tokio::sync::Mutex<()>,
     pub(crate) gateway: crate::mcp::Gateway,
     pub(crate) store: Store,
     pub(crate) lineage_ready: tokio::sync::OnceCell<()>,
@@ -171,6 +172,21 @@ impl Runtime {
         config: RuntimeConfig,
         lock: StateDirLock,
     ) -> Result<Self, RuntimeError> {
+        use neuronos_crypto_fips::{startup_self_test, FipsPolicy};
+        startup_self_test(if cfg!(feature = "fips") {
+            FipsPolicy::Required
+        } else {
+            FipsPolicy::RequiredOrDevOverride {
+                allow_unvalidated_dev: true,
+            }
+        })
+        .map_err(|_| from_reason(ReasonCode::AuthorityDenied))?;
+        if let crate::AuthorityHardening::NeuronOsStrict(strict) = &config.authority_hardening {
+            strict.validate()?;
+            if let Some(path) = strict.checkpoint_sink.checkpoint_path() {
+                crate::checkpoint::validate_path(path, &config.state_dir)?;
+            }
+        }
         if !config.state_dir.is_absolute() {
             return Err(error(
                 ReasonCode::InputAmbiguous,
@@ -233,6 +249,7 @@ impl Runtime {
             .map_err(from_store)?;
         Ok(Self {
             inner: Arc::new(Inner {
+                confirmation: tokio::sync::Mutex::new(()),
                 gateway: crate::mcp::Gateway::new()?,
                 recovery_required: std::sync::atomic::AtomicBool::new(recovering),
                 store,

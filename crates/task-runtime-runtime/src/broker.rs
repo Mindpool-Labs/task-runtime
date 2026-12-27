@@ -13,7 +13,8 @@
 //! 3. Record the intent: the claim, the approval, and the reservation, in one transaction.
 //! 4. Reload the attempt, rebuild the binding, check the grant again, and repeat every check of the
 //!    execution profile against the stored rows and the current reads. Then commit the dispatch marker.
-//! 5. Only after the marker, resolve the action, load the credential once, and send.
+//! 5. Confirm strict markers and check imported authority online. Only then resolve the action,
+//!    load the credential and consume the permit at the send boundary.
 //! 6. Record the answer in one transaction, with its settlement and the task.
 //! 7. Return the receipt after that transaction commits.
 //!
@@ -23,7 +24,7 @@
 //! reconciliation.
 //!
 //! No store call runs inside a transaction closure of this module, no network call runs inside a
-//! transaction, and no lock is held across an await.
+//! transaction. Strict confirmations share an asynchronous lock across marker and sink I/O.
 
 use crate::actions::{approval_id_for, attempt_object};
 use crate::authority::{entries_of, reservation_request, zero_settlement, Evaluation};
@@ -116,7 +117,7 @@ impl From<RuntimeError> for Halt {
 /// What the dispatch needs from the checks before its intent.
 struct Prepared {
     adapter: Arc<dyn ActionAdapter>,
-    credential_ref: String,
+    credential_ref: Option<String>,
     reservation: ReservationRequest,
     approval: Option<ApprovalUse>,
     now: Instant,
@@ -283,6 +284,12 @@ impl Runtime {
             Err(halt) => return Err(self.close_ready(&attempt, version, halt)),
         };
 
+        // Intent consumes the approval. Refuse a full sink before reserving it.
+        if let Some(cfg) = self.strict() {
+            let (live, counts) =
+                self.read(|tx| Ok((tx.live_authorizations()?, tx.hardware_counts()?)))?;
+            cfg.checkpoint_sink.check_capacity(&live, &counts)?;
+        }
         let intent = IntentRequest {
             action_id: attempt.action_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
@@ -298,7 +305,10 @@ impl Runtime {
         if let Err(e) = self.admit_grant(&grant).await {
             return Err(self.close_ready(&attempt, version, e.into()));
         }
-        let recorded = match self.inner.store.record_intent(&intent) {
+        let recorded = match self.inner.store.immediate(|tx| {
+            self.restrict_votes(tx, &attempt)?;
+            tx.record_verified_intent(&intent)
+        }) {
             Ok(outcome) => outcome,
             // No intent was committed. Further votes must name this exact attempt.
             Err(StoreError::Reason(ReasonCode::OrgThresholdUnsatisfied)) => {
@@ -321,7 +331,7 @@ impl Runtime {
             ));
         }
 
-        let marked = match self
+        let (marked, confirmation) = match self
             .mark(
                 &committed,
                 committed_version,
@@ -344,7 +354,17 @@ impl Runtime {
                 "the dispatch stopped after its marker, so the attempt may have been sent",
             ));
         }
-        self.send_and_record(&marked, &prepared, call).await
+        let permit = self.confirm_marker(&marked).await;
+        drop(confirmation);
+        let permit = match permit {
+            Ok(p) => p,
+            Err(e) => {
+                let _lock = self.ledger_lock().await;
+                self.record_answer(&marked, &Answer::not_sent(e.reason_code))?;
+                return Err(e);
+            }
+        };
+        self.send_and_record(&marked, &prepared, call, permit).await
     }
 
     /// Retries an action whose current attempt is known to have had no effect, and returns the
@@ -374,7 +394,7 @@ impl Runtime {
             ));
         }
         match old.state {
-            ActionState::KnownNoEffect => {}
+            ActionState::KnownNoEffect => self.require_signed_closure(&old)?,
             ActionState::ReconcileNeeded => {
                 return Err(from_reason(ReasonCode::ReconciliationRequired))
             }
@@ -544,7 +564,7 @@ impl Runtime {
         let Some(reference) = &old.approval_ref else {
             return Ok(None);
         };
-        if !evaluation.rule.retry_reuses_approval {
+        if self.strict().is_some() || !evaluation.rule.retry_reuses_approval {
             return Ok(None);
         }
         let Some(approval) = self.read(|tx| tx.get_approval(&reference.id))? else {
@@ -646,10 +666,12 @@ impl Runtime {
             .await
             .map_err(from_reason)?;
         check_trust_source(&acceptance, &trust)?;
-        if attempt.adapter_id == task_runtime_core::mcp::ADAPTER {
+        if attempt.adapter_id == task_runtime_core::mcp::ADAPTER
+            || (self.strict().is_some() && adapter.broker_managed_credentials())
+        {
             return Ok(Prepared {
                 adapter,
-                credential_ref: String::new(),
+                credential_ref: None,
                 reservation,
                 approval,
                 now,
@@ -683,7 +705,7 @@ impl Runtime {
         }
         Ok(Prepared {
             adapter,
-            credential_ref,
+            credential_ref: Some(credential_ref),
             reservation,
             approval,
             now,
@@ -757,7 +779,7 @@ impl Runtime {
         committed_version: u64,
         reservation: &StoredReservation,
         call: Option<&mut crate::mcp::Call>,
-    ) -> Result<ActionIntent, RuntimeError> {
+    ) -> Result<(ActionIntent, Option<tokio::sync::MutexGuard<'_, ()>>), RuntimeError> {
         let mut call = call;
         let snapshot = match self.final_check(committed, call.as_deref_mut()).await {
             Ok(checked) => checked,
@@ -789,8 +811,32 @@ impl Runtime {
             actor: RUNTIME_ACTOR.to_owned(),
             now: snapshot.now,
         };
-        match self.inner.store.commit_marker(&request) {
-            Ok(MarkerOutcome::Dispatching(attempt)) => Ok(attempt),
+        let lock = self.ledger_lock().await;
+        match self.inner.store.immediate(|tx| {
+            self.restrict_votes(tx, committed)?;
+            let mut result = tx.commit_marker(&request)?;
+            if let MarkerOutcome::Denied {
+                attempt, receipt, ..
+            } = &mut result
+            {
+                if self.strict().is_some() {
+                    let settlement = zero_settlement(&reservation.reservation.values)
+                        .map_err(|e| StoreError::Reason(e.reason_code))?;
+                    tx.settle_denial(attempt, receipt, settlement, request.now, &request.actor)?;
+                    self.log_outcome(tx, receipt, request.now)?;
+                }
+            }
+            if let MarkerOutcome::Dispatching(a) = &result {
+                self.log_marker(tx, a, reservation, request.now)?;
+                if let Some(cfg) = self.strict() {
+                    cfg.checkpoint_sink
+                        .check_capacity(&tx.live_authorizations()?, &tx.hardware_counts()?)
+                        .map_err(|e| StoreError::Reason(e.reason_code))?;
+                }
+            }
+            Ok(result)
+        }) {
+            Ok(MarkerOutcome::Dispatching(attempt)) => Ok((attempt, lock)),
             Ok(MarkerOutcome::Denied {
                 reason,
                 attempt,
@@ -800,7 +846,10 @@ impl Runtime {
                 // The denial is definite, so the cost is released and the task is freed. The
                 // receipt keeps the reason that the store gave it. A failure here leaves the
                 // closed attempt as it is.
-                let _ = self.release_denied(&attempt, &receipt, &reservation.reservation.values);
+                if self.strict().is_none() {
+                    let _ =
+                        self.release_denied(&attempt, &receipt, &reservation.reservation.values);
+                }
                 Err(refusal)
             }
             Err(failure) => Err(self.close_intent(
@@ -958,9 +1007,18 @@ impl Runtime {
         marked: &ActionIntent,
         prepared: &Prepared,
         call: Option<&mut crate::mcp::Call>,
+        mut permit: crate::ledger::SendPermit,
     ) -> Result<ActionReceipt, RuntimeError> {
+        permit.online_until = match self.require_online_authority(marked).await {
+            Ok(expiry) => expiry,
+            Err(e) => {
+                let _lock = self.ledger_lock().await;
+                self.record_answer(marked, &Answer::not_sent(e.reason_code))?;
+                return Err(e);
+            }
+        };
         let answer = if let Some(c) = call {
-            match self.send_mcp(marked, c).await {
+            match self.send_mcp(marked, c, permit).await {
                 Ok(r) => Answer {
                     response_digest: Some(r.digest),
                     acknowledgement: AckState::Accepted,
@@ -976,8 +1034,9 @@ impl Runtime {
                 Err(_) => Answer::unknown(),
             }
         } else {
-            self.send(marked, prepared).await
+            self.send(marked, prepared, permit).await
         };
+        let _lock = self.ledger_lock().await;
         match self.record_answer(marked, &answer) {
             Ok(receipt) => {
                 if answer.outcome != OutcomeState::Unknown
@@ -1000,7 +1059,12 @@ impl Runtime {
     }
 
     /// Resolves the action, loads the credential once, and sends the attempt.
-    async fn send(&self, marked: &ActionIntent, prepared: &Prepared) -> Answer {
+    async fn send(
+        &self,
+        marked: &ActionIntent,
+        prepared: &Prepared,
+        permit: crate::ledger::SendPermit,
+    ) -> Answer {
         let resolved = match prepared
             .adapter
             .resolve(marked.canonical_parameters.as_value())
@@ -1012,15 +1076,15 @@ impl Runtime {
         if prepared.adapter.version() != marked.adapter_version || !resolves_to(&resolved, marked) {
             return Answer::not_sent(ReasonCode::InputAmbiguous);
         }
-        let credential = match self
-            .inner
-            .adapters
-            .secrets
-            .resolve(&prepared.credential_ref)
-            .await
-        {
-            Ok(credential) => credential,
-            Err(reason) => return Answer::not_sent(reason),
+        if let Err(reason) = permit.check_now(marked, self) {
+            return Answer::not_sent(reason);
+        }
+        let credential = match &prepared.credential_ref {
+            Some(reference) => match self.inner.adapters.secrets.resolve(reference).await {
+                Ok(credential) => credential,
+                Err(reason) => return Answer::not_sent(reason),
+            },
+            None => task_runtime_adapters::traits::Secret::new(Vec::new()),
         };
         let _guard = self.handoff(&marked.task_id).lock_owned().await;
         let grant = match self.load_grant(&marked.grant_ref.id) {
@@ -1063,14 +1127,21 @@ impl Runtime {
             Err(e) => return Answer::not_sent(e.reason_code),
             Ok(false) => {}
         }
+        let permit = match permit.consume(marked, self) {
+            Ok(p) => p,
+            Err(e) => return Answer::not_sent(e),
+        };
         Answer::of(
             crate::governance::handoff_once(
                 _guard,
-                prepared.adapter.dispatch(
+                prepared.adapter.dispatch_with_permit(
                     &resolved,
-                    &marked.operation_id,
-                    &marked.attempt_id,
+                    marked,
+                    &prepared.reservation.values,
                     &credential,
+                    permit
+                        .as_ref()
+                        .map(|p| p as &(dyn std::any::Any + Send + Sync)),
                 ),
             )
             .await,
@@ -1163,10 +1234,7 @@ impl Runtime {
             actor: RUNTIME_ACTOR.to_owned(),
             now,
         };
-        self.inner
-            .store
-            .record_receipt(&request)
-            .map_err(from_store)?;
+        self.record_signed_outcome(&request).map_err(from_store)?;
         Ok(receipt)
     }
 
@@ -1317,10 +1385,7 @@ impl Runtime {
             actor: RUNTIME_ACTOR.to_owned(),
             now,
         };
-        self.inner
-            .store
-            .known_no_effect(&request)
-            .map_err(from_store)
+        self.close_verified(&request).map_err(from_store)
     }
 
     /// Settles every unit of a denied marker at zero and frees the task. The receipt is the one
@@ -1342,18 +1407,16 @@ impl Runtime {
         }
         settled.reservation_disposition = self.disposition_of(&stored, &settlement)?;
         let task = self.task_update(attempt, now, false)?;
-        self.inner
-            .store
-            .record_receipt(&ReceiptRequest {
-                receipt: settled,
-                next_state: ActionState::KnownNoEffect,
-                settlement,
-                task,
-                reply: None,
-                actor: RUNTIME_ACTOR.to_owned(),
-                now,
-            })
-            .map_err(from_store)?;
+        self.record_signed_outcome(&ReceiptRequest {
+            receipt: settled,
+            next_state: ActionState::KnownNoEffect,
+            settlement,
+            task,
+            reply: None,
+            actor: RUNTIME_ACTOR.to_owned(),
+            now,
+        })
+        .map_err(from_store)?;
         Ok(())
     }
 }

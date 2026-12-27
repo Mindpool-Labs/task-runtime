@@ -1,4 +1,5 @@
 //! Signed organization policy and operation limits.
+use crate::ed25519::{Signature, VerifyingKey};
 use crate::{
     canonical,
     digest::Digest,
@@ -6,7 +7,6 @@ use crate::{
     reason::ReasonCode,
     strict_json::{self, StrictMode},
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use ReasonCode::InputAmbiguous as Invalid;

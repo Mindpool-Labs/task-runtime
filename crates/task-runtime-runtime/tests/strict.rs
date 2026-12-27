@@ -1,0 +1,1056 @@
+//! Live hardware authorization, dispatch and restore tests.
+mod support;
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
+};
+use neuronos_crypto_fips::{FipsEd25519Verifier, FipsHasher};
+use neuronos_crypto_traits::{Hasher, SecretBytes};
+use neuronos_receipts::*;
+use serde_json::json;
+use std::{fs, path::Path, sync::Arc};
+use support::*;
+use task_runtime_adapters::fakes::target::Script;
+use task_runtime_core::{
+    base64::url_encode,
+    ed25519::{Signer, SigningKey},
+    reason::ReasonCode,
+    records::{action_intent::ActionIntent, action_receipt::OutcomeState},
+    roles::Role,
+};
+use task_runtime_runtime::*;
+const SECOND: u32 = 2011;
+const N: u32 = 401;
+fn public(n: u8) -> [u8; 32] {
+    SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()
+}
+enum Key {
+    Ed(u8),
+    Ec(EcdsaKeyPair),
+}
+impl Key {
+    fn new(ec: bool, n: u8) -> Self {
+        if ec {
+            Self::Ec(EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap())
+        } else {
+            Self::Ed(n)
+        }
+    }
+    fn enrollment(&self, name: &str, owner: &str, role: Role) -> (String, EnrolledHardwareKey) {
+        let (algorithm, public_key) = match self {
+            Self::Ed(n) => (HardwareKeyAlgorithm::Ed25519, public(*n).to_vec()),
+            Self::Ec(k) => (
+                HardwareKeyAlgorithm::Es256,
+                k.public_key().as_ref().to_vec(),
+            ),
+        };
+        (
+            name.into(),
+            EnrolledHardwareKey {
+                credential_id: name.into(),
+                owner_subject: owner.into(),
+                algorithm,
+                public_key,
+                allowed_roles: [role].into(),
+            },
+        )
+    }
+    fn assertion(&self, id: &str, c: [u8; 32], count: u32) -> HardwareKeySubmission {
+        let client_data_json=serde_json::to_vec(&json!({"type":"webauthn.get","origin":"https://runtime.example","challenge":url_encode(&c)})).unwrap();
+        let mut authenticator_data = FipsHasher.sha256(b"runtime.example").to_vec();
+        authenticator_data.push(5);
+        authenticator_data.extend(count.to_be_bytes());
+        let signed = [
+            authenticator_data.as_slice(),
+            &FipsHasher.sha256(&client_data_json),
+        ]
+        .concat();
+        let signature = match self {
+            Self::Ed(n) => SigningKey::from_bytes(&[*n; 32])
+                .sign(&signed)
+                .to_bytes()
+                .to_vec(),
+            Self::Ec(k) => k
+                .sign(&SystemRandom::new(), &signed)
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+        };
+        HardwareKeySubmission {
+            credential_id: id.into(),
+            authenticator_data,
+            client_data_json,
+            signature,
+        }
+    }
+}
+fn open(
+    path: &Path,
+    state: &Path,
+) -> Result<FileExternalCheckpointSink, task_runtime_core::error::RuntimeError> {
+    FileExternalCheckpointSink::open_existing(
+        path.to_owned(),
+        state,
+        "checkpoint".into(),
+        SecretBytes::new(vec![31; 32]),
+    )
+}
+fn setup(
+    ec: bool,
+    adapter: Option<Arc<ShiftingAdapter>>,
+) -> (Harness, Arc<LaneWorkspace>, Key, Key) {
+    setup_with_hook(ec, adapter, None)
+}
+fn setup_with_hook(
+    ec: bool,
+    adapter: Option<Arc<ShiftingAdapter>>,
+    hook: Option<Arc<Hook>>,
+) -> (Harness, Arc<LaneWorkspace>, Key, Key) {
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let mut setup = lane_setup(&lanes);
+    setup.lifecycle_hook = hook;
+    if let Some(adapter) = adapter {
+        setup.action_adapter = Some(adapter)
+    }
+    let mut h = Harness::build(setup);
+    let roles = fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+    h.write_role_map(&format!("{roles}\n[[entries]]\nuid = {SECOND}\nroles = [\"issuer\"]\nperson_subject = \"local:issuer\"\norg_ids = [\"{ORG}\"]\n"));
+    let (ledger, epoch) = h.runtime.hardware_identity().unwrap();
+    let sink = FileExternalCheckpointSink::provision_new(
+        h.dir.path().join("checkpoint"),
+        &h.state_dir,
+        "checkpoint".into(),
+        SecretBytes::new(vec![31; 32]),
+        &ledger,
+        &epoch,
+    )
+    .unwrap();
+    let issuer = Key::new(ec, 8);
+    let approver = Key::new(!ec, 9);
+    let mut own = Key::Ed(10).enrollment("self", "local:operator-1", Role::Issuer);
+    own.1.allowed_roles.insert(Role::Approver);
+    let cfg = NeuronOsStrictConfig::new(
+        "runtime.example".into(),
+        "https://runtime.example".into(),
+        [
+            issuer.enrollment("issue", "local:issuer", Role::Issuer),
+            approver.enrollment("approve", "local:operator-4", Role::Approver),
+            own,
+        ]
+        .into(),
+        Arc::new(sink),
+        "writer".into(),
+        SecretBytes::new(vec![30; 32]),
+        "checkpoint".into(),
+        public(31),
+    );
+    h.config.authority_hardening = AuthorityHardening::NeuronOsStrict(cfg);
+    h.runtime = h.restart();
+    (h, lanes, issuer, approver)
+}
+async fn ready(ec: bool, adapter: Option<Arc<ShiftingAdapter>>) -> (Fixture, ActionIntent) {
+    let (h, lanes, issuer, approver) = setup(ec, adapter);
+    let rt = &h.runtime;
+    rt.create_task(&principal(ISSUER), create_request(N))
+        .await
+        .unwrap();
+    let request = grant_request(N, N);
+    let (ledger, epoch) = rt.hardware_identity().unwrap();
+    let policy = h.parts.policy.current(&request.org_id).await.unwrap();
+    let challenge =
+        grant_hardware_challenge(&request, &policy.policy_digest, &ledger, &epoch, "first")
+            .unwrap();
+    assert_eq!(
+        rt.issue_grant(&principal(SECOND), &task_id(N), request.clone())
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    assert_eq!(
+        rt.issue_grant_with_hardware_key(
+            &principal(ISSUER),
+            request.clone(),
+            "first",
+            &Key::Ed(10).assertion("self", challenge, 1)
+        )
+        .await
+        .unwrap_err()
+        .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    for count in [0, 1] {
+        let result = rt
+            .issue_grant_with_hardware_key(
+                &principal(SECOND),
+                request.clone(),
+                "first",
+                &issuer.assertion("issue", challenge, count),
+            )
+            .await;
+        assert_eq!(result.is_ok(), count == 1, "{result:?}");
+    }
+    let mut replay = request.clone();
+    replay.grant_version += 1;
+    let proof = issuer.assertion(
+        "issue",
+        grant_hardware_challenge(&replay, &policy.policy_digest, &ledger, &epoch, "second")
+            .unwrap(),
+        1,
+    );
+    assert_eq!(
+        rt.issue_grant_with_hardware_key(&principal(SECOND), replay, "second", &proof)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    let run = rt
+        .start_task(&principal(ISSUER), &task_id(N))
+        .await
+        .unwrap()
+        .run;
+    let lane = lanes.take_lane();
+    let proposed = rt
+        .propose_action(&task_id(N), 1, merge_action(42), "merge_change", "proposal")
+        .await
+        .unwrap();
+    let id = actions::approval_id_for(&proposed.attempt_id);
+    let who = principal(APPROVER);
+    let view = rt.get_approval_request(&who, &id).await.unwrap();
+    let expiry = at(NOW).plus_seconds(60);
+    let c =
+        approval_hardware_challenge(&view.core_digest, &id, &view.nonce, expiry, &ledger, &epoch)
+            .unwrap();
+    assert_eq!(
+        rt.submit_approval(&who, &id, &view.nonce, "approve")
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    let roles = fs::read_to_string(h.dir.path().join("role-map.toml")).unwrap();
+    h.write_role_map(&roles.replace("local:operator-4", "local:operator-1"));
+    let refused = rt
+        .submit_approval_with_hardware_key(
+            &who,
+            &id,
+            &view.nonce,
+            "approve",
+            expiry,
+            &Key::Ed(10).assertion("self", c, 1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason_code, ReasonCode::AuthorityDenied);
+    h.write_role_map(&roles);
+    let proof = approver.assertion("approve", c, 1);
+    let mut bad = proof.clone();
+    bad.authenticator_data[32] = 1;
+    assert!(rt
+        .submit_approval_with_hardware_key(&who, &id, &view.nonce, "approve", expiry, &bad)
+        .await
+        .is_err());
+    rt.submit_approval_with_hardware_key(&who, &id, &view.nonce, "approve", expiry, &proof)
+        .await
+        .unwrap();
+    assert!(rt
+        .submit_approval_with_hardware_key(&who, &id, &view.nonce, "approve", expiry, &proof)
+        .await
+        .is_err());
+    let a = h.attempt(&proposed.action_id);
+    (
+        Fixture {
+            h,
+            lanes,
+            _lane: lane,
+            _run: run,
+            n: N,
+        },
+        a,
+    )
+}
+#[tokio::test]
+async fn both_algorithms_bind_each_role_and_export_an_unconfirmed_outcome() {
+    for ec in [false, true] {
+        let (f, a) = ready(ec, None).await;
+        assert_eq!(
+            f.dispatch(&a).await.unwrap().outcome_state,
+            OutcomeState::Succeeded
+        );
+        let (entries, cp) = f.h.runtime.export_neuronos_receipts().await.unwrap();
+        let cp = cp.unwrap();
+        let keys = TrustKeys {
+            writer: TrustedKey {
+                id: "writer",
+                public_key: &public(30),
+            },
+            checkpoint: TrustedKey {
+                id: "checkpoint",
+                public_key: &public(31),
+            },
+        };
+        let report = verify_receipt_chain(
+            &entries,
+            Some(&cp),
+            &cp.ledger_id,
+            &cp.database_epoch,
+            None,
+            None,
+            None,
+            keys,
+            &FipsHasher,
+            &FipsEd25519Verifier,
+        );
+        assert_eq!(
+            report.status,
+            VerificationStatus::VerifiedWithUnconfirmedSuffix
+        );
+        assert_eq!(report.verified_head_seq, 6);
+        assert_eq!(report.confirmed_checkpoint_seq, Some(5));
+        assert_eq!(report.checkpoint_key_id.as_deref(), Some("checkpoint"));
+        assert_eq!(report.unconfirmed_suffix_count, 1);
+        let reopened = open(&f.h.dir.path().join("checkpoint"), &f.h.state_dir).unwrap();
+        assert_eq!(
+            reopened.export_receipts().await.unwrap(),
+            (entries[..5].to_vec(), cp)
+        );
+    }
+}
+#[tokio::test]
+async fn restore_live_sqlite_cannot_repeat_a_confirmed_write() {
+    let (f, a) = ready(false, None).await;
+    let backup = f.h.dir.path().join("before.db");
+    f.h.admin.backup_into(&backup).unwrap();
+    f.dispatch(&a).await.unwrap();
+    let mut db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+    db.restore(
+        rusqlite::MAIN_DB,
+        &backup,
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .unwrap();
+    assert_eq!(f.h.attempt(&a.action_id).state, a.state);
+    let err = f.dispatch(&a).await.unwrap_err();
+    assert_eq!(err.reason_code, ReasonCode::AuthorityDenied);
+    assert_eq!(f.h.target.sent(), 1);
+    assert_eq!(f.h.secrets.calls_for(CREDENTIAL).len(), 1);
+    assert_eq!(
+        f.h.receipt_of(&f.h.attempt(&a.action_id))
+            .unwrap()
+            .outcome_state,
+        OutcomeState::KnownNoEffect
+    );
+}
+#[tokio::test]
+async fn unavailable_sink_stops_before_secret_resolution() {
+    let (f, a) = ready(true, None).await;
+    fs::remove_file(f.h.dir.path().join("checkpoint")).unwrap();
+    fs::create_dir(f.h.dir.path().join("checkpoint")).unwrap();
+    assert!(f.dispatch(&a).await.is_err());
+    assert_eq!(f.h.target.sent(), 0);
+    assert!(f.h.secrets.calls_for(CREDENTIAL).is_empty());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_unit_race_and_lost_response_retain_one_hold() {
+    let (f, a) = ready(true, None).await;
+    f.h.target.set_script(Script::LostResponseAfterAccept);
+    let run = |rt: runtime::Runtime, a: ActionIntent| {
+        tokio::spawn(async move { rt.dispatch(&a.task_id, &a.action_id).await })
+    };
+    let (first, second) = tokio::join!(
+        run(f.h.runtime.clone(), a.clone()),
+        run(f.h.runtime.clone(), a.clone())
+    );
+    let answers = [first.unwrap(), second.unwrap()];
+    assert_eq!(
+        answers.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{answers:?}"
+    );
+    assert_eq!(
+        answers.into_iter().flatten().next().unwrap().outcome_state,
+        OutcomeState::Unknown
+    );
+    assert!(f.dispatch(&a).await.is_err());
+    assert_eq!(f.h.target.sent(), 1);
+    assert_eq!(f.ledger(&a, "operations"), (1, 0));
+    assert_eq!(
+        f.h.runtime
+            .export_neuronos_receipts()
+            .await
+            .unwrap()
+            .0
+            .last()
+            .unwrap()
+            .kind,
+        ReceiptKind::DispatchOutcomeUnknown
+    );
+}
+#[tokio::test]
+async fn changed_destination_payload_or_policy_prevents_send() {
+    for shift in [Shift::Target, Shift::Parameters, Shift::None] {
+        let adapter = ShiftingAdapter::new();
+        let (f, a) = ready(false, Some(adapter.clone())).await;
+        adapter.shift(shift);
+        if shift == Shift::None {
+            f.h.write_policy(|v| {
+                v["rules"][0]["targets"] = json!(["https://changes.example.com/group/project/43"])
+            });
+        }
+        assert!(f.dispatch(&a).await.is_err());
+        assert_eq!(adapter.sends(), 0);
+        assert!(f.h.secrets.calls_for(CREDENTIAL).is_empty());
+    }
+}
+#[test]
+fn sink_rejects_symlinks_state_paths_oversize_and_invalid_files() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    assert!(open(&state.join("cp"), &state).is_err());
+    assert!(open(Path::new("relative"), &state).is_err());
+    let path = root.join("cp");
+    fs::write(&path, b"{}").unwrap();
+    assert!(open(&path, &state).is_err());
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(open(&path, &state).is_err());
+    let link = root.join("link");
+    std::os::unix::fs::symlink(root, &link).unwrap();
+    assert!(open(&link.join("absent"), &state).is_err());
+    let leaf = root.join("leaf");
+    std::os::unix::fs::symlink(root.join("absent"), &leaf).unwrap();
+    assert!(open(&leaf, &state).is_err());
+}
+
+#[tokio::test]
+async fn delayed_credential_cannot_use_an_expired_checkpoint() {
+    let (f, a) = ready(false, None).await;
+    let clock = f.h.clock.clone();
+    f.h.secrets
+        .resolve_hook
+        .arm(1, move || clock.set(at(NOW).plus_seconds(31), 31_000, 1));
+    let receipt = f.dispatch(&a).await.unwrap();
+    assert_eq!(receipt.outcome_state, OutcomeState::KnownNoEffect);
+    assert_eq!(
+        receipt.outcome_reason_code,
+        Some(ReasonCode::AuthorityDenied)
+    );
+    assert_eq!(f.h.target.sent(), 0);
+}
+
+#[test]
+fn invalid_configuration_and_shared_signers_are_refused_at_startup() {
+    let (mut h, _, _, _) = setup(true, None);
+    let AuthorityHardening::NeuronOsStrict(base) = h.config.authority_hardening.clone() else {
+        unreachable!()
+    };
+    assert!(base.require_separation_from_initiator);
+    for i in 0..9 {
+        let mut cfg = base.clone();
+        match i {
+            0 => cfg.rp_id.clear(),
+            1 => cfg.expected_origin = "http://runtime.example".into(),
+            2 => cfg.enrolled_keys.clear(),
+            3 => cfg
+                .enrolled_keys
+                .get_mut("approve")
+                .unwrap()
+                .public_key
+                .clear(),
+            4 => cfg.enrolled_keys.get_mut("issue").unwrap().public_key[0] = 2,
+            5 => cfg.receipt_signing_seed = SecretBytes::new(vec![0; 31]),
+            6 => cfg.checkpoint_verifying_key_id = cfg.receipt_signing_key_id.clone(),
+            7 => cfg.checkpoint_verifying_key = public(30),
+            _ => cfg.expected_origin = "https://runtime.example/".into(),
+        }
+        h.config.authority_hardening = AuthorityHardening::NeuronOsStrict(cfg);
+        let e = h.try_restart_with_lock(h.lock.clone()).err().unwrap();
+        assert_eq!(e.reason_code, ReasonCode::AuthorityDenied);
+        if matches!(i, 6 | 7) {
+            assert!(e.message.contains("KeySeparation"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_checkpoint_refuses_restart_and_dispatch() {
+    let (f, a) = ready(false, None).await;
+    let path = f.h.dir.path().join("checkpoint");
+    assert!(path.is_file());
+    let backup = f.h.dir.path().join("pre-write.db");
+    f.h.admin.backup_into(&backup).unwrap();
+    f.dispatch(&a).await.unwrap();
+    let mut db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+    db.restore(
+        rusqlite::MAIN_DB,
+        &backup,
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(open(&path, &f.h.state_dir).is_err());
+    assert!(f.dispatch(&a).await.is_err());
+    assert_eq!(f.h.target.sent(), 1);
+}
+
+use runtime::Runtime;
+use task_runtime_core::local_api::OrgVote;
+
+async fn issue(h: &Harness, rt: &Runtime, n: u32, count: u32, unit: Option<&str>) {
+    rt.create_task(&principal(ISSUER), create_request(n))
+        .await
+        .unwrap();
+    let mut request = grant_request(n, n);
+    request.org_unit_id = unit.map(str::to_owned);
+    let (ledger, epoch) = rt.hardware_identity().unwrap();
+    let policy = h.parts.policy.current(&request.org_id).await.unwrap();
+    let nonce = format!("grant-{n}");
+    let c =
+        grant_hardware_challenge(&request, &policy.policy_digest, &ledger, &epoch, &nonce).unwrap();
+    rt.issue_grant_with_hardware_key(
+        &principal(SECOND),
+        request,
+        &nonce,
+        &Key::Ed(8).assertion("issue", c, count),
+    )
+    .await
+    .unwrap();
+}
+async fn propose(rt: &Runtime, lanes: &LaneWorkspace, n: u32) -> (Run, Lane, ActionIntent) {
+    let run = rt
+        .start_task(&principal(ISSUER), &task_id(n))
+        .await
+        .unwrap()
+        .run;
+    let lane = lanes.take_lane();
+    let a = rt
+        .propose_action(
+            &task_id(n),
+            1,
+            merge_action(42),
+            "merge_change",
+            &format!("proposal-{n}"),
+        )
+        .await
+        .unwrap();
+    (run, lane, a)
+}
+async fn approve(rt: &Runtime, key: &Key, a: &ActionIntent, count: u32) {
+    let who = principal(APPROVER);
+    let id = actions::approval_id_for(&a.attempt_id);
+    let v = rt.get_approval_request(&who, &id).await.unwrap();
+    let (ledger, epoch) = rt.hardware_identity().unwrap();
+    let expiry = at(NOW).plus_seconds(300);
+    let c = approval_hardware_challenge(&v.core_digest, &id, &v.nonce, expiry, &ledger, &epoch)
+        .unwrap();
+    rt.submit_approval_with_hardware_key(
+        &who,
+        &id,
+        &v.nonce,
+        &format!("decision-{id}"),
+        expiry,
+        &key.assertion("approve", c, count),
+    )
+    .await
+    .unwrap();
+}
+fn without(h: &Harness, key: &str) -> Runtime {
+    h.restart_with(|config| {
+        let AuthorityHardening::NeuronOsStrict(cfg) = &mut config.authority_hardening else {
+            unreachable!()
+        };
+        cfg.enrolled_keys.remove(key);
+    })
+}
+#[tokio::test]
+async fn revoked_grant_or_approval_cannot_dispatch() {
+    for revoked in ["issue", "approve", "control"] {
+        let (h, lanes, _, key) = setup(false, None);
+        issue(&h, &h.runtime, N, 1, None).await;
+        let rt = without(&h, revoked);
+        let (_run, _lane, a) = propose(&rt, &lanes, N).await;
+        approve(&h.runtime, &key, &a, 1).await;
+        let result = rt.dispatch(&a.task_id, &a.action_id).await;
+        if revoked == "control" {
+            assert_eq!(result.unwrap().outcome_state, OutcomeState::Succeeded)
+        } else {
+            assert_eq!(result.unwrap_err().reason_code, ReasonCode::AuthorityDenied);
+            assert_eq!(h.target.sent(), 0);
+            assert_eq!(
+                rt.retry(&a.task_id, &a.action_id)
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::ApprovalRequired
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn supported_restore_quarantines_replay_and_allows_fresh_work() {
+    let (h, lanes, _, key) = setup(false, None);
+    let admin = principal(RUNTIME_ADMIN);
+    let backup = h.dir.path().join("backup");
+    h.runtime.backup(&admin, &backup).await.unwrap();
+    issue(&h, &h.runtime, N, 1, None).await;
+    let (_run, _lane, a) = propose(&h.runtime, &lanes, N).await;
+    approve(&h.runtime, &key, &a, 1).await;
+    h.runtime.dispatch(&a.task_id, &a.action_id).await.unwrap();
+    let old = h.runtime.hardware_identity().unwrap();
+    let dir = h.dir.path().join("restored");
+    restore::restore_state(&backup, &dir).unwrap();
+    let (rt, reader) = h.runtime_over(&dir);
+    rt.begin_restore(&admin).await.unwrap();
+    let new = rt.hardware_identity().unwrap();
+    assert_eq!(new.0, old.0);
+    assert_ne!(new.1, old.1);
+    assert_eq!(
+        reader.read(|tx| tx.get_hw_sign_count("approve")).unwrap(),
+        1
+    );
+    assert!(reader
+        .read(|tx| tx.live_authorizations())
+        .unwrap()
+        .iter()
+        .any(|v| v.reservation.is_some()));
+    assert!(rt.dispatch(&a.task_id, &a.action_id).await.is_err());
+    issue(&h, &rt, N + 1, 2, None).await;
+    let (_run2, _lane2, b) = propose(&rt, &lanes, N + 1).await;
+    approve(&rt, &key, &b, 2).await;
+    assert_eq!(
+        rt.dispatch(&b.task_id, &b.action_id)
+            .await
+            .unwrap()
+            .outcome_state,
+        OutcomeState::Succeeded
+    );
+    let cp = rt.export_neuronos_receipts().await.unwrap().1.unwrap();
+    assert_eq!(cp.epoch_link.unwrap().previous_epoch.as_str(), old.1);
+    assert_eq!(h.target.sent(), 2);
+}
+#[tokio::test]
+async fn strict_retry_requires_signed_no_effect_and_new_approval() {
+    let (h, lanes, _, key) = setup(false, None);
+    issue(&h, &h.runtime, N, 1, None).await;
+    let (_run, _lane, a) = propose(&h.runtime, &lanes, N).await;
+    approve(&h.runtime, &key, &a, 1).await;
+    let clock = h.clock.clone();
+    h.secrets
+        .resolve_hook
+        .arm(1, move || clock.set(at(NOW).plus_seconds(31), 31000, 1));
+    let rt = &h.runtime;
+    assert_eq!(
+        rt.dispatch(&a.task_id, &a.action_id)
+            .await
+            .unwrap()
+            .outcome_state,
+        OutcomeState::KnownNoEffect
+    );
+    assert_eq!(
+        rt.retry(&a.task_id, &a.action_id)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::ApprovalRequired
+    );
+    let b = h.attempt(&a.action_id);
+    assert_ne!(a.attempt_id, b.attempt_id);
+    approve(rt, &key, &b, 2).await;
+    assert_eq!(
+        rt.dispatch(&b.task_id, &b.action_id)
+            .await
+            .unwrap()
+            .outcome_state,
+        OutcomeState::Succeeded
+    );
+    assert!(rt.retry(&b.task_id, &b.action_id).await.is_err());
+    assert_eq!(h.target.sent(), 1);
+    let (f, c) = ready(false, None).await;
+    f.h.target.set_script(Script::LostResponseAfterAccept);
+    assert_eq!(
+        f.dispatch(&c).await.unwrap().outcome_state,
+        OutcomeState::Unknown
+    );
+    assert_eq!(
+        f.h.runtime
+            .retry(&c.task_id, &c.action_id)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::ReconciliationRequired
+    );
+    assert_eq!(f.h.attempt(&c.action_id).attempt_id, c.attempt_id);
+}
+
+#[tokio::test]
+async fn strict_org_votes_require_current_hardware() {
+    use task_runtime_core::org_policy::*;
+    use task_runtime_store::{OpenOptions, Store};
+    const UNIT: &str = "ou_00000000000000000000000000000001";
+    for revoked in [false, true] {
+        let (h, lanes, _, approver) = setup(false, None);
+        h.write_policy(not_required);
+        issue(&h, &h.runtime, N, 1, Some(UNIT)).await;
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let config = OrgConfig {
+            org_id: id(ORG),
+            min_policy_revision: 1,
+            trust_roots: vec![OrgTrustRoot {
+                key_id: "local".into(),
+                purpose: "org_policy".into(),
+                public_key_hex: hex::encode(key.verifying_key().to_bytes()),
+            }],
+        };
+        let writer = Store::open(
+            &h.dir.path().join("store.db"),
+            OpenOptions {
+                busy_timeout_ms: 2000,
+                new_epoch: h.admin.database_epoch().clone(),
+            },
+        )
+        .unwrap()
+        .with_org_config(vec![config])
+        .unwrap();
+        let raw=json!({
+    "org_id":ORG,"schema_version":"1.0","policy_revision":1,
+    "effective_at_unix":1,"expires_at_unix":2000000000,
+    "org_units":[{"org_unit_id":UNIT,"status":"active","parent_unit_id":null}],
+    "role_bindings":[
+      {"org_unit_id":UNIT,"person_subject":"local:issuer","org_role":"unit_owner"},
+      {"org_unit_id":UNIT,"person_subject":"local:operator-4","org_role":"risk_officer"}
+    ],
+    "budget_envelopes":[{"org_unit_id":UNIT,"period_id":"2026-10","unit":"operations","hard_cap":2}],
+    "threshold_rules":[{"org_unit_id":UNIT,"threshold_id":"tr_00000000000000000000000000000001",
+      "action_class":"merge","unit":"operations","min_amount":1,"required_approvals":1,
+      "required_roles":["risk_officer"],"allow_ancestor_approval":false}]
+ }).to_string();
+        let (_, digest) = OrgPolicyBundle::parse(raw.as_bytes()).unwrap();
+        let sig = OrgSignature {
+            key_id: "local".into(),
+            signature_hex: hex::encode(
+                key.sign(format!("{DOMAIN}\n{digest}").as_bytes())
+                    .to_bytes(),
+            ),
+        };
+        writer
+            .immediate(|tx| tx.apply_org_policy(&id(ORG), raw.as_bytes(), &sig, at(NOW)))
+            .unwrap();
+
+        let rt = without(&h, if revoked { "approve" } else { "control" });
+        let (_run, _lane, a) = propose(&rt, &lanes, N).await;
+        let core = rt
+            .rebuild_binding(&a.task_id, &a.action_id)
+            .await
+            .unwrap()
+            .core()
+            .digest()
+            .unwrap();
+        let vote = || OrgVote {
+            action_id: a.action_id.clone(),
+            attempt_id: a.attempt_id.clone(),
+            binding_core_digest: core.clone(),
+        };
+        let who = principal(APPROVER);
+        assert_eq!(
+            h.runtime
+                .org_approve(&who, vote())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        let (ledger, epoch) = rt.hardware_identity().unwrap();
+        let c = org_vote_hardware_challenge(&a.attempt_id, &core, &ledger, &epoch).unwrap();
+        h.runtime
+            .org_approve_with_hardware_key(&who, vote(), &approver.assertion("approve", c, 1))
+            .await
+            .unwrap();
+        let result = rt.dispatch(&a.task_id, &a.action_id).await;
+        if revoked {
+            assert_eq!(
+                result.unwrap_err().reason_code,
+                ReasonCode::OrgThresholdUnsatisfied
+            );
+            assert_eq!(h.target.sent(), 0)
+        } else {
+            assert_eq!(result.unwrap().outcome_state, OutcomeState::Succeeded)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PausingSink {
+    inner: Arc<dyn ExternalCheckpointSink>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl ExternalCheckpointSink for PausingSink {
+    async fn latest_confirmed(
+        &self,
+    ) -> Result<Option<ExternalCheckpoint>, task_runtime_core::error::RuntimeError> {
+        self.inner.latest_confirmed().await
+    }
+    async fn confirm_pre_dispatch(
+        &self,
+        r: task_runtime_runtime::checkpoint::Confirmation<'_>,
+    ) -> Result<ExternalCheckpoint, task_runtime_core::error::RuntimeError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.confirm_pre_dispatch(r).await
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settlement_waits_for_concurrent_confirmation() {
+    use std::time::Duration;
+    let (mut h, lanes, _, key) = setup(false, None);
+    let AuthorityHardening::NeuronOsStrict(cfg) = &mut h.config.authority_hardening else {
+        unreachable!()
+    };
+    let gate = Arc::new(PausingSink {
+        inner: cfg.checkpoint_sink.clone(),
+        entered: Default::default(),
+        release: Default::default(),
+        calls: Default::default(),
+    });
+    cfg.checkpoint_sink = gate.clone();
+    h.runtime = h.restart();
+    let rt = &h.runtime;
+    issue(&h, rt, N, 1, None).await;
+    let (_run, _lane, a) = propose(rt, &lanes, N).await;
+    approve(rt, &key, &a, 1).await;
+    issue(&h, rt, N + 1, 2, None).await;
+    let (_run2, _lane2, b) = propose(rt, &lanes, N + 1).await;
+    approve(rt, &key, &b, 2).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (go, receive) = std::sync::mpsc::channel();
+    h.secrets.resolve_hook.arm(1, move || {
+        entered.send(()).unwrap();
+        receive.recv_timeout(Duration::from_secs(10)).unwrap()
+    });
+    let dispatch = |rt: Runtime, a: ActionIntent| {
+        tokio::spawn(async move { rt.dispatch(&a.task_id, &a.action_id).await })
+    };
+    let mut first = dispatch(rt.clone(), a);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = dispatch(rt.clone(), b);
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    go.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.target.sent() == 0 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut first)
+        .await
+        .is_err());
+    gate.release.notify_one();
+    for task in [first, second] {
+        assert_eq!(
+            task.await.unwrap().unwrap().outcome_state,
+            OutcomeState::Succeeded
+        )
+    }
+    assert_eq!(h.target.sent(), 2);
+}
+
+#[tokio::test]
+async fn invalid_stored_proof_closes_before_marker_and_fresh_retry_succeeds() {
+    let (h, lanes, _, key) = setup(false, None);
+    let rt = &h.runtime;
+    issue(&h, rt, N, 1, None).await;
+    let (_run, _lane, a) = propose(rt, &lanes, N).await;
+    approve(rt, &key, &a, 1).await;
+    let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+    let mut proof: serde_json::Value = serde_json::from_slice(
+        &db.query_row(
+            "SELECT proof FROM hardware_authorizations WHERE credential_id='approve'",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    proof[0]["signature"][0] = json!(proof[0]["signature"][0].as_u64().unwrap() ^ 1);
+    db.execute(
+        "UPDATE hardware_authorizations SET proof=? WHERE credential_id='approve'",
+        [serde_json::to_vec(&proof).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        rt.dispatch(&a.task_id, &a.action_id)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    assert_eq!(h.target.sent(), 0);
+    assert_eq!(
+        rt.retry(&a.task_id, &a.action_id)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::ApprovalRequired
+    );
+    let b = h.attempt(&a.action_id);
+    approve(rt, &key, &b, 2).await;
+    assert_eq!(
+        rt.dispatch(&b.task_id, &b.action_id)
+            .await
+            .unwrap()
+            .outcome_state,
+        OutcomeState::Succeeded
+    );
+    assert_eq!(h.target.sent(), 1);
+}
+
+#[tokio::test]
+async fn genesis_is_exclusive_authenticated_and_outside_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut h, _, _, _) = setup(false, None);
+    let path = h.dir.path().join("checkpoint");
+    let (ledger, epoch) = h.runtime.hardware_identity().unwrap();
+    let provision = |p| {
+        FileExternalCheckpointSink::provision_new(
+            p,
+            &h.state_dir,
+            "checkpoint".into(),
+            SecretBytes::new(vec![31; 32]),
+            &ledger,
+            &epoch,
+        )
+    };
+    let cp = open(&path, &h.state_dir)
+        .unwrap()
+        .latest_confirmed()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cp.confirmed_seq, 0);
+    task_runtime_runtime::checkpoint::verify_genesis(
+        &cp,
+        TrustedKey {
+            id: "checkpoint",
+            public_key: &public(31),
+        },
+    )
+    .unwrap();
+    assert!(provision(path.clone()).is_err());
+    assert!(provision(h.state_dir.join("bad")).is_err());
+    let public_dir = h.dir.path().join("public");
+    fs::create_dir(&public_dir).unwrap();
+    fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(provision(public_dir.join("bad")).is_err());
+    let wrong = FileExternalCheckpointSink::provision_new(
+        h.state_dir.join("separate"),
+        &public_dir,
+        "checkpoint".into(),
+        SecretBytes::new(vec![31; 32]),
+        &ledger,
+        &epoch,
+    )
+    .unwrap();
+    let AuthorityHardening::NeuronOsStrict(cfg) = &mut h.config.authority_hardening else {
+        unreachable!()
+    };
+    cfg.checkpoint_sink = Arc::new(wrong);
+    assert_eq!(
+        h.try_restart_with_lock(h.lock.clone())
+            .err()
+            .unwrap()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+}
+
+#[tokio::test]
+async fn marker_denial_commits_signed_settlement_with_the_closure() {
+    let hook = Arc::new(Hook::default());
+    let (h, lanes, _, key) = setup_with_hook(false, None, Some(hook.clone()));
+    let rt = &h.runtime;
+    issue(&h, rt, N, 1, None).await;
+    let (_run, _lane, a) = propose(rt, &lanes, N).await;
+    approve(rt, &key, &a, 1).await;
+    hook.arm(2, h.withdrawer());
+    assert_eq!(
+        rt.dispatch(&a.task_id, &a.action_id)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::ProfileWithdrawn
+    );
+    let receipt = h.receipt_of(&h.attempt(&a.action_id)).unwrap();
+    assert_eq!(receipt.outcome_state, OutcomeState::KnownNoEffect);
+    assert!(h.task(&a.task_id).unwrap().active_action_id.is_none());
+    let (entries, _) = rt.export_neuronos_receipts().await.unwrap();
+    let last = entries.last().unwrap();
+    assert_eq!(last.kind, ReceiptKind::DispatchOutcomeKnown);
+    assert_eq!(
+        last.payload_digest.as_bytes(),
+        &FipsHasher.sha256(&task_runtime_core::canonical::bytes(&receipt).unwrap())
+    );
+    last.verify(&public(30), &FipsHasher, &FipsEd25519Verifier)
+        .unwrap();
+    assert_eq!(h.target.sent(), 0);
+}
+
+#[tokio::test]
+async fn checkpoint_compacts_and_refuses_exhaustion_before_intent() {
+    let (f, a) = ready(false, None).await;
+    // Simulate high-cardinality retained counter indexes without thousands of ceremonies.
+    let db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+    let pad = |size| {
+        db.execute(
+            "INSERT INTO hardware_key_counters VALUES (?,1)",
+            ["x".repeat(size)],
+        )
+        .unwrap()
+    };
+    pad(3 * 1024 * 1024);
+    assert_eq!(
+        f.dispatch(&a).await.unwrap().outcome_state,
+        OutcomeState::Succeeded
+    );
+    let path = f.h.dir.path().join("checkpoint");
+    let sink = open(&path, &f.h.state_dir).unwrap();
+    let (log, cp) = sink.export_receipts().await.unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].entry_hash, cp.head_hash);
+    assert_eq!(sink.counter_floor("approve").unwrap(), 1);
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        state["state"]["confirmed_attempt_ids"][0],
+        a.attempt_id.as_str()
+    );
+    assert_eq!(
+        state["state"]["confirmed_approval_ids"][0],
+        a.approval_ref.unwrap().id.as_str()
+    );
+
+    let (f, a) = ready(true, None).await;
+    let db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+    db.execute(
+        "INSERT INTO hardware_key_counters VALUES (?,1)",
+        ["x".repeat(4 * 1024 * 1024)],
+    )
+    .unwrap();
+    assert!(f.dispatch(&a).await.is_err());
+    assert_eq!(f.h.attempt(&a.action_id), a);
+    assert!(f.reservation(&a).is_none());
+    assert_eq!(f.h.target.sent(), 0);
+}

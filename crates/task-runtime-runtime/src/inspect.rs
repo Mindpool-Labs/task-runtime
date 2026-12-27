@@ -138,7 +138,7 @@ impl Runtime {
         let marker = self.inner.config.state_dir.join(MARKER_FILE);
         Ok(RuntimeStatus {
             software_version: env!("CARGO_PKG_VERSION").to_owned(),
-            database_epoch: self.inner.store.database_epoch().clone(),
+            database_epoch: self.read(|tx| Ok(Id::parse(&tx.neuron_epoch()?)?))?,
             restore_pending: std::fs::symlink_metadata(marker).is_ok(),
             peer,
         })

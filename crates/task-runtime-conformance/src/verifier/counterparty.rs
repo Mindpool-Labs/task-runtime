@@ -9,10 +9,10 @@ use super::{
     report::AxisResult,
     trust, Anchor, VerifierInputs,
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io::Write, path::Path};
+use task_runtime_core::ed25519::{Signature, VerifyingKey};
 use task_runtime_core::{
     canonical, digest::Digest, ids::Id, instant::Instant, profile::validate_public_key,
 };

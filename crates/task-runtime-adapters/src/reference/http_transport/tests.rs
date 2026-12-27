@@ -35,7 +35,6 @@ struct Fixture {
 
 /// Builds a certificate authority and a leaf for the test host. Keys are generated per run, so
 /// no private key is stored in the repository.
-#[allow(deprecated)]
 fn test_pki() -> (CertificateDer<'static>, ServerConfig) {
     let ca_key = KeyPair::generate().expect("a key is generated");
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("parameters are valid");
@@ -50,13 +49,14 @@ fn test_pki() -> (CertificateDer<'static>, ServerConfig) {
         .signed_by(&leaf_key, &ca, &ca_key)
         .expect("the leaf is signed");
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-    let server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .expect("protocol versions are valid")
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf.der().clone()], key)
-            .expect("the certificate is accepted");
+    let server = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("protocol versions are valid")
+    .with_no_client_auth()
+    .with_single_cert(vec![leaf.der().clone()], key)
+    .expect("the certificate is accepted");
     (ca.der().clone(), server)
 }
 

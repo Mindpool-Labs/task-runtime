@@ -1,7 +1,7 @@
 use super::*;
-use ed25519_dalek::Signer;
 use subtle::ConstantTimeEq;
 use task_runtime_core::base64::standard_encode;
+use task_runtime_core::ed25519::Signer;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -1,4 +1,5 @@
 [package]
+build = "../../scripts/link-provider.rs"
 name = "task-runtime-daemon"
 description = "The local daemon: a Unix-socket API authenticated by kernel peer credentials."
 edition.workspace = true
@@ -8,6 +9,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+neuronos-crypto-fips.workspace = true
+aws-lc-rs.workspace = true
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
@@ -17,8 +20,6 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-ring = { workspace = true }
-ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 
 task-runtime-core = { path = "../task-runtime-core" }
@@ -51,3 +52,6 @@ path = "src/main.rs"
 [[bin]]
 name = "task-runtime-guard"
 path = "src/bin/task-runtime-guard.rs"
+
+[features]
+fips = ["task-runtime-runtime/fips", "task-runtime-adapters/fips", "task-runtime-core/fips", "neuronos-crypto-fips/fips", "aws-lc-rs/fips"]

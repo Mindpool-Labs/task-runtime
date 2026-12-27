@@ -28,6 +28,8 @@ pub struct EvidenceSigningKey {
 /// The settings of one runtime.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    /// Required proof of authority before writes.
+    pub authority_hardening: AuthorityHardening,
     /// The absolute state directory. The input, output, and workspace directories lie below it.
     pub state_dir: PathBuf,
     /// The command that starts the harness in a workspace.
@@ -58,3 +60,7 @@ pub struct RuntimeConfig {
     /// template of the endpoint. The prompt bound of a request counts them.
     pub inference_message_overhead_units: u64,
 }
+
+pub use crate::hardware::{
+    AuthorityHardening, EnrolledHardwareKey, HardwareKeyAlgorithm, NeuronOsStrictConfig,
+};

@@ -1055,6 +1055,67 @@ fn statement_for(item: &CoordinatorFeedItem) -> Option<Result<String, ReasonCode
     }
 }
 
+impl Runtime {
+    /// A feed decision records provenance. It cannot replace a live allow.
+    pub(crate) async fn require_online_authority(
+        &self,
+        a: &task_runtime_core::records::action_intent::ActionIntent,
+    ) -> Result<Option<(u64, u64)>, RuntimeError> {
+        let task = self.load_task(&a.task_id)?;
+        let grant = self.load_grant(&a.grant_ref.id)?;
+        let origin = self.read(|tx| tx.grant_origin(grant.root_id()))?;
+        let imported = task
+            .external_refs
+            .iter()
+            .any(|r| r.coordinator_id.is_some() || r.kind == "coordination");
+        if !imported && origin.is_none() {
+            return Ok(None);
+        }
+        let client = self
+            .inner
+            .coordinator
+            .get()
+            .ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
+        if !names_coordinator(&task, client.coordinator_id())
+            || origin
+                .as_ref()
+                .is_some_and(|(id, _)| id != client.coordinator_id())
+        {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
+        let query = AuthorityQuery {
+            unit_id: task.task_id.to_string(),
+            grant_request_id: origin.map(|(_, request)| request),
+            approval_id: a.approval_ref.as_ref().map(|r| r.id.to_string()),
+            core_digest: Some(if let Some(r) = &a.approval_ref {
+                self.read(|tx| tx.get_approval(&r.id))?
+                    .ok_or_else(|| from_reason(ReasonCode::AuthorityDenied))?
+                    .binding
+                    .core()
+                    .digest()
+                    .map_err(from_reason)?
+                    .to_string()
+            } else {
+                a.approval_binding_digest.to_string()
+            }),
+        };
+        let start = self.time()?.instant.unix_ms();
+        let decision = client
+            .current_authority(&query)
+            .await
+            .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?;
+        let now = self.time()?.instant.unix_ms();
+        let end = decision
+            .valid_until
+            .map_or(u64::MAX, |v| v.saturating_mul(1000))
+            .min(start.saturating_add(30_000));
+        if decision.decision != Decision::Allow || now < start || now >= end {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
+        Ok(Some((start, end)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

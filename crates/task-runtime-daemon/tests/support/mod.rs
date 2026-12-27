@@ -371,6 +371,7 @@ impl Daemon {
             )]),
         };
         let config = RuntimeConfig {
+            authority_hardening: task_runtime_runtime::config::AuthorityHardening::Standard,
             state_dir: state_dir.clone(),
             harness_command: vec!["/usr/bin/true".to_owned()],
             workflows: vec![workflow()],

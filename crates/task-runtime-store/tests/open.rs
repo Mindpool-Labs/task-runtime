@@ -68,6 +68,10 @@ fn the_schema_holds_every_table() {
         "context_refs",
         "evidence",
         "grants",
+        "hardware_key_counters",
+        "hardware_authorizations",
+        "neuronos_receipts",
+        "neuron_live_state",
         "idempotency",
         "inference_requests",
         "leases",
@@ -100,7 +104,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 11);
 }
 
 #[test]
@@ -110,7 +114,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 10)
+        .pragma_update(None, "user_version", 12)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -198,7 +202,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 9);
+    assert_eq!(store.schema_version().unwrap(), 11);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -216,7 +220,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 11);
 }
 
 #[test]
@@ -283,7 +287,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 9);
+    assert_eq!(store.schema_version().unwrap(), 11);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -296,7 +300,11 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
 
 fn undo_org_schema(db: &Connection) {
     db.execute_batch(
-        "DROP TABLE org_policy_revisions; DROP TABLE org_units;
+        "DROP TABLE hardware_no_send_closures; DROP TABLE action_hardware_provenance;
+DROP TABLE neuron_epoch_base; DROP TABLE neuron_receipt_archive;
+DROP TABLE hardware_authorizations; DROP TABLE hardware_key_counters;
+DROP TABLE neuronos_receipts; DROP TABLE neuron_live_state;
+DROP TABLE org_policy_revisions; DROP TABLE org_units;
 DROP TABLE org_role_bindings; DROP TABLE org_budget_ledgers;
 DROP TABLE org_threshold_rules; DROP TABLE org_action_approvals; DROP TABLE org_restore_fence;
 ALTER TABLE actions DROP COLUMN org_binding_core_digest;

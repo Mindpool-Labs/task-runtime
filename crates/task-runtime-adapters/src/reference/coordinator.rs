@@ -11,7 +11,6 @@ use crate::transport::{
     HttpMethod, HttpRequest, HttpResponse, HttpTransport, Origin, TransportError,
 };
 use async_trait::async_trait;
-use ed25519_dalek::SigningKey;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +19,7 @@ use task_runtime_core::coordinator::{
     read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage,
     GrantRequestBody, ProjectionBatch, ProjectionReply, GRANT_TTL_RANGE,
 };
+use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::rfc9421::{sign, RequestParts, SignatureParams};
 use task_runtime_core::strict_json;
@@ -290,8 +290,8 @@ mod tests {
     use super::*;
     use crate::fakes::transport::ScriptedTransport;
     use crate::transport::HttpResponse;
-    use ed25519_dalek::VerifyingKey;
     use task_runtime_core::coordinator::{Decision, FeedItemType};
+    use task_runtime_core::ed25519::VerifyingKey;
     use task_runtime_core::rfc9421::{verify, RequestParts, SignedFields};
 
     const SEED: [u8; 32] = [11u8; 32];

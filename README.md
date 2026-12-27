@@ -25,7 +25,7 @@ Task Runtime runs completely locally through its CLI and Unix-socket API with **
 - **Operator & Governance CLI (`task-runtime`)**
   - End-to-end command line for operators, grant issuers, human approvers, reconcilers, and auditors: task lifecycle, grant issuance, exact approval decisions, brokered action dispatch, reconciliation, execution-profile management, evidence export, status inspection, and offline backup/restore verification.
 - **Pure-Rust HTTP Transport, Typed Action Brokers & Enclave Workspace Adapter (`task-runtime-adapters`)**
-  - Outbound HTTP transport built on `rustls` (`ring` provider + OS native certificate store; no bundled MPL/CDLA root store).
+  - Outbound HTTP uses TLS 1.3 with `rustls`, AWS-LC and the operating system certificate store. Session resumption is disabled.
   - Typed `push_branch` and `open_pr` action adapters with display-safe approval bindings and authoritative target-status queries for single-send reconciliation.
   - `EnclaveWorkspaceAdapter` consuming public microVM isolation and attestation contracts over the bounded host↔guest harness bridge protocol.
 - **Offline Evidence Verifier & Conformance Kit (`task-runtime-verify`, `task-runtime-conformance`)**
@@ -70,7 +70,11 @@ Seven crates with one strict dependency direction—nothing below depends on any
 
 ## Quick Start & Verification
 
-Requires Rust `1.98` or later (see [rust-toolchain.toml](./rust-toolchain.toml)).
+Requires Rust `1.98` or later (see [rust-toolchain.toml](./rust-toolchain.toml)) and the NeuronOS workspace at `../neuronos`. Use `--features fips` to build with the FIPS provider. This build option does not enable strict authority. On macOS, install the matching AWS-LC FIPS dynamic library beside the binaries in a protected directory. Only development builds add a search path into the build tree.
+
+The runtime uses `AuthorityHardening::Standard` by default. To require independent approvals, use `NeuronOsStrictConfig::new` and set `RuntimeConfig::authority_hardening` to `AuthorityHardening::NeuronOsStrict(config)`. Provision separate Ed25519 keys for receipts and checkpoints. Keep the checkpoint file in a protected directory outside the runtime state directory. Never restore it with the SQLite backup. Use `FileExternalCheckpointSink::provision_new` once and `open_existing` on restart. A missing file stops dispatch. The signed file compacts receipt history and retains replay indexes. It refuses new work when these indexes approach 4 MiB.
+
+Read the ledger and epoch from `Runtime::hardware_identity`. Bind grants to the policy digest and a fresh request nonce with `grant_hardware_challenge`. Bind approvals to the pending core digest, ID, nonce and expiry with `approval_hardware_challenge`. For independent votes use `org_vote_hardware_challenge` with the attempt ID and core digest. Pass the ledger and epoch to all three helpers. Submit the original browser and authenticator bytes through the corresponding `*_with_hardware_key` method. Each credential must report a strictly increasing counter. Use `Runtime::export_neuronos_receipts` to read the full chain and its latest external confirmation. Outcomes after the confirmed marker remain unconfirmed until the next checkpoint.
 
 ```bash
 # Build all workspace crates and binaries

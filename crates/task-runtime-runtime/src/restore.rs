@@ -277,7 +277,12 @@ impl Runtime {
     /// It returns the restore epoch of the finished restore in the third case, and `None` in the
     /// other two.
     fn check_marker_database(&self, manifest: &BackupManifest) -> Result<Option<Id>, RuntimeError> {
-        if self.inner.store.database_epoch() != &manifest.database_epoch {
+        let same_epoch = self.read(|tx| tx.neuron_epoch())? == manifest.database_epoch.as_str();
+        if !same_epoch
+            && (self.strict().is_none()
+                || self.read(|tx| tx.restore_source())?.as_deref()
+                    != Some(manifest.database_epoch.as_str()))
+        {
             return Err(ambiguous(
                 "the database does not have the epoch of the restore marker",
             ));
@@ -300,6 +305,9 @@ impl Runtime {
             row.entry.object.kind == ObjectKind::RestoreEpochs && row.entry.kind == kind
         };
         let Some(first) = after.first() else {
+            if !same_epoch {
+                return Err(ambiguous("restore epoch mismatch"));
+            }
             return Ok(None);
         };
         if !is(first, "restore.begun") {
@@ -328,7 +336,9 @@ impl Runtime {
         let file =
             database_identity(&self.inner.config.state_dir.join("store.db")).map_err(from_store)?;
         let head = self.inner.store.evidence_head().map_err(from_store)?;
-        if &file.database_epoch != self.inner.store.database_epoch() || file.evidence_head != head {
+        if file.database_epoch.as_str() != self.read(|tx| tx.neuron_epoch())?
+            || file.evidence_head != head
+        {
             return Err(ambiguous(
                 "the open database is not the file store.db of the state directory",
             ));
@@ -372,6 +382,14 @@ impl Runtime {
         let now = self.time()?.instant;
         let restore_epoch = mint("rst").map_err(from_reason)?;
         let actor = principal_actor(principal);
+        let lock = self.ledger_lock().await;
+        let snapshot = if let Some(cfg) = self.strict() {
+            let s = cfg.checkpoint_sink.restore_snapshot().await?;
+            self.verify_snapshot(&s)?;
+            Some((s, mint("db").map_err(from_reason)?))
+        } else {
+            None
+        };
         let (quarantined, expired_approvals) = self.immediate(|tx| {
             tx.begin_restore_epoch(&restore_epoch, now)?;
             chain(
@@ -425,7 +443,7 @@ impl Runtime {
                     now,
                     None,
                 )?;
-                restore_open_attempt(tx, &task, &actor, now)?;
+                restore_open_attempt(self, tx, &task, &actor, now)?;
                 quarantined.push(task.task_id.clone());
             }
             let mut expired = Vec::new();
@@ -450,8 +468,18 @@ impl Runtime {
                 )?;
                 expired.push(approval.approval_id.clone());
             }
+            if let Some((s, epoch)) = &snapshot {
+                tx.rotate_neuron_epoch(
+                    epoch.as_str(),
+                    manifest.database_epoch.as_str(),
+                    &serde_json::to_vec(s).map_err(|_| ReasonCode::AuthorityDenied)?,
+                    &s.live,
+                    &s.counts,
+                )?;
+            }
             Ok((quarantined, expired))
         })?;
+        drop(lock);
         let recovery = self.recover_restored().await?;
         let finished_at = self.time()?.instant;
         self.immediate(|tx| {
@@ -565,6 +593,7 @@ fn quarantine_object(quarantine_id: &Id) -> Result<ObjectRef, StoreError> {
 /// unknown, and any other open attempt takes the restore step, which the store allows only under
 /// the restore quarantine that the caller has just opened.
 fn restore_open_attempt(
+    runtime: &Runtime,
     tx: &mut Tx<'_>,
     task: &TaskRun,
     actor: &str,
@@ -581,7 +610,7 @@ fn restore_open_attempt(
         .get_action_versioned(&open.action_id)?
         .ok_or(StoreError::Reason(ReasonCode::InputAmbiguous))?;
     if attempt.state != ActionState::ReconcileNeeded {
-        write_unknown_receipt(tx, &attempt, actor, now)?;
+        write_unknown_receipt(runtime, tx, &attempt, actor, now)?;
         let mut next = attempt.clone();
         next.state = ActionState::ReconcileNeeded;
         tx.update_action(&next, version)?;
@@ -635,6 +664,7 @@ fn restore_open_attempt(
 /// holds and its reservation disposition becomes unknown, and an attempt with no receipt gets one
 /// with an unknown acknowledgement and an unknown outcome.
 fn write_unknown_receipt(
+    runtime: &Runtime,
     tx: &mut Tx<'_>,
     attempt: &ActionIntent,
     actor: &str,
@@ -698,6 +728,9 @@ fn write_unknown_receipt(
             (receipt, "receipt.recorded")
         }
     };
+    if attempt.dispatch_started_at.is_some() {
+        runtime.log_outcome(tx, &receipt, now)?;
+    }
     chain(
         tx,
         kind,

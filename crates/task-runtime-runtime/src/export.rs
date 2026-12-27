@@ -12,7 +12,6 @@ use crate::backup::{ambiguous, hash_file, private_dir, sync_dir, unavailable, wr
 use crate::error::{from_reason, from_store};
 use crate::ids;
 use crate::runtime::{Principal, Runtime};
-use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,6 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use task_runtime_core::canonical;
 use task_runtime_core::digest::Digest;
+use task_runtime_core::ed25519::{Signer, SigningKey};
 use task_runtime_core::error::RuntimeError;
 use task_runtime_core::ids::Id;
 use task_runtime_core::instant::Instant;
@@ -1081,7 +1081,7 @@ impl Runtime {
         }
         write_private(&partial.join(CHAIN_FILE), &plan.chain_bytes)?;
         let exported_at = self.time()?.instant;
-        let database_epoch = self.inner.store.database_epoch().clone();
+        let database_epoch = self.read(|tx| Ok(Id::parse(&tx.neuron_epoch()?)?))?;
         let mut manifest = BundleManifest {
             schema_version: SchemaVersion { major: 1, minor: 0 },
             bundle_id: ids::mint("bundle").map_err(from_reason)?,

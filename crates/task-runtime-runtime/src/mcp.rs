@@ -5,7 +5,7 @@ use crate::{
     ids::nonce,
     runtime::{Principal, Runtime},
 };
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -479,6 +479,7 @@ impl Runtime {
         &self,
         a: &ActionIntent,
         c: &mut Call,
+        permit: crate::ledger::SendPermit,
     ) -> std::result::Result<wire::Response, ReasonCode> {
         // Dispatching is durable now. A concurrent duplicate can observe it
         // without waiting for the remote response and starting a second read.
@@ -488,7 +489,7 @@ impl Runtime {
         let outcome = tokio::select! {biased;
         _=stop.wait_for(|b|*b)=>Err(GrantRevoked),
         _=tokio::time::sleep_until(deadline)=>Err(GrantExpired),
-        r=self.exchange_mcp(a,c)=>r.map_err(|e|e.reason_code)
+        r=self.exchange_mcp(a,c,permit)=>r.map_err(|e|e.reason_code)
         }?;
         c.result = Some(outcome.result.clone());
         Ok(outcome)
@@ -550,7 +551,12 @@ impl Runtime {
         );
         Ok(Some(details))
     }
-    async fn exchange_mcp(&self, a: &ActionIntent, c: &mut Call) -> Result<wire::Response> {
+    async fn exchange_mcp(
+        &self,
+        a: &ActionIntent,
+        c: &mut Call,
+        permit: crate::ledger::SendPermit,
+    ) -> Result<wire::Response> {
         let p: Params = serde_json::from_value(a.canonical_parameters.as_value().clone())
             .map_err(|_| denied())?;
         let s = self.catalog()?.server(&p.service).map_err(from_reason)?;
@@ -570,6 +576,7 @@ impl Runtime {
             .mcp_connect(s)
             .await
             .map_err(from_reason)?;
+        permit.check_now(a, self).map_err(from_reason)?;
         let secret = match s.auth_mode.reference() {
             Some(r) => Some(
                 self.inner
@@ -599,6 +606,7 @@ impl Runtime {
         }
         // Serialize each nonblocking first-write attempt with policy changes. A pending
         // write releases the database lock and must pass all checks again on wake.
+        let mut permit = Some(permit);
         let written = poll_fn(|cx| {
             self.immediate(|tx| {
                 let now = self.time().map_err(|e| e.reason_code)?.instant;
@@ -606,11 +614,13 @@ impl Runtime {
                     return Err(GrantExpired.into());
                 }
                 tx.check_org_handoff(a, now)?;
+                permit.as_ref().ok_or(AuthorityDenied)?.check(a, now)?;
                 match Pin::new(&mut *stream).poll_write(cx, head.bytes()) {
                     Poll::Pending => Ok(Poll::Pending),
                     Poll::Ready(Err(_) | Ok(0)) => Err(DependencyUnavailable.into()),
                     Poll::Ready(Ok(n)) => {
                         // A later transaction error cannot undo a successful write.
+                        let _consumed = permit.take();
                         c.sent = true;
                         Ok(Poll::Ready(n))
                     }

@@ -496,6 +496,42 @@ pub trait ActionAdapter: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Resolves raw input to a normalized action. Refused input is never sent.
     fn resolve(&self, raw: &Value) -> Result<ResolvedAction, ReasonCode>;
+    /// True only when strict egress owns credential resolution and the runtime
+    /// must never read a general-purpose target credential.
+    fn broker_managed_credentials(&self) -> bool {
+        false
+    }
+
+    /// Optional canonical egress commitment. The runtime invokes this only after
+    /// checking the approval binding, and repeats it at checkpoint verification.
+    fn action_commitment(
+        &self,
+        _intent: &task_runtime_core::records::action_intent::ActionIntent,
+        _cost: &BudgetValues,
+    ) -> Result<Option<[u8; 32]>, ReasonCode> {
+        Ok(None)
+    }
+
+    /// Send with the original verified permit, if strict mode issued one.
+    /// The adapters crate does not depend on the receipt provider. A permit-aware
+    /// adapter must downcast the borrowed object to the provider's sealed type.
+    async fn dispatch_with_permit(
+        &self,
+        resolved: &ResolvedAction,
+        intent: &task_runtime_core::records::action_intent::ActionIntent,
+        _cost: &BudgetValues,
+        credential: &Secret,
+        _permit: Option<&(dyn std::any::Any + Send + Sync)>,
+    ) -> Result<DispatchResult, DispatchError> {
+        self.dispatch(
+            resolved,
+            &intent.operation_id,
+            &intent.attempt_id,
+            credential,
+        )
+        .await
+    }
+
     /// Sends one attempt of the resolved action to its target. The operation identifier is the
     /// idempotency key, and the attempt identifier fences the attempt.
     async fn dispatch(

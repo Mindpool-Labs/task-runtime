@@ -17,6 +17,7 @@ pub mod canonical;
 pub mod coordinator;
 /// SHA-256 digest parsing and formatting.
 pub mod digest;
+pub mod ed25519;
 /// Safe runtime error records.
 pub mod error;
 /// Validated runtime identifiers.

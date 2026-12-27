@@ -26,7 +26,15 @@ rust-version = "1.98"
 # dependency takes it from this table with `workspace = true`, so one version of each
 # crate is compiled for the whole workspace.
 [workspace.dependencies]
-# The outbound HTTP transport uses rustls with the ring provider. Certificate roots come from
+crypto-bigint = { version = "0.5.5", default-features = false }
+aws-lc-rs = { version = "1.13", default-features = false, features = ["aws-lc-sys"] }
+# Switch these local paths to a pinned git rev when NeuronOS is published.
+neuronos-types = { path = "../neuronos/crates/neuronos-types" }
+neuronos-crypto-traits = { path = "../neuronos/crates/neuronos-crypto-traits" }
+neuronos-policy = { path = "../neuronos/crates/neuronos-policy" }
+neuronos-receipts = { path = "../neuronos/crates/neuronos-receipts" }
+neuronos-crypto-fips = { path = "../neuronos/crates/neuronos-crypto-fips" }
+# The outbound HTTP transport uses rustls with the AWS-LC provider. Certificate roots come from
 # the operating system store only, so no bundled root set (and no MPL-2.0 or CDLA-licensed
 # root data) enters the dependency tree.
 ipnet = { version = "2.12", features = ["serde"] }
@@ -37,15 +45,12 @@ rustix = { version = "1", features = ["process", "fs"] }
 subtle = "2.6"
 async-trait = "0.1.92"
 clap = { version = "4.6.7", features = ["derive"] }
-curve25519-dalek = "5.1.0"
-ed25519-dalek = "3.0.0"
 hex = "0.4.3"
 proptest = "1.11.0"
 rand = "0.10.2"
-rcgen = { version = "0.13.2" }
-ring = "0.17.14"
+rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs", "pem"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-native-certs = "0.8.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_jcs = "0.2.0"
@@ -55,7 +60,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.20"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros", "signal"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 toml = "1.1.4"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json"] }

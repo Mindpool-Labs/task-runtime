@@ -5,7 +5,6 @@
 mod support;
 
 use async_trait::async_trait;
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::VecDeque;
@@ -23,6 +22,7 @@ use task_runtime_core::coordinator::{
     statement_challenge, ApprovalRequestBody, ApprovalStatementV1, AuthorityQuery,
     CoordinatorFeedItem, FeedItemType, GrantRequestBody, ProjectionEvent, StatementDecision,
 };
+use task_runtime_core::ed25519::{Signer, SigningKey, VerifyingKey};
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::records::task_run::TaskRun;
 use task_runtime_core::rfc9421::{verify, RequestParts, SignedFields};
@@ -51,6 +51,7 @@ struct FakeCoordinator {
     projections: Mutex<Vec<usize>>,
     refuse_projections: Mutex<bool>,
     poll_error: Mutex<Option<(u16, String)>>,
+    offline: Mutex<bool>,
     writes: Mutex<Vec<String>>,
     replay_from_start: Mutex<bool>,
 }
@@ -64,6 +65,7 @@ impl FakeCoordinator {
             projections: Mutex::new(Vec::new()),
             refuse_projections: Mutex::new(false),
             poll_error: Mutex::new(None),
+            offline: Mutex::new(false),
             writes: Mutex::new(Vec::new()),
             replay_from_start: Mutex::new(false),
         })
@@ -161,6 +163,9 @@ impl HttpTransport for FakeCoordinator {
                 )
             }
             ("POST", "/v1/coordination/current-authority") => {
+                if *self.offline.lock().unwrap() {
+                    return Err(TransportError::Timeout);
+                }
                 let answer = self
                     .authority
                     .lock()
@@ -1411,4 +1416,95 @@ async fn mixed_results_and_invalid_payloads_are_isolated_by_event_id() {
             .unwrap(),
         3
     );
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_coordinator_expiry_after_credential_resolution() {
+    let f = coordinated(3801, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&f, &fake);
+    let attempt = f.approved().await;
+    let start = at(support::NOW);
+    fake.answer_authority(Ok(json!({"decision":"allow","retryable":false,"reason_code":"OK","valid_until":start.unix_seconds()+1})));
+    let clock = f.h.clock.clone();
+    f.h.secrets
+        .resolve_hook
+        .arm(1, move || clock.set(start.plus_seconds(2), 2000, 1));
+    let receipt = f.dispatch(&attempt).await.unwrap();
+    assert_eq!(
+        receipt.outcome_reason_code,
+        Some(ReasonCode::AuthorityDenied)
+    );
+    assert_eq!(f.h.target.sent(), 0);
+}
+
+#[tokio::test]
+async fn coordinator_allow_without_expiry_has_a_local_thirty_second_limit() {
+    let f = coordinated(3803, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&f, &fake);
+    let attempt = f.approved().await;
+    let start = at(support::NOW);
+    fake.answer_authority(Ok(
+        json!({"decision":"allow","retryable":false,"reason_code":"OK"}),
+    ));
+    let clock = f.h.clock.clone();
+    f.h.secrets
+        .resolve_hook
+        .arm(1, move || clock.set(start.plus_seconds(31), 31000, 1));
+    let receipt = f.dispatch(&attempt).await.unwrap();
+    assert_eq!(
+        receipt.outcome_reason_code,
+        Some(ReasonCode::AuthorityDenied)
+    );
+    assert_eq!(f.h.target.sent(), 0);
+}
+
+#[tokio::test]
+async fn imported_signed_approval_cannot_dispatch_when_the_coordinator_goes_offline() {
+    let fx = coordinated(3802, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let service = fx.h.runtime.coordinator().unwrap();
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-4"))
+        .await
+        .unwrap();
+    let attempt = fx.approved().await;
+    let approval = &attempt.approval_ref.as_ref().unwrap().id;
+    let digest =
+        fx.h.admin
+            .read(|tx| tx.get_approval(approval))
+            .unwrap()
+            .unwrap()
+            .binding
+            .core()
+            .digest()
+            .unwrap()
+            .to_string();
+    let mut item = signed_approval(1, attempt.task_id.as_str(), approval.as_str(), 1, false);
+    let challenge = statement_challenge(&ApprovalStatementV1 {
+        statement_kind: "ApprovalStatementV1",
+        tenant_id: TENANT.into(),
+        unit_id: attempt.task_id.to_string(),
+        approval_id: approval.to_string(),
+        decision: StatementDecision::Approve,
+        expected_core_digest: digest.clone(),
+    })
+    .unwrap();
+    item.payload["expected_core_digest"] = json!(digest);
+    item.payload["assertion"] = signed_assertion(&challenge, 1, false);
+    fake.push_item(item);
+    let report = service
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    assert_eq!((report.applied, report.rejected), (1, 0));
+    *fake.offline.lock().unwrap() = true;
+    assert_eq!(
+        fx.dispatch(&attempt).await.unwrap_err().reason_code,
+        ReasonCode::DependencyUnavailable
+    );
+    assert_eq!(fx.h.target.sent(), 0);
+    assert!(fx.h.secrets.calls_for(support::CREDENTIAL).is_empty());
 }

@@ -243,7 +243,7 @@ const PUBLISHER_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b32691970
 /// Signs a profile as the reference publisher and names the reference trust source. The digest of
 /// the profile does not cover the signature, so the digest stays as it is.
 pub fn publisher_signed(bytes: &[u8]) -> (ExecutionAssuranceProfile, Vec<u8>) {
-    use ed25519_dalek::{Signer, SigningKey};
+    use task_runtime_core::ed25519::{Signer, SigningKey};
     let mut value: Value = serde_json::from_slice(bytes).expect("the profile is JSON");
     value["publisher_provenance"] = json!({
         "method": "publisher-signature",
@@ -305,6 +305,7 @@ pub fn runtime_config(state_dir: PathBuf, message_overhead_units: u64) -> Runtim
     );
     let evidence_export_dir = state_dir.parent().map(|parent| parent.join("bundles"));
     RuntimeConfig {
+        authority_hardening: task_runtime_runtime::config::AuthorityHardening::Standard,
         state_dir,
         harness_command: vec!["/usr/bin/true".to_owned()],
         workflows: vec![workflow()],

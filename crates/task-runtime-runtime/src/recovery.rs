@@ -103,7 +103,10 @@ impl Runtime {
     pub(crate) async fn recover_unchecked(&self) -> Result<RecoveryReport, RuntimeError> {
         let mut report = RecoveryReport::default();
         self.recover_governance(&mut report).await?;
-        self.recover_open_attempts(&mut report)?;
+        {
+            let _lock = self.ledger_lock().await;
+            self.recover_open_attempts(&mut report)?;
+        }
         self.mark_reserved_inference_unknown()?;
         self.pause_orphaned_tasks(&mut report)?;
         self.reconcile_open_attempts(&mut report).await?;
@@ -274,18 +277,16 @@ impl Runtime {
         };
         self.read(|tx| tx.attach_mcp(&mut receipt))?;
         let task = self.task_update(attempt, now, true)?;
-        self.inner
-            .store
-            .record_receipt(&ReceiptRequest {
-                receipt,
-                next_state: ActionState::ReconcileNeeded,
-                settlement: Settlement::Unknown,
-                task,
-                reply: None,
-                actor: RUNTIME_ACTOR.to_owned(),
-                now,
-            })
-            .map_err(from_store)?;
+        self.record_signed_outcome(&ReceiptRequest {
+            receipt,
+            next_state: ActionState::ReconcileNeeded,
+            settlement: Settlement::Unknown,
+            task,
+            reply: None,
+            actor: RUNTIME_ACTOR.to_owned(),
+            now,
+        })
+        .map_err(from_store)?;
         Ok(())
     }
 
@@ -532,23 +533,21 @@ impl Runtime {
                 })?;
             }
             ActionState::Ready => {
-                self.inner
-                    .store
-                    .known_no_effect(&NoEffectRequest {
-                        action_id: attempt.action_id.clone(),
-                        attempt_id: attempt.attempt_id.clone(),
-                        expected_attempt_version: version,
-                        reason: ReasonCode::PreDispatchInterrupted,
-                        receipt_id: mint("rcpt").map_err(from_reason)?,
-                        settlement: Settlement::Unknown,
-                        task: Some(TaskUpdate {
-                            next: next.clone(),
-                            expected_version: task.state_version,
-                        }),
-                        actor: actor.to_owned(),
-                        now,
-                    })
-                    .map_err(from_store)?;
+                self.close_verified(&NoEffectRequest {
+                    action_id: attempt.action_id.clone(),
+                    attempt_id: attempt.attempt_id.clone(),
+                    expected_attempt_version: version,
+                    reason: ReasonCode::PreDispatchInterrupted,
+                    receipt_id: mint("rcpt").map_err(from_reason)?,
+                    settlement: Settlement::Unknown,
+                    task: Some(TaskUpdate {
+                        next: next.clone(),
+                        expected_version: task.state_version,
+                    }),
+                    actor: actor.to_owned(),
+                    now,
+                })
+                .map_err(from_store)?;
             }
             _ => {
                 return Err(error(

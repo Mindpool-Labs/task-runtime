@@ -3,6 +3,7 @@
 //! Keep one checkpoint log per fresh session. A verified signature alone never releases a request.
 
 mod scope;
+use crate::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
 use crate::{
     base64::{standard_decode, standard_encode},
     browser_authority::{
@@ -13,7 +14,6 @@ use crate::{
     reason::ReasonCode::{self, *},
     strict_json::{self, StrictMode},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 

@@ -1252,3 +1252,64 @@ impl Store {
         })
     }
 }
+
+impl Tx<'_> {
+    /// Settle a refused marker before its transaction commits. The caller signs
+    /// the resulting receipt in this same transaction.
+    pub fn settle_denial(
+        &mut self,
+        a: &ActionIntent,
+        receipt: &mut ActionReceipt,
+        settlement: Settlement,
+        now: Instant,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let Settlement::Known(values) = &settlement else {
+            return Err(ambiguous());
+        };
+        receipt.usage_settlement = values.clone();
+        receipt.reservation_disposition = settled_disposition(self, a, &settlement)?;
+        let mut next = self.get_task(&a.task_id)?.ok_or_else(ambiguous)?;
+        let task = if next.active_action_id.as_ref() == Some(&a.action_id) {
+            let expected_version = next.state_version;
+            next.active_action_id = None;
+            next.state_version += 1;
+            next.updated_at = now;
+            Some(TaskUpdate {
+                next,
+                expected_version,
+            })
+        } else {
+            None
+        };
+        self.record_receipt(&ReceiptRequest {
+            receipt: receipt.clone(),
+            next_state: ActionState::KnownNoEffect,
+            settlement,
+            task,
+            reply: None,
+            actor: actor.into(),
+            now,
+        })?;
+        Ok(())
+    }
+    /// Close an unsent attempt inside the authority transaction.
+    pub fn close_unsent(&mut self, req: &NoEffectRequest) -> Result<ActionReceipt, StoreError> {
+        no_effect(self, req)
+    }
+    /// Record intent after the caller has restricted eligible voters.
+    pub fn record_verified_intent(
+        &mut self,
+        req: &IntentRequest,
+    ) -> Result<IntentOutcome, StoreError> {
+        intent(self, req)
+    }
+    /// Commit a marker with additional signed evidence in this transaction.
+    pub fn commit_marker(&mut self, request: &MarkerRequest) -> Result<MarkerOutcome, StoreError> {
+        marker(self, request)
+    }
+    /// Record a dispatch result with additional signed evidence in this transaction.
+    pub fn record_receipt(&mut self, request: &ReceiptRequest) -> Result<ActionIntent, StoreError> {
+        receipt(self, request)
+    }
+}

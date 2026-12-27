@@ -4,7 +4,6 @@
 //! A checkpoint carries only ledger pins. The guard must serialize requests and
 //! recheck the held action and its deadlines before dispatch.
 
-use ed25519_dalek::SigningKey;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -14,6 +13,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::{
     browser_authority::HardwareAssertionEnvelope,
     browser_guard_v1::*,
@@ -308,8 +308,8 @@ pub fn serve_browser_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::Signer;
     use std::{net::Shutdown, thread};
+    use task_runtime_core::ed25519::Signer;
     use task_runtime_core::{base64::standard_encode, browser_authority::HardwareAssertionPurpose};
 
     fn key(seed: u8) -> SigningKey {

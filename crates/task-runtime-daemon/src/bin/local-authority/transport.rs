@@ -59,9 +59,8 @@ fn tls(args: &Args) -> io::Result<TlsAcceptor> {
     for cert in CertificateDer::pem_slice_iter(&read(&args.client_ca, false)?) {
         roots.add(cert.map_err(invalid)?).map_err(invalid)?;
     }
-    // Use the workspace ring provider for TLS 1.3.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Use the workspace AWS-LC provider for TLS 1.3.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(invalid)?;
@@ -434,7 +433,6 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o422)).unwrap();
         assert!(read(&link, false).is_err());
     }
-    #[allow(deprecated)]
     #[tokio::test]
     async fn tls_requires_trusted_client_and_version_13() {
         let dir = tempfile::tempdir().unwrap();
@@ -463,21 +461,29 @@ mod tests {
         fs::write(&args.key, key.serialize_pem()).unwrap();
         fs::set_permissions(&args.key, fs::Permissions::from_mode(0o400)).unwrap();
         let accept = tls(&args).unwrap();
-        for (version, identity, ok) in [
-            (&rustls::version::TLS13, Some(&leaf), true),
-            (&rustls::version::TLS13, None, false),
-            (&rustls::version::TLS13, Some(&other), false),
-            (&rustls::version::TLS12, Some(&leaf), false),
-        ] {
+        // Send a TLS 1.2 ClientHello without supported_versions. The server
+        // must send a fatal protocol_version alert before authentication.
+        let (server, mut peer) = tokio::io::duplex(1024);
+        let mut hello = vec![22, 3, 1, 0, 55, 1, 0, 0, 51, 3, 3];
+        hello.extend([0; 32]);
+        hello.extend([0, 0, 2, 0xc0, 0x2b, 1, 0]);
+        hello.extend([0, 8, 0, 13, 0, 4, 0, 2, 4, 3]); // signature_algorithms
+        peer.write_all(&hello).await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert!(accept.accept(server).await.is_err());
+        let mut alert = [0; 7];
+        peer.read_exact(&mut alert).await.unwrap();
+        assert_eq!(&alert[5..], &[2, 70]);
+        for (identity, ok) in [(Some(&leaf), true), (None, false), (Some(&other), false)] {
             let mut roots = RootCertStore::empty();
             roots.add(ca.der().clone()).unwrap();
             let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
-            .with_protocol_versions(&[version])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots);
-            let config = match identity {
+            let mut config = match identity {
                 None => builder.with_no_client_auth(),
                 Some(cert) => builder
                     .with_client_auth_cert(
@@ -486,6 +492,7 @@ mod tests {
                     )
                     .unwrap(),
             };
+            config.resumption = rustls::client::Resumption::disabled();
             let connector = TlsConnector::from(Arc::new(config));
             let (a, b) = tokio::io::duplex(65536);
             let (server, _) = tokio::join!(

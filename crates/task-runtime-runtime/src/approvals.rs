@@ -129,6 +129,48 @@ impl Runtime {
         nonce_echo: &str,
         request_idempotency_key: &str,
     ) -> Result<Approval, RuntimeError> {
+        if self.strict().is_some() {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
+        self.submit_decision(
+            principal,
+            approval_id,
+            nonce_echo,
+            request_idempotency_key,
+            None,
+        )
+        .await
+    }
+    /// Approve the exact pending core and consume a fresh WebAuthn assertion.
+    pub async fn submit_approval_with_hardware_key(
+        &self,
+        principal: &Principal,
+        approval_id: &Id,
+        nonce_echo: &str,
+        request_idempotency_key: &str,
+        expires_at: Instant,
+        submission: &crate::HardwareKeySubmission,
+    ) -> Result<Approval, RuntimeError> {
+        self.submit_decision(
+            principal,
+            approval_id,
+            nonce_echo,
+            request_idempotency_key,
+            Some((submission, expires_at)),
+        )
+        .await
+    }
+    async fn submit_decision(
+        &self,
+        principal: &Principal,
+        approval_id: &Id,
+        nonce_echo: &str,
+        request_idempotency_key: &str,
+        submission: Option<(&crate::HardwareKeySubmission, Instant)>,
+    ) -> Result<Approval, RuntimeError> {
+        if submission.is_some() != self.strict().is_some() {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
         self.refuse_while_restoring()?;
         self.map_peer(principal, Role::Approver).await?;
         let request = self
@@ -153,6 +195,9 @@ impl Runtime {
         let stored = self.read(|tx| tx.idempotency_lookup(&scope, request_idempotency_key))?;
         match idempotency_check(stored.as_ref(), &digest) {
             IdempotencyDecision::Replay(bytes) => {
+                if submission.is_some() {
+                    return Err(from_reason(ReasonCode::AuthorityDenied));
+                }
                 return serde_json::from_slice(&bytes).map_err(|_| {
                     error(
                         ReasonCode::InputAmbiguous,
@@ -185,7 +230,7 @@ impl Runtime {
             return Err(from_reason(ReasonCode::ApprovalDigestMismatch));
         }
         let person = self.person_of(principal, &request).await?;
-        let approval = self.decided_approval(
+        let mut approval = self.decided_approval(
             &request,
             principal.uid,
             person.clone(),
@@ -194,6 +239,16 @@ impl Runtime {
             now,
         )?;
 
+        if let Some((_, expiry)) = submission {
+            let ApprovalMember::Required(m) = &mut approval.binding.approval else {
+                return Err(from_reason(ReasonCode::AuthorityDenied));
+            };
+            if expiry <= now || expiry > m.expires_at {
+                return Err(from_reason(ReasonCode::AuthorityDenied));
+            }
+            m.expires_at = expiry;
+            approval.binding_digest = approval.binding.digest().map_err(from_reason)?;
+        }
         let mut next_attempt = attempt.clone();
         next_attempt.state = action_transition(attempt.state, &ActionEvent::ApprovalAccepted)
             .map_err(from_reason)?;
@@ -212,8 +267,34 @@ impl Runtime {
         })?;
         let actor = principal_actor(principal);
         self.immediate(|tx| {
+            let mut stored = None;
+            if let Some((proof, expiry)) = submission {
+                let (ledger, epoch) = self.signing_identity(tx)?;
+                let challenge = crate::approval_hardware_challenge(
+                    &attempt.approval_binding_digest,
+                    approval_id,
+                    nonce_echo,
+                    expiry,
+                    &ledger,
+                    &epoch,
+                )
+                .map_err(|e| StoreError::Reason(e.reason_code))?;
+                let p = self.verify_hardware(
+                    tx,
+                    proof,
+                    Role::Approver,
+                    &person,
+                    &[&task.initiator_subject, &attempt.subject],
+                    challenge,
+                )?;
+                tx.bind_hardware_authority(&approval.binding_digest, &p)?;
+                stored = Some(p);
+            }
             if tx.org_governed(&attempt.org_id)? {
                 tx.count_org_approval(&attempt, &person, now)?;
+                if let Some(p) = stored {
+                    tx.bind_vote(&attempt, &person, &p)?;
+                }
             }
             write_decision(
                 tx,

@@ -34,3 +34,14 @@ pub mod restore;
 pub mod runtime;
 pub mod statelock;
 pub mod tasks;
+
+pub mod checkpoint;
+pub mod hardware;
+mod ledger;
+pub use checkpoint::{ExternalCheckpointSink, FileExternalCheckpointSink};
+pub use hardware::{
+    approval_hardware_challenge, grant_hardware_challenge, org_vote_hardware_challenge,
+    AuthorityHardening, EnrolledHardwareKey, HardwareKeyAlgorithm, HardwareKeySubmission,
+    NeuronOsStrictConfig,
+};
+mod wire;

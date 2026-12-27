@@ -81,6 +81,29 @@ impl Runtime {
         principal: &Principal,
         q: OrgVote,
     ) -> Result<Value, RuntimeError> {
+        if self.strict().is_some() {
+            return Err(from_reason(R::AuthorityDenied));
+        }
+        self.vote(principal, q, None).await
+    }
+    /// Record a hardware-authenticated vote for one exact attempt.
+    pub async fn org_approve_with_hardware_key(
+        &self,
+        principal: &Principal,
+        q: OrgVote,
+        submission: &crate::HardwareKeySubmission,
+    ) -> Result<Value, RuntimeError> {
+        if self.strict().is_none() {
+            return Err(from_reason(R::AuthorityDenied));
+        }
+        self.vote(principal, q, Some(submission)).await
+    }
+    async fn vote(
+        &self,
+        principal: &Principal,
+        q: OrgVote,
+        submission: Option<&crate::HardwareKeySubmission>,
+    ) -> Result<Value, RuntimeError> {
         self.refuse_while_restoring()?;
         self.map_peer(principal, Role::Approver).await?;
         let a = self
@@ -90,7 +113,30 @@ impl Runtime {
         let person = self.authorize(principal, Role::Approver, &a.org_id).await?;
         self.check_scope(principal.uid, &a)?;
         let now = self.time()?.instant;
-        self.immediate(|tx| tx.approve_org_action(&a, &person, &q.binding_core_digest, now))?;
+        self.immediate(|tx| {
+            tx.approve_org_action(&a, &person, &q.binding_core_digest, now)?;
+            if let Some(s) = submission {
+                let (ledger, epoch) = self.signing_identity(tx)?;
+                let c = crate::org_vote_hardware_challenge(
+                    &a.attempt_id,
+                    &q.binding_core_digest,
+                    &ledger,
+                    &epoch,
+                )
+                .map_err(|_| R::AuthorityDenied)?;
+                let task = tx.get_task(&a.task_id)?.ok_or(R::AuthorityDenied)?;
+                let p = self.verify_hardware(
+                    tx,
+                    s,
+                    Role::Approver,
+                    &person,
+                    &[&task.initiator_subject, &a.subject],
+                    c,
+                )?;
+                tx.bind_vote(&a, &person, &p)?;
+            }
+            Ok(())
+        })?;
         Ok(json!({"attempt_id":a.attempt_id,"approved":true}))
     }
 }

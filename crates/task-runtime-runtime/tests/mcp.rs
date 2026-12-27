@@ -1,10 +1,14 @@
 //! Real store, admission, approval and broker with a deterministic TLS stream substitute.
 mod support;
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use support::*;
 use task_runtime_adapters::{capabilities::Capabilities, reference::target_mcp::*, traits::*};
+use task_runtime_adapters::{
+    reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient},
+    transport::{HttpRequest, HttpResponse, HttpTransport, Origin, TransportError},
+};
+use task_runtime_core::ed25519::{Signer, SigningKey};
 use task_runtime_core::{
     canonical,
     digest::Digest,
@@ -18,6 +22,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const TARGET_MCP: &str = "mcp:v1:forge:edit:5:owner=3:org4:repo=3:lib";
 const METHOD: &str = "mcp.forge.edit";
 const ARGS: &[u8] = br#"{"repo":"lib","value":"private-input","owner":"org"}"#;
+// The projection tests bind this task to a coordinator. Each dispatch needs
+// a fresh allow even when the grant and approval were issued locally.
+struct Online;
+#[async_trait::async_trait]
+impl HttpTransport for Online {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        assert_eq!(request.path(), "/v1/coordination/current-authority");
+        let q: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+        assert_eq!(q["unit_id"], task_id(42).as_str());
+        let data =
+            json!({"decision":"allow","retryable":false,"reason_code":"OK","valid_until":null});
+        Ok(HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&json!({"ok":true,"data":data,"meta":{}})).unwrap(),
+        })
+    }
+}
 struct BlockSecret {
     inner: Arc<dyn SecretSource>,
     resolved: Arc<tokio::sync::Notify>,
@@ -212,6 +233,18 @@ async fn setup_unit(
         });
     }
     h.runtime = h.restart();
+    let client = HttpCoordinatorClient::new(
+        CoordinatorConfig {
+            coordinator_id: "local".into(),
+            origin: Origin::parse("https://coordinator.example").unwrap(),
+            keyid: "request-key".into(),
+            timeout_ms: 5000,
+        },
+        &[12; 32],
+        Some(Arc::new(Online)),
+    )
+    .unwrap();
+    h.runtime.attach_coordinator(Arc::new(client)).unwrap();
     fn policy(p: &mut Value) {
         p["allow_bounded_delegation"] = json!(true);
         let r = &mut p["rules"][0];

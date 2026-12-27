@@ -530,7 +530,7 @@ pub struct McpToolAction {
 impl McpToolAction {
     /// Verify a detached hex Ed25519 signature over the canonical server array.
     pub fn signed(bytes: &[u8], key: &str, signature: &str, dev: bool) -> Check<Self> {
-        use ed25519_dalek::{Signature, VerifyingKey};
+        use task_runtime_core::ed25519::{Signature, VerifyingKey};
         if bytes.len() > 1024 * 1024 {
             return Err(Bad);
         }

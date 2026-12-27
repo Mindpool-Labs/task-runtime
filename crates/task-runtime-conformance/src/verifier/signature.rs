@@ -2,7 +2,7 @@
 
 use super::report::SignatureOutcome;
 use super::trust::KeyStore;
-use ed25519_dalek::Signature;
+use task_runtime_core::ed25519::Signature;
 use task_runtime_core::profile::validate_public_key;
 use task_runtime_runtime::export::{signing_input, BundleManifest};
 

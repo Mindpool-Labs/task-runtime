@@ -6,11 +6,11 @@
 //! the canonical statement bytes. A change to the signer, the base builder, or the canonical
 //! form fails one of these vectors.
 
-use ed25519_dalek::SigningKey;
 use task_runtime_core::canonical;
 use task_runtime_core::coordinator::{
     statement_challenge, GrantDecisionStatementV1, StatementDecision,
 };
+use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::rfc9421::{sign, verify, RequestParts, SignatureParams, SignedFields};
 
 const PUBLIC_KEY: [u8; 32] = [

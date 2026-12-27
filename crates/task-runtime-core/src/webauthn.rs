@@ -7,8 +7,9 @@
 //! supported. ES256 accepts only the ASN.1 DER signature form and the uncompressed P-256 point.
 //! The verifier reads no network state, so a caller can check an assertion offline.
 
-use ed25519_dalek::{Signature as EdSignature, VerifyingKey};
-use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+use crate::ed25519::VerifyingKey;
+use neuronos_crypto_fips::{FipsHardwareKeyVerifier, HardwarePublicKey};
+use neuronos_crypto_traits::{HardwareKeyAssertion, HardwareKeyPolicy, HardwareKeyVerifier};
 use sha2::{Digest as _, Sha256};
 
 use crate::reason::ReasonCode;
@@ -16,8 +17,10 @@ use crate::reason::ReasonCode;
 /// The minimum length of authenticator data: the RP hash, the flags, and the counter.
 const MIN_AUTHENTICATOR_DATA: usize = 37;
 /// The user-present flag.
+#[cfg(test)]
 const FLAG_USER_PRESENT: u8 = 0x01;
 /// The user-verified flag.
+#[cfg(test)]
 const FLAG_USER_VERIFIED: u8 = 0x04;
 /// The length of an uncompressed SEC1 P-256 point: the 0x04 tag, then X and Y.
 const UNCOMPRESSED_POINT_LENGTH: usize = 65;
@@ -89,60 +92,47 @@ pub fn verify_assertion(
     prior_sign_count: u32,
 ) -> Result<u32, ReasonCode> {
     let invalid = ReasonCode::StatementInvalid;
-    check_client_data(assertion.client_data_json, expectation).ok_or(invalid)?;
-    let data = assertion.authenticator_data;
-    if data.len() < MIN_AUTHENTICATOR_DATA {
+    let challenge: [u8; 32] = crate::base64::url_decode(expectation.challenge)
+        .map_err(|_| invalid)?
+        .try_into()
+        .map_err(|_| invalid)?;
+    if crate::base64::url_encode(&challenge) != expectation.challenge {
         return Err(invalid);
     }
-    let rp_hash = Sha256::digest(expectation.rp_id.as_bytes());
-    if data[..32] != rp_hash[..] {
-        return Err(invalid);
-    }
-    let flags = data[32];
-    if flags & FLAG_USER_PRESENT == 0 || flags & FLAG_USER_VERIFIED == 0 {
-        return Err(invalid);
-    }
-    let counter = u32::from_be_bytes([data[33], data[34], data[35], data[36]]);
-    if (prior_sign_count > 0 || counter > 0) && counter <= prior_sign_count {
-        return Err(invalid);
-    }
-    let client_hash = Sha256::digest(assertion.client_data_json);
-    let mut signed = Vec::with_capacity(data.len() + client_hash.len());
-    signed.extend_from_slice(data);
-    signed.extend_from_slice(&client_hash);
-    match key {
-        CredentialKey::Ed25519(verifying) => {
-            let signature = EdSignature::from_slice(assertion.signature).map_err(|_| invalid)?;
-            verifying
-                .verify_strict(&signed, &signature)
+    let data = assertion
+        .authenticator_data
+        .first_chunk::<MIN_AUTHENTICATOR_DATA>()
+        .ok_or(invalid)?;
+    let counter = u32::from_be_bytes(data[33..].try_into().map_err(|_| invalid)?);
+    let mut policy = HardwareKeyPolicy::strict(
+        Sha256::digest(expectation.rp_id.as_bytes()).into(),
+        prior_sign_count,
+    );
+    policy.allow_zero_counter = true;
+    let enrolled = match key {
+        CredentialKey::Ed25519(k) => {
+            VerifyingKey::from_bytes(assertion.signature.first_chunk().ok_or(invalid)?)
                 .map_err(|_| invalid)?;
+            HardwarePublicKey::Ed25519(k.to_bytes()).to_enrolled_bytes()
         }
-        CredentialKey::Es256(point) => {
-            UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
-                .verify(&signed, assertion.signature)
-                .map_err(|_| invalid)?;
-        }
-    }
-    Ok(counter)
-}
-
-/// Checks the type, challenge, origin, and cross-origin flag in the client data JSON.
-///
-/// A `crossOrigin` value of `true` is refused, and so is any value that is not a boolean.
-fn check_client_data(bytes: &[u8], expectation: &Expectation<'_>) -> Option<()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let kind = value.get("type")?.as_str()?;
-    let challenge = value.get("challenge")?.as_str()?;
-    let origin = value.get("origin")?.as_str()?;
-    let cross_origin_ok = match value.get("crossOrigin") {
-        None => true,
-        Some(flag) => flag.as_bool() == Some(false),
+        CredentialKey::Es256(p) if p.len() == 65 && p[0] == 4 => p.clone(),
+        _ => return Err(invalid),
     };
-    (cross_origin_ok
-        && kind == "webauthn.get"
-        && challenge == expectation.challenge
-        && origin == expectation.origin)
-        .then_some(())
+    let a = HardwareKeyAssertion {
+        credential_id: "coordinator".into(),
+        rp_id_hash: data[..32].try_into().map_err(|_| invalid)?,
+        flags: data[32],
+        sign_count: counter,
+        challenge,
+        authenticator_data: assertion.authenticator_data.to_vec(),
+        client_data_json: assertion.client_data_json.to_vec(),
+        signature: assertion.signature.to_vec(),
+    };
+    FipsHardwareKeyVerifier::new(expectation.origin)
+        .map_err(|_| invalid)?
+        .verify_assertion(&a, &challenge, &policy, &enrolled)
+        .map_err(|_| invalid)?;
+    Ok(counter)
 }
 
 /// Refuses a credential that its own person accepts.
@@ -163,9 +153,9 @@ pub fn check_self_acceptance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use crate::ed25519::{Signer, SigningKey};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
     const ORIGIN: &str = "https://relying-party.example";
     const RP: &str = "relying-party.example";
@@ -194,7 +184,7 @@ mod tests {
         Expectation {
             rp_id: RP,
             origin: ORIGIN,
-            challenge: "chal-1",
+            challenge: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         }
     }
 
@@ -202,7 +192,10 @@ mod tests {
     fn a_valid_ed25519_assertion_verifies_and_returns_its_counter() {
         let signing = SigningKey::from_bytes(&[9u8; 32]);
         let key = CredentialKey::ed25519(signing.verifying_key().as_bytes()).unwrap();
-        let client = client_data("chal-1", "webauthn.get");
+        let client = client_data(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "webauthn.get",
+        );
         let auth = authenticator_data(5, FLAG_USER_PRESENT | FLAG_USER_VERIFIED);
         let signature = sign_ed25519(&signing, &auth, &client);
         let assertion = Assertion {
@@ -222,7 +215,10 @@ mod tests {
         let signing = SigningKey::from_bytes(&[9u8; 32]);
         let key = CredentialKey::ed25519(signing.verifying_key().as_bytes()).unwrap();
         let auth = authenticator_data(1, FLAG_USER_PRESENT | FLAG_USER_VERIFIED);
-        let good = client_data("chal-1", "webauthn.get");
+        let good = client_data(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "webauthn.get",
+        );
         let signature = sign_ed25519(&signing, &auth, &good);
         let check = |expectation: Expectation<'_>, client: &[u8]| {
             let assertion = Assertion {
@@ -249,7 +245,10 @@ mod tests {
             ..ok
         };
         assert!(check(other_rp, &good).is_err());
-        let wrong_type = client_data("chal-1", "webauthn.create");
+        let wrong_type = client_data(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "webauthn.create",
+        );
         assert!(check(ok, &wrong_type).is_err());
     }
 
@@ -259,7 +258,7 @@ mod tests {
         let key = CredentialKey::ed25519(signing.verifying_key().as_bytes()).unwrap();
         let auth = authenticator_data(1, FLAG_USER_PRESENT | FLAG_USER_VERIFIED);
         let cross = format!(
-            "{{\"type\":\"webauthn.get\",\"challenge\":\"chal-1\",\"origin\":\"{ORIGIN}\",\"crossOrigin\":true}}"
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"origin\":\"{ORIGIN}\",\"crossOrigin\":true}}"
         )
         .into_bytes();
         let signature = sign_ed25519(&signing, &auth, &cross);
@@ -273,7 +272,7 @@ mod tests {
             Err(ReasonCode::StatementInvalid)
         );
         let not_a_flag = format!(
-            "{{\"type\":\"webauthn.get\",\"challenge\":\"chal-1\",\"origin\":\"{ORIGIN}\",\"crossOrigin\":\"no\"}}"
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"origin\":\"{ORIGIN}\",\"crossOrigin\":\"no\"}}"
         )
         .into_bytes();
         let signature = sign_ed25519(&signing, &auth, &not_a_flag);
@@ -292,7 +291,10 @@ mod tests {
     fn missing_user_flags_and_a_tampered_signature_are_refused() {
         let signing = SigningKey::from_bytes(&[9u8; 32]);
         let key = CredentialKey::ed25519(signing.verifying_key().as_bytes()).unwrap();
-        let client = client_data("chal-1", "webauthn.get");
+        let client = client_data(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "webauthn.get",
+        );
         let no_verify = authenticator_data(1, FLAG_USER_PRESENT);
         let signature = sign_ed25519(&signing, &no_verify, &client);
         let assertion = Assertion {
@@ -322,7 +324,10 @@ mod tests {
     fn a_zero_counter_is_allowed_only_when_nothing_was_stored() {
         let signing = SigningKey::from_bytes(&[9u8; 32]);
         let key = CredentialKey::ed25519(signing.verifying_key().as_bytes()).unwrap();
-        let client = client_data("chal-1", "webauthn.get");
+        let client = client_data(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "webauthn.get",
+        );
         let auth = authenticator_data(0, FLAG_USER_PRESENT | FLAG_USER_VERIFIED);
         let signature = sign_ed25519(&signing, &auth, &client);
         let assertion = Assertion {
@@ -340,8 +345,8 @@ mod tests {
     fn p256_pair() -> (EcdsaKeyPair, Vec<u8>) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
         let public = pair.public_key().as_ref().to_vec();
         (pair, public)
     }
@@ -351,7 +356,10 @@ mod tests {
         let (pair, public) = p256_pair();
         let rng = SystemRandom::new();
         let key = CredentialKey::es256(&public).unwrap();
-        let client = client_data("chal-1", "webauthn.get");
+        let client = client_data(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "webauthn.get",
+        );
         let auth = authenticator_data(2, FLAG_USER_PRESENT | FLAG_USER_VERIFIED);
         let mut signed = auth.clone();
         signed.extend_from_slice(&Sha256::digest(&client));
@@ -384,6 +392,38 @@ mod tests {
             verify_assertion(&key, &expectation(), &assertion, 1),
             Err(ReasonCode::StatementInvalid)
         );
+    }
+
+    #[test]
+    fn signed_ambiguous_client_data_and_invalid_authenticator_flags_are_refused() {
+        let signing = SigningKey::from_bytes(&[9; 32]);
+        let key = CredentialKey::ed25519(signing.verifying_key().as_bytes()).unwrap();
+        for (extra, flags) in [
+            (r#","topOrigin":"https://relying-party.example""#, 5),
+            (r#","crossOrigin":false"#, 5),
+            ("", 0x45),
+            ("", 0x85),
+        ] {
+            let mut client = client_data(expectation().challenge, "webauthn.get");
+            client.pop();
+            client.extend(extra.as_bytes());
+            client.push(b'}');
+            let auth = authenticator_data(1, flags);
+            let sig = sign_ed25519(&signing, &auth, &client);
+            assert_eq!(
+                verify_assertion(
+                    &key,
+                    &expectation(),
+                    &Assertion {
+                        client_data_json: &client,
+                        authenticator_data: &auth,
+                        signature: &sig
+                    },
+                    0
+                ),
+                Err(ReasonCode::StatementInvalid)
+            );
+        }
     }
 
     #[test]

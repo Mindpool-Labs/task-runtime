@@ -2,10 +2,10 @@
 
 use super::parse::require_object;
 use crate::digest::Digest;
+use crate::ed25519::VerifyingKey;
 use crate::reason::ReasonCode;
 use crate::records::{bounded_string, bounded_vec};
 use crate::strict_json::{from_slice, StrictMode};
-use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -113,7 +113,7 @@ pub fn validate_public_key(value: &str) -> Result<VerifyingKey, ReasonCode> {
         return Err(ReasonCode::InputAmbiguous);
     }
     let key = VerifyingKey::from_bytes(&bytes).map_err(|_| ReasonCode::InputAmbiguous)?;
-    if key.is_weak() || !key.to_edwards().is_torsion_free() {
+    if key.is_weak() || !key.is_torsion_free() {
         return Err(ReasonCode::InputAmbiguous);
     }
     Ok(key)

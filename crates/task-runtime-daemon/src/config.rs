@@ -284,6 +284,7 @@ impl DaemonConfig {
             );
         }
         let runtime = RuntimeConfig {
+            authority_hardening: task_runtime_runtime::config::AuthorityHardening::Standard,
             state_dir,
             harness_command: file.harness_command,
             workflows,

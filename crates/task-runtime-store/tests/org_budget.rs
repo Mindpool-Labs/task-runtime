@@ -2,9 +2,9 @@
 mod common;
 mod support;
 use common::*;
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use support::*;
+use task_runtime_core::ed25519::{Signer, SigningKey};
 use task_runtime_core::{ids::Id, org_policy::*, reason::ReasonCode as R};
 use task_runtime_store::{evidence_verify, MarkerOutcome, Store, StoreError};
 

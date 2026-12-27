@@ -1215,7 +1215,7 @@ async fn an_action_that_waits_for_approval_is_refused_and_not_closed() {
 
 #[tokio::test]
 async fn missing_organization_votes_keep_the_exact_attempt_open() {
-    use ed25519_dalek::{Signer, SigningKey};
+    use task_runtime_core::ed25519::{Signer, SigningKey};
     use task_runtime_core::{local_api::OrgVote, org_policy::*};
     use task_runtime_store::{OpenOptions, Store};
     const UNIT: &str = "ou_00000000000000000000000000000001";
@@ -1296,4 +1296,13 @@ async fn missing_organization_votes_keep_the_exact_attempt_open() {
         .unwrap();
     f.dispatch(&a).await.unwrap();
     assert_eq!(f.h.target.sent(), 1);
+}
+
+#[tokio::test]
+async fn imported_authority_needs_a_live_coordinator_even_with_a_valid_approval() {
+    let f = coordinated(3901, "offline").await;
+    let attempt = f.approved().await;
+    let error = f.dispatch(&attempt).await.unwrap_err();
+    assert_eq!(error.reason_code, ReasonCode::DependencyUnavailable);
+    assert_eq!(f.h.target.sent(), 0);
 }

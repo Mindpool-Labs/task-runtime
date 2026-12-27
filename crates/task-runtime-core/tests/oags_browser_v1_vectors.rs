@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Unmodified oags-browser-guard v0.1.0 vectors from spec/vectors.
 
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
+use task_runtime_core::ed25519::{Signer, SigningKey};
 use task_runtime_core::{base64::standard_encode, browser_guard_v1::*, canonical};
 
 const GRANT: &str = include_str!("oags_browser_v1/grant_v1.json");

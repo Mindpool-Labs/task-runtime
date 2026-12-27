@@ -8,6 +8,10 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+crypto-bigint.workspace = true
+neuronos-crypto-fips.workspace = true
+aws-lc-rs.workspace = true
+neuronos-crypto-traits.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_jcs = { workspace = true }
@@ -15,10 +19,10 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
-curve25519-dalek = { workspace = true }
-ed25519-dalek = { workspace = true }
-ring = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[features]
+fips = ["neuronos-crypto-fips/fips", "aws-lc-rs/fips"]

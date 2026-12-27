@@ -8,7 +8,13 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ring.workspace = true
+rustix.workspace = true
+neuronos-crypto-fips.workspace = true
+aws-lc-rs.workspace = true
+neuronos-crypto-traits.workspace = true
+neuronos-policy.workspace = true
+neuronos-types.workspace = true
+neuronos-receipts.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-store = { path = "../task-runtime-store" }
 task-runtime-adapters = { path = "../task-runtime-adapters" }
@@ -17,7 +23,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
@@ -29,12 +34,13 @@ time = { workspace = true }
 [dev-dependencies]
 # Check the local approval response against an actual encrypted proposal.
 task-runtime-daemon = { path = "../task-runtime-daemon" }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["backup"] }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 # The tests that write and re-check the committed bundles run the offline verifier.
 task-runtime-conformance = { path = "../task-runtime-conformance" }
 
 [features]
+fips = ["neuronos-crypto-fips/fips", "aws-lc-rs/fips"]
 # Lets a test set a fault point inside the store of the runtime.
 fault-injection = ["task-runtime-store/fault-injection"]

@@ -103,6 +103,7 @@ pub(crate) struct Touched {
 pub struct Tx<'a> {
     pub(crate) connection: &'a Connection,
     pub(crate) org_config: &'a [task_runtime_core::org_policy::OrgConfig],
+    pub(crate) verified_voters: Option<std::collections::BTreeSet<String>>,
     pub(crate) touched: Touched,
     #[cfg(feature = "fault-injection")]
     pub(crate) fault: Option<crate::FaultPoint>,
@@ -134,7 +135,7 @@ impl Store {
         }
     }
 
-    /// Returns the epoch recorded in the database when it was created.
+    /// Returns the epoch at open. Use Tx::neuron_epoch after a strict restore.
     pub fn database_epoch(&self) -> &Id {
         &self.database_epoch
     }
@@ -203,6 +204,7 @@ impl Store {
         let result = f(&mut Tx {
             connection: &transaction,
             org_config: &self.org_config,
+            verified_voters: None,
             touched: Touched::default(),
             #[cfg(feature = "fault-injection")]
             fault: *self.fault.lock().unwrap_or_else(PoisonError::into_inner),

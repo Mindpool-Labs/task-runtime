@@ -1,4 +1,5 @@
 [package]
+build = "../../scripts/link-provider.rs"
 name = "task-runtime-conformance"
 description = "The offline verifier, the fixture runner, the fake servers, and the expected result codes."
 edition.workspace = true
@@ -8,6 +9,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+neuronos-crypto-fips.workspace = true
+aws-lc-rs.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-store = { path = "../task-runtime-store" }
 task-runtime-adapters = { path = "../task-runtime-adapters" }
@@ -17,7 +20,6 @@ serde_json = { workspace = true }
 clap = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-ed25519-dalek = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
@@ -26,5 +28,7 @@ async-trait = { workspace = true }
 # The conformance runner builds each case over a temporary state directory.
 tempfile = { workspace = true }
 rustix = { workspace = true }
-ring = { workspace = true }
 zeroize = { workspace = true }
+
+[features]
+fips = ["task-runtime-runtime/fips", "task-runtime-adapters/fips", "task-runtime-core/fips", "neuronos-crypto-fips/fips", "aws-lc-rs/fips"]

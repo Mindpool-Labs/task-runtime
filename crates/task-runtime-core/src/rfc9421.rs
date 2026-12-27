@@ -7,8 +7,8 @@
 //! one of them fails the golden vector in the conformance kit.
 
 use crate::base64::{standard_decode, standard_encode};
+use crate::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
 use crate::reason::ReasonCode;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
 /// The tag that every coordinator signature carries.

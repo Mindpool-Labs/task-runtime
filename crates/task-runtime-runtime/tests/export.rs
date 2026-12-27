@@ -3,7 +3,6 @@
 
 mod support;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -11,6 +10,7 @@ use std::path::{Path, PathBuf};
 use support::*;
 use task_runtime_core::canonical;
 use task_runtime_core::digest::Digest;
+use task_runtime_core::ed25519::{Signature, VerifyingKey};
 use task_runtime_core::error::RuntimeError;
 use task_runtime_core::ids::Id;
 use task_runtime_core::profile::{decide_acceptance, ProvenanceDecision};
@@ -2277,8 +2277,8 @@ fn the_vector_fixes_the_digest_the_signed_bytes_the_signature_and_the_redaction(
         .expect("hex")
         .try_into()
         .expect("32 bytes");
-    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
-    use ed25519_dalek::Signer;
+    let signing = task_runtime_core::ed25519::SigningKey::from_bytes(&seed);
+    use task_runtime_core::ed25519::Signer;
     assert_eq!(
         hex::encode(signing.sign(&signed_bytes).to_bytes()),
         vector["signature_hex"].as_str().expect("hex"),
