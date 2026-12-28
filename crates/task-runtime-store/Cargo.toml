@@ -8,6 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+neuronedge-os-types.workspace = true
 tracing = { workspace = true }
 task-runtime-core = { path = "../task-runtime-core" }
 rusqlite = { workspace = true }

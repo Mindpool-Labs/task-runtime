@@ -134,5 +134,158 @@ mod link {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "ReceiptSubject",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum ReceiptSubjectDef {
+    Action {
+        action_id: ActionId,
+    },
+    Session {
+        session_id: SessionId,
+        task_id: TaskId,
+    },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "ReceiptKindV2",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum ReceiptKindV2Def {
+    GrantIssued,
+    IntentRecorded,
+    BudgetReserved,
+    ApprovalConsumed,
+    DispatchStarted,
+    DispatchOutcomeKnown,
+    DispatchOutcomeUnknown,
+    Reconciled,
+    Revoked,
+    DefenseEvent {
+        kind: DefenseEventKind,
+        severity: DefenseSeverity,
+        ttp_id: Option<String>,
+        #[serde(with = "digest")]
+        metadata_digest: Sha256Digest,
+    },
+}
+fn version_two<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    match u32::deserialize(d)? {
+        2 => Ok(2),
+        _ => Err(serde::de::Error::custom("unsupported receipt version")),
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReceiptEntryV2", deny_unknown_fields)]
+struct ReceiptEntryV2Def {
+    #[serde(deserialize_with = "version_two")]
+    schema_version: u32,
+    seq: u64,
+    ledger_id: LedgerId,
+    database_epoch: DatabaseEpoch,
+    #[serde(with = "ReceiptSubjectDef")]
+    subject: ReceiptSubject,
+    #[serde(with = "ReceiptKindV2Def")]
+    kind: ReceiptKindV2,
+    timestamp_ms: TimestampMs,
+    #[serde(with = "digest")]
+    payload_digest: Sha256Digest,
+    consumed_nonce: Option<String>,
+    #[serde(with = "digest")]
+    prev_hash: Sha256Digest,
+    #[serde(with = "digest")]
+    entry_hash: Sha256Digest,
+    signer_key_id: String,
+    #[serde(with = "signature")]
+    signature: [u8; 64],
+}
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LedgerReceiptEntry", untagged)]
+enum LedgerEntryDef {
+    V2(#[serde(with = "ReceiptEntryV2Def")] ReceiptEntryV2),
+    V1(#[serde(with = "ReceiptEntryDef")] ReceiptEntry),
+}
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct Entry(#[serde(with = "ReceiptEntryDef")] pub(crate) ReceiptEntry);
+pub(crate) struct LedgerEntry(#[serde(with = "LedgerEntryDef")] pub(crate) LedgerReceiptEntry);
+
+mod optional_digest {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    struct Wrapper(#[serde(with = "digest")] Sha256Digest);
+    pub fn serialize<S: Serializer>(d: &Option<Sha256Digest>, s: S) -> Result<S::Ok, S::Error> {
+        d.map(Wrapper).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Sha256Digest>, D::Error> {
+        Ok(Option::<Wrapper>::deserialize(d)?.map(|v| v.0))
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ExportHeadV1", deny_unknown_fields)]
+pub(crate) struct ExportHeadDef {
+    signer_key_id: String,
+    ledger_id: LedgerId,
+    database_epoch: DatabaseEpoch,
+    #[serde(with = "link")]
+    epoch_link: Option<EpochLink>,
+    first_seq: u64,
+    last_seq: u64,
+    #[serde(with = "digest")]
+    head_hash: Sha256Digest,
+    total_entries: u64,
+    confirmed_seq: u64,
+    #[serde(with = "optional_digest")]
+    confirmed_head_hash: Option<Sha256Digest>,
+    #[serde(with = "optional_digest")]
+    checkpoint_digest: Option<Sha256Digest>,
+    exported_at_ms: TimestampMs,
+    auditor_nonce_hex: String,
+    #[serde(with = "signature")]
+    signature: [u8; 64],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ledger_versions_are_closed_and_legacy_bytes_do_not_change() {
+        let mut row = json!({
+            "seq":1,
+            "ledger_id":"ldg_00000000000000000000000000000001",
+            "database_epoch":"db_00000000000000000000000000000001",
+            "action_id":"act_00000000000000000000000000000001",
+            "kind":"dispatch_started",
+            "timestamp_ms":1,
+            "payload_digest":"12".repeat(32),
+            "consumed_nonce":null,
+            "prev_hash":"00".repeat(32),
+            "entry_hash":"34".repeat(32),
+            "signer_key_id":"writer",
+            "signature":"56".repeat(64)
+        });
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let entry: LedgerEntry = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(entry.0, LedgerReceiptEntry::V1(_)));
+        assert_eq!(serde_json::to_vec(&entry).unwrap(), bytes);
+        row["schema_version"] = json!(2);
+        assert!(serde_json::from_value::<LedgerEntry>(row.clone()).is_err());
+        let action = row.as_object_mut().unwrap().remove("action_id").unwrap();
+        row["subject"] = json!({"action":{"action_id":action}});
+        assert!(matches!(
+            serde_json::from_value::<LedgerEntry>(row.clone())
+                .unwrap()
+                .0,
+            LedgerReceiptEntry::V2(_)
+        ));
+        row["schema_version"] = json!(3);
+        assert!(serde_json::from_value::<LedgerEntry>(row.clone()).is_err());
+        row["schema_version"] = json!(2);
+        row["extra"] = json!(true);
+        assert!(serde_json::from_value::<LedgerEntry>(row).is_err());
+    }
+}

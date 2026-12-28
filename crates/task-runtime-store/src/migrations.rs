@@ -21,6 +21,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, include_str!("../migrations/0010_strict_authority.sql")),
     (11, include_str!("../migrations/0011_authority_proofs.sql")),
     (12, include_str!("../migrations/0012_motion_envelope.sql")),
+    (
+        13,
+        include_str!("../migrations/0013_session_containment.sql"),
+    ),
 ];
 
 /// Applies every migration newer than the database's `user_version`.

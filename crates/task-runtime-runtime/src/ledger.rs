@@ -1,9 +1,12 @@
 //! Signed dispatch evidence and the transition from a committed marker to a send permit.
 use crate::{
-    checkpoint::{anchor, denied, epoch_link, verify_genesis, Confirmation, RestoreSnapshot},
+    checkpoint::{
+        anchor, denied, epoch_link, verify_genesis, Confirmation, DefenseEventConfirmation,
+        RestoreSnapshot,
+    },
     error::from_reason,
     runtime::Runtime,
-    wire::Entry,
+    wire::LedgerEntry,
 };
 use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsHasher};
 use neuronedge_os_crypto_traits::{Ed25519Signer, Ed25519Verifier, Hasher};
@@ -31,11 +34,38 @@ fn hash(v: &impl serde::Serialize) -> Result<Sha256Digest, StoreError> {
         FipsHasher.sha256(&canonical::bytes(v)?),
     ))
 }
-fn entries(tx: &Tx<'_>) -> Result<Vec<ReceiptEntry>, StoreError> {
+pub(crate) fn legacy(
+    log: impl IntoIterator<Item = LedgerReceiptEntry>,
+) -> Result<Vec<ReceiptEntry>, RuntimeError> {
+    log.into_iter()
+        .map(|entry| match entry {
+            LedgerReceiptEntry::V1(e) => Ok(e),
+            LedgerReceiptEntry::V2(_) => Err(denied()),
+        })
+        .collect()
+}
+fn tip(tx: &Tx<'_>) -> Result<(u64, Sha256Digest, bool), StoreError> {
+    let Some(bytes) = tx.last_neuron_receipt()? else {
+        return Ok((0, Sha256Digest::from_bytes([0; 32]), false));
+    };
+    let LedgerEntry(last) = serde_json::from_slice(&bytes).map_err(invalid)?;
+    Ok((
+        last.seq(),
+        last.entry_hash(),
+        matches!(last, LedgerReceiptEntry::V2(_)),
+    ))
+}
+fn persist(tx: &mut Tx<'_>, entry: LedgerReceiptEntry) -> Result<(), StoreError> {
+    tx.append_neuron_receipt(
+        entry.seq(),
+        &serde_json::to_vec(&LedgerEntry(entry)).map_err(invalid)?,
+    )
+}
+fn entries(tx: &Tx<'_>) -> Result<Vec<LedgerReceiptEntry>, StoreError> {
     tx.neuron_receipts()?
         .into_iter()
         .map(|b| {
-            serde_json::from_slice::<Entry>(&b)
+            serde_json::from_slice::<LedgerEntry>(&b)
                 .map(|e| e.0)
                 .map_err(invalid)
         })
@@ -190,13 +220,27 @@ impl Runtime {
             let e = entries(tx)?
                 .into_iter()
                 .rev()
-                .find(|e| e.action_id == id)
+                .find(|e| match e {
+                    LedgerReceiptEntry::V1(e) => e.action_id == id,
+                    LedgerReceiptEntry::V2(e) => {
+                        matches!(&e.subject,ReceiptSubject::Action{action_id} if action_id==&id)
+                            && !matches!(e.kind, ReceiptKindV2::DefenseEvent { .. })
+                    }
+                })
                 .ok_or(INVALID)?;
-            if e.kind != DispatchOutcomeKnown
-                || e.payload_digest != hash(&receipt)?
-                || e.ledger_id != ledger
-                || e.database_epoch != epoch
-                || e.signer_key_id != signer.key_id()
+            let digest = hash(&receipt)?;
+            let known = match &e {
+                LedgerReceiptEntry::V1(e) => {
+                    e.kind == DispatchOutcomeKnown && e.payload_digest == digest
+                }
+                LedgerReceiptEntry::V2(e) => {
+                    e.kind == ReceiptKindV2::DispatchOutcomeKnown && e.payload_digest == digest
+                }
+            };
+            if !known
+                || e.ledger_id() != &ledger
+                || e.database_epoch() != &epoch
+                || e.signer_key_id() != signer.key_id()
             {
                 return Err(INVALID.into());
             }
@@ -243,33 +287,56 @@ impl Runtime {
     ) -> Result<(), StoreError> {
         let signer = self.strict().ok_or(INVALID)?.signer().map_err(invalid)?;
         let (ledger_id, database_epoch) = self.identity(tx)?;
-        let last = tx
-            .last_neuron_receipt()?
-            .map(|bytes| serde_json::from_slice::<Entry>(&bytes).map_err(invalid))
-            .transpose()?;
-        let mut seq = last.as_ref().map_or(0, |e| e.0.seq);
+        let (mut seq, mut prev_hash, v2) = tip(tx)?;
         let zero = Sha256Digest::from_bytes([0; 32]);
-        let mut prev_hash = last.map_or(zero, |e| e.0.entry_hash);
         for (kind, payload_digest, consumed_nonce) in events {
             seq = seq.checked_add(1).ok_or(INVALID)?;
-            let entry = ReceiptEntry {
-                seq,
-                ledger_id: ledger_id.clone(),
-                database_epoch: database_epoch.clone(),
-                action_id: action_id.clone(),
-                kind,
-                timestamp_ms: TimestampMs::new(now.unix_ms()).map_err(invalid)?,
-                payload_digest,
-                consumed_nonce,
-                prev_hash,
-                entry_hash: zero,
-                signer_key_id: String::new(),
-                signature: [0; 64],
-            }
-            .sign(&FipsHasher, &signer)
-            .map_err(invalid)?;
-            prev_hash = entry.entry_hash;
-            tx.append_neuron_receipt(seq, &serde_json::to_vec(&Entry(entry)).map_err(invalid)?)?;
+            let timestamp_ms = TimestampMs::new(now.unix_ms()).map_err(invalid)?;
+            // An epoch can upgrade once. After the first defense event all actions use v2.
+            let entry = if v2 {
+                LedgerReceiptEntry::V2(
+                    ReceiptEntryV2 {
+                        schema_version: 2,
+                        seq,
+                        ledger_id: ledger_id.clone(),
+                        database_epoch: database_epoch.clone(),
+                        subject: ReceiptSubject::Action {
+                            action_id: action_id.clone(),
+                        },
+                        kind: kind.into(),
+                        timestamp_ms,
+                        payload_digest,
+                        consumed_nonce,
+                        prev_hash,
+                        entry_hash: zero,
+                        signer_key_id: String::new(),
+                        signature: [0; 64],
+                    }
+                    .sign(&FipsHasher, &signer)
+                    .map_err(invalid)?,
+                )
+            } else {
+                LedgerReceiptEntry::V1(
+                    ReceiptEntry {
+                        seq,
+                        ledger_id: ledger_id.clone(),
+                        database_epoch: database_epoch.clone(),
+                        action_id: action_id.clone(),
+                        kind,
+                        timestamp_ms,
+                        payload_digest,
+                        consumed_nonce,
+                        prev_hash,
+                        entry_hash: zero,
+                        signer_key_id: String::new(),
+                        signature: [0; 64],
+                    }
+                    .sign(&FipsHasher, &signer)
+                    .map_err(invalid)?,
+                )
+            };
+            prev_hash = entry.entry_hash();
+            persist(tx, entry)?;
         }
         Ok(())
     }
@@ -361,11 +428,25 @@ impl Runtime {
         &self,
         req: &ReceiptRequest,
     ) -> Result<ActionIntent, StoreError> {
-        self.inner.store.immediate(|tx| {
-            let a = tx.record_receipt(req)?;
-            self.log_outcome(tx, &req.receipt, req.now)?;
-            Ok(a)
-        })
+        self.inner
+            .store
+            .immediate(|tx| self.commit_signed_outcome(tx, req))
+    }
+    pub(crate) fn commit_signed_outcome(
+        &self,
+        tx: &mut Tx<'_>,
+        req: &ReceiptRequest,
+    ) -> Result<ActionIntent, StoreError> {
+        if let Some(task) = &req.task {
+            if task.next.state == task_runtime_core::state::TaskState::Cancelled {
+                if let Some(lease) = &task.next.execution_lease_ref {
+                    crate::tasks::stop_live_lease(tx, &lease.id, &req.actor, req.now)?;
+                }
+            }
+        }
+        let a = tx.record_receipt(req)?;
+        self.log_outcome(tx, &req.receipt, req.now)?;
+        Ok(a)
     }
     pub(crate) fn log_outcome(
         &self,
@@ -385,10 +466,17 @@ impl Runtime {
         };
         self.append(tx, attempt, now, [(kind, hash(receipt)?, None)])
     }
-    /// Export the SQLite chain and the independently retained prefix confirmation.
+    /// Trusted host only. Export a legacy log. Refuse mixed logs instead of silently omitting entries.
     pub async fn export_neuronedge_os_receipts(
         &self,
     ) -> Result<(Vec<ReceiptEntry>, Option<ExternalCheckpoint>), RuntimeError> {
+        let (log, cp) = self.export_neuronedge_os_ledger().await?;
+        Ok((legacy(log)?, cp))
+    }
+    /// Trusted host only. Export all signed entries and the external checkpoint.
+    pub async fn export_neuronedge_os_ledger(
+        &self,
+    ) -> Result<(Vec<LedgerReceiptEntry>, Option<ExternalCheckpoint>), RuntimeError> {
         let cfg = self.strict().ok_or_else(denied)?;
         let _lock = self.inner.confirmation.lock().await;
         let cp = cfg.checkpoint_sink.latest_confirmed().await?;
@@ -404,15 +492,48 @@ impl Runtime {
                 online_until: None,
             });
         };
-        let (ledger, epoch) = self.read(|tx| self.identity(tx))?;
         let id = attempt_action(a.attempt_id.as_str()).map_err(|_| denied())?;
-        let (rows, counts, base) = self.read(|tx| {
-            Ok((
-                tx.live_authorizations()?,
-                tx.hardware_counts()?,
-                tx.epoch_base()?,
-            ))
+        let (reservation, approval, dispatch) = self.read(|tx| {
+            let stored = tx
+                .get_reservation(&a.budget_reservation_id)?
+                .ok_or(INVALID)?;
+            let (approval, dispatch) = self.marker_digests(a, &stored)?;
+            Ok((reservation_hash(a, &stored)?, approval, dispatch))
         })?;
+        let signer = cfg.signer()?;
+        let pk = signer.public_key();
+        let keys = trust(cfg, signer.key_id(), &pk);
+        let c = self.confirm_tip(Some(a), keys).await?;
+        verify_pre_dispatch_checkpoint_ledger(
+            Some(&c.cp),
+            &c.log,
+            &c.cp.ledger_id,
+            &c.cp.database_epoch,
+            c.previous.as_ref(),
+            c.link.as_ref(),
+            c.carry.as_ref(),
+            &id,
+            &approval,
+            &reservation,
+            &dispatch,
+            &c.challenge,
+            &c.requirements,
+            DispatchOrigin::FreshLocalWriter,
+            &mut Once(Some(c.challenge)),
+            keys,
+            &FipsHasher,
+            &FipsEd25519Verifier,
+        )
+        .map(|permit| SendPermit {
+            checkpoint: Some((permit, c.cp.checkpointed_at.get())),
+            online_until: None,
+        })
+        .map_err(|_| denied())
+    }
+    fn verified_base(
+        &self,
+        base: Option<Vec<u8>>,
+    ) -> Result<Option<RestoreSnapshot>, RuntimeError> {
         let base: Option<RestoreSnapshot> = base
             .map(|b| serde_json::from_slice(&b))
             .transpose()
@@ -420,46 +541,43 @@ impl Runtime {
         if let Some(b) = &base {
             self.verify_snapshot(b)?;
         }
-        let base = base.as_ref().filter(|b| b.checkpoint.confirmed_seq > 0);
+        Ok(base)
+    }
+    // The caller holds the shared confirmation mutex through verification.
+    async fn confirm_tip(
+        &self,
+        action: Option<&ActionIntent>,
+        keys: TrustKeys<'_>,
+    ) -> Result<Confirmed, RuntimeError> {
+        let cfg = self.strict().ok_or_else(denied)?;
+        let ((ledger, epoch), log, rows, counts, base, live) = self.read(|tx| {
+            Ok((
+                self.identity(tx)?,
+                entries(tx)?,
+                tx.live_authorizations()?,
+                tx.hardware_counts()?,
+                tx.epoch_base()?,
+                roots(tx)?,
+            ))
+        })?;
+        let snapshot = self.verified_base(base)?;
+        let base = snapshot.as_ref().filter(|b| b.checkpoint.confirmed_seq > 0);
         let link = base.map(|b| epoch_link(&b.checkpoint));
         let carry = base
             .map(|b| index(&b.live))
             .transpose()
             .map_err(|_| denied())?;
-        let (log, reservation, approval, dispatch, live) = self.read(|tx| {
-            let stored = tx
-                .get_reservation(&a.budget_reservation_id)?
-                .ok_or(INVALID)?;
-            let (approval, dispatch) = self.marker_digests(a, &stored)?;
-            Ok((
-                entries(tx)?,
-                reservation_hash(a, &stored)?,
-                approval,
-                dispatch,
-                roots(tx)?,
-            ))
-        })?;
-        let signer = cfg.signer()?;
-        let pk = signer.public_key();
-        let keys = TrustKeys {
-            writer: TrustedKey {
-                id: signer.key_id(),
-                public_key: &pk,
-            },
-            checkpoint: TrustedKey {
-                id: &cfg.checkpoint_verifying_key_id,
-                public_key: &cfg.checkpoint_verifying_key,
-            },
-        };
         let sink = &cfg.checkpoint_sink;
         let prior = sink.latest_confirmed().await?;
-        let prior = prior.ok_or_else(denied)?;
+        let prior = prior.ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
         if prior.ledger_id != ledger {
             return Err(denied());
         }
         let previous = if prior.confirmed_seq == 0 {
             verify_genesis(&prior, keys.checkpoint)?;
-            if prior.database_epoch != epoch && !self.read(|tx| Ok(tx.epoch_base()?.is_some()))? {
+            if prior.database_epoch != epoch
+                && snapshot.as_ref().map(|s| &s.checkpoint) != Some(&prior)
+            {
                 return Err(denied());
             }
             None
@@ -482,7 +600,7 @@ impl Runtime {
                     || prior.confirmed_seq >= log.len() as u64
                     || log
                         .get(prior.confirmed_seq as usize - 1)
-                        .map(|e| e.entry_hash)
+                        .map(LedgerReceiptEntry::entry_hash)
                         != Some(prior.head_hash)
                 {
                     return Err(denied());
@@ -493,8 +611,8 @@ impl Runtime {
         let challenge = sink.challenge()?;
         let now =
             || TimestampMs::new(self.time()?.instant.unix_ms()).map_err(|_| from_reason(INVALID));
-        let cp = sink
-            .confirm_pre_dispatch(Confirmation {
+        let cp = if let Some(a) = action {
+            sink.confirm_pre_dispatch(Confirmation {
                 entries: &log,
                 writer: keys.writer,
                 expected_previous_head: Some(prior.head_hash),
@@ -507,8 +625,24 @@ impl Runtime {
                 epoch_link: link.clone(),
                 carry_over: carry.as_ref(),
             })
-            .await?;
-        if cp.previous_confirmed != previous
+            .await?
+        } else {
+            sink.confirm_defense_event(DefenseEventConfirmation {
+                entries: &log,
+                writer: keys.writer,
+                expected_previous_head: Some(prior.head_hash),
+                live: &rows,
+                counts: &counts,
+                challenge,
+                now: now()?,
+                epoch_link: link.clone(),
+                carry_over: carry.as_ref(),
+            })
+            .await?
+        };
+        if cp.ledger_id != ledger
+            || cp.database_epoch != epoch
+            || cp.previous_confirmed != previous
             || cp.confirmed_seq != log.len() as u64
             || self.read(roots)? != live
         {
@@ -521,30 +655,371 @@ impl Runtime {
             live_consumed_approvals_digest: live.0,
             live_active_reservations_digest: live.1,
         };
-        verify_pre_dispatch_checkpoint(
+        Ok(Confirmed {
+            cp,
+            log,
+            previous,
+            link,
+            carry,
+            challenge,
+            requirements,
+        })
+    }
+    /// Trusted host only. Append a defense observation and authenticate mandatory checkpoints before returning.
+    pub async fn record_and_confirm_defense_event(
+        &self,
+        subject: ReceiptSubject,
+        kind: DefenseEventKind,
+        severity: DefenseSeverity,
+        ttp_id: Option<String>,
+        payload_digest: Sha256Digest,
+        metadata_digest: Sha256Digest,
+    ) -> Result<(ReceiptEntryV2, Option<DefenseEventReceiptConfirmation>), RuntimeError> {
+        let _guard = self.inner.confirmation.lock().await;
+        self.refuse_while_restoring()?;
+        let cfg = self
+            .strict()
+            .ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
+        let signer = cfg.signer()?;
+        let timestamp_ms =
+            TimestampMs::new(self.time()?.instant.unix_ms()).map_err(|_| denied())?;
+        let event = self.immediate(|tx| {
+            match &subject {
+                ReceiptSubject::Session {
+                    session_id,
+                    task_id,
+                } => {
+                    let session = tx.get_session(session_id)?.ok_or(INVALID)?;
+                    if &session.task_id != task_id {
+                        return Err(INVALID.into());
+                    }
+                }
+                ReceiptSubject::Action { action_id } => {
+                    let id =
+                        task_runtime_core::ids::Id::parse(action_id.as_str()).map_err(invalid)?;
+                    if tx.get_action(&id)?.is_none() {
+                        return Err(INVALID.into());
+                    }
+                }
+            }
+            let (ledger_id, database_epoch) = self.identity(tx)?;
+            let (seq, prev_hash, _) = tip(tx)?;
+            let entry = ReceiptEntryV2 {
+                schema_version: 2,
+                seq: seq.checked_add(1).ok_or(INVALID)?,
+                ledger_id,
+                database_epoch,
+                subject,
+                kind: ReceiptKindV2::DefenseEvent {
+                    kind,
+                    severity,
+                    ttp_id,
+                    metadata_digest,
+                },
+                timestamp_ms,
+                payload_digest,
+                consumed_nonce: None,
+                prev_hash,
+                entry_hash: Sha256Digest::from_bytes([0; 32]),
+                signer_key_id: String::new(),
+                signature: [0; 64],
+            }
+            .sign(&FipsHasher, &signer)
+            .map_err(invalid)?;
+            persist(tx, LedgerReceiptEntry::V2(entry.clone()))?;
+            Ok(entry)
+        })?;
+        if !matches!(
+            kind,
+            DefenseEventKind::CanaryTripped
+                | DefenseEventKind::SessionContained
+                | DefenseEventKind::DefensePolicyChanged
+        ) {
+            return Ok((event, None));
+        }
+        let (proof, _) = self.confirm_stored_defense(&event).await?;
+        Ok((event, Some(proof)))
+    }
+
+    /// Trusted host only. Return the verified checkpoint covering a stored observation.
+    /// A pending tip gets a fresh challenge. A saved checkpoint is historical evidence
+    /// and does not issue another confirmation or consume its challenge again.
+    pub async fn confirm_existing_defense_event(
+        &self,
+        event_seq: u64,
+    ) -> Result<ExternalCheckpoint, RuntimeError> {
+        let _guard = self.inner.confirmation.lock().await;
+        self.refuse_while_restoring()?;
+        let cfg = self.strict().ok_or_else(denied)?;
+        let ((ledger, epoch), log, base) =
+            self.read(|tx| Ok((self.identity(tx)?, entries(tx)?, tx.epoch_base()?)))?;
+        let pos = usize::try_from(event_seq)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(denied)?;
+        let Some(LedgerReceiptEntry::V2(event)) = log.get(pos) else {
+            return Err(denied());
+        };
+        if event.seq != event_seq || !matches!(event.kind, ReceiptKindV2::DefenseEvent { .. }) {
+            return Err(denied());
+        }
+        let cp = cfg
+            .checkpoint_sink
+            .latest_confirmed()
+            .await?
+            .ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
+        if cp.ledger_id != ledger {
+            return Err(denied());
+        }
+        if cp.database_epoch != epoch || cp.confirmed_seq < event_seq {
+            if event_seq != log.len() as u64 {
+                return Err(denied());
+            }
+            return self.confirm_stored_defense(event).await.map(|(_, cp)| cp);
+        }
+        let base = self
+            .verified_base(base)?
+            .filter(|b| b.checkpoint.confirmed_seq > 0);
+        let link = base.as_ref().map(|b| epoch_link(&b.checkpoint));
+        let carry = base
+            .as_ref()
+            .map(|b| index(&b.live))
+            .transpose()
+            .map_err(|_| denied())?;
+        let signer = cfg.signer()?;
+        let pk = signer.public_key();
+        let end = usize::try_from(cp.confirmed_seq).map_err(|_| denied())?;
+        let prefix = log.get(..end).ok_or_else(denied)?;
+        if verify_receipt_chain_ledger(
+            prefix,
             Some(&cp),
-            &log,
             &ledger,
             &epoch,
-            previous.as_ref(),
+            cp.previous_confirmed.as_ref(),
             link.as_ref(),
             carry.as_ref(),
-            &id,
-            &approval,
-            &reservation,
-            &dispatch,
-            &challenge,
-            &requirements,
-            DispatchOrigin::FreshLocalWriter,
-            &mut Once(Some(challenge)),
+            trust(cfg, signer.key_id(), &pk),
+            &FipsHasher,
+            &FipsEd25519Verifier,
+        )
+        .status
+            != VerificationStatus::Verified
+        {
+            return Err(denied());
+        }
+        Ok(cp)
+    }
+
+    async fn confirm_stored_defense(
+        &self,
+        event: &ReceiptEntryV2,
+    ) -> Result<(DefenseEventReceiptConfirmation, ExternalCheckpoint), RuntimeError> {
+        let ReceiptKindV2::DefenseEvent {
+            kind,
+            metadata_digest,
+            ..
+        } = event.kind
+        else {
+            return Err(denied());
+        };
+        let cfg = self.strict().ok_or_else(denied)?;
+        let signer = cfg.signer()?;
+        let pk = signer.public_key();
+        let keys = trust(cfg, signer.key_id(), &pk);
+        let c = self.confirm_tip(None, keys).await?;
+        let proof = verify_defense_event_checkpoint(
+            Some(&c.cp),
+            &c.log,
+            &event.ledger_id,
+            &event.database_epoch,
+            c.previous.as_ref(),
+            c.link.as_ref(),
+            c.carry.as_ref(),
+            event.seq,
+            kind,
+            &event.entry_hash,
+            &event.subject,
+            &metadata_digest,
+            &c.challenge,
+            &c.requirements,
+            &mut Once(Some(c.challenge)),
             keys,
             &FipsHasher,
             &FipsEd25519Verifier,
         )
-        .map(|permit| SendPermit {
-            checkpoint: Some((permit, cp.checkpointed_at.get())),
-            online_until: None,
+        .map_err(|_| denied())?;
+        Ok((proof, c.cp))
+    }
+
+    /// Trusted host only. Sign the complete current epoch and its independently confirmed prefix for an auditor.
+    pub async fn export_neuronedge_os_ledger_with_head(
+        &self,
+        auditor_nonce_hex: &str,
+    ) -> Result<LedgerExportSnapshot, RuntimeError> {
+        let _guard = self.inner.confirmation.lock().await;
+        if auditor_nonce_hex.len() != 64
+            || !auditor_nonce_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(denied());
+        }
+        let cfg = self.strict().ok_or_else(denied)?;
+        let (entries, (ledger_id, database_epoch), base) =
+            self.read(|tx| Ok((entries(tx)?, self.identity(tx)?, tx.epoch_base()?)))?;
+        let base = self.verified_base(base)?;
+        let prior = base.as_ref().filter(|b| b.checkpoint.confirmed_seq > 0);
+        let epoch_link = prior.map(|b| epoch_link(&b.checkpoint));
+        let signer = cfg.signer()?;
+        let pk = signer.public_key();
+        let keys = trust(cfg, signer.key_id(), &pk);
+        let cp = cfg
+            .checkpoint_sink
+            .latest_confirmed()
+            .await?
+            .ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
+        if cp.ledger_id != ledger_id {
+            return Err(denied());
+        }
+        if cp.confirmed_seq == 0 {
+            verify_genesis(&cp, keys.checkpoint)?;
+        }
+        let checkpoint = if cp.database_epoch != database_epoch {
+            if base.as_ref().map(|b| &b.checkpoint) != Some(&cp) {
+                return Err(denied());
+            }
+            None
+        } else {
+            (cp.confirmed_seq > 0).then_some(cp)
+        };
+        let export_head = ExportHeadV1 {
+            signer_key_id: String::new(),
+            ledger_id,
+            database_epoch,
+            epoch_link: epoch_link.clone(),
+            first_seq: entries.first().map_or(0, LedgerReceiptEntry::seq),
+            last_seq: entries.last().map_or(0, LedgerReceiptEntry::seq),
+            head_hash: entries.last().map_or(
+                Sha256Digest::from_bytes([0; 32]),
+                LedgerReceiptEntry::entry_hash,
+            ),
+            total_entries: entries.len() as u64,
+            confirmed_seq: checkpoint.as_ref().map_or(0, |cp| cp.confirmed_seq),
+            confirmed_head_hash: checkpoint.as_ref().map(|cp| cp.head_hash),
+            checkpoint_digest: checkpoint
+                .as_ref()
+                .map(|cp| cp.canonical_digest(&FipsHasher))
+                .transpose()
+                .map_err(|_| denied())?,
+            exported_at_ms: TimestampMs::new(self.time()?.instant.unix_ms())
+                .map_err(|_| denied())?,
+            auditor_nonce_hex: auditor_nonce_hex.into(),
+            signature: [0; 64],
+        }
+        .sign(&FipsHasher, &signer)
+        .map_err(|_| denied())?;
+        let carry = prior
+            .map(|b| index(&b.live))
+            .transpose()
+            .map_err(|_| denied())?;
+        if checkpoint.is_none() && epoch_link.is_some() {
+            // The first checkpoint in this epoch will authenticate the rollover.
+            // Until then, check the signed bounds and current entries separately.
+            export_head
+                .verify_head_binding(
+                    keys.writer,
+                    Some(auditor_nonce_hex),
+                    &entries,
+                    None,
+                    &export_head.ledger_id,
+                    &export_head.database_epoch,
+                    epoch_link.as_ref(),
+                    &FipsHasher,
+                    &FipsEd25519Verifier,
+                )
+                .map_err(|_| denied())?;
+            if !entries.is_empty()
+                && verify_receipt_chain_ledger(
+                    &entries,
+                    None,
+                    &export_head.ledger_id,
+                    &export_head.database_epoch,
+                    None,
+                    None,
+                    None,
+                    keys,
+                    &FipsHasher,
+                    &FipsEd25519Verifier,
+                )
+                .status
+                    != VerificationStatus::VerifiedWithUnconfirmedSuffix
+            {
+                return Err(denied());
+            }
+        } else {
+            verify_receipt_export(
+                &export_head,
+                &entries,
+                checkpoint.as_ref(),
+                Some(auditor_nonce_hex),
+                &export_head.ledger_id,
+                &export_head.database_epoch,
+                checkpoint
+                    .as_ref()
+                    .and_then(|cp| cp.previous_confirmed.as_ref()),
+                epoch_link.as_ref(),
+                carry.as_ref(),
+                keys,
+                &FipsHasher,
+                &FipsEd25519Verifier,
+            )
+            .map_err(|_| denied())?;
+        }
+        Ok(LedgerExportSnapshot {
+            entries,
+            checkpoint,
+            export_head,
+            epoch_link,
         })
-        .map_err(|_| denied())
     }
 }
+
+fn trust<'a>(
+    cfg: &'a crate::NeuronEdgeOsStrictConfig,
+    id: &'a str,
+    pk: &'a [u8; 32],
+) -> TrustKeys<'a> {
+    TrustKeys {
+        writer: TrustedKey { id, public_key: pk },
+        checkpoint: TrustedKey {
+            id: &cfg.checkpoint_verifying_key_id,
+            public_key: &cfg.checkpoint_verifying_key,
+        },
+    }
+}
+
+struct Confirmed {
+    cp: ExternalCheckpoint,
+    log: Vec<LedgerReceiptEntry>,
+    previous: Option<CheckpointAnchor>,
+    link: Option<EpochLink>,
+    carry: Option<LiveStateIndex>,
+    challenge: [u8; 32],
+    requirements: DispatchRequirements,
+}
+
+/// Receipt chain and signed bounds from a single snapshot.
+#[derive(Debug)]
+pub struct LedgerExportSnapshot {
+    /// Complete current epoch.
+    pub entries: Vec<LedgerReceiptEntry>,
+    /// External confirmation in this epoch, excluding genesis.
+    pub checkpoint: Option<ExternalCheckpoint>,
+    /// Writer signature binding the auditor challenge and the entire suffix.
+    pub export_head: ExportHeadV1,
+    /// Anchor of the preceding epoch, if present.
+    pub epoch_link: Option<EpochLink>,
+}
+/// Strict JSON representation of a signed export head.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SignedExportHead(#[serde(with = "crate::wire::ExportHeadDef")] pub ExportHeadV1);

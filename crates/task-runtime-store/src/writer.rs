@@ -1,6 +1,7 @@
 //! The single writer connection and its transactions.
 
 use crate::StoreError;
+use neuronedge_os_types::BootSessionEpoch;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -65,7 +66,7 @@ fn commit_error(error: rusqlite::Error) -> StoreError {
 #[derive(Debug)]
 pub struct Store {
     connection: Mutex<Connection>,
-    database_epoch: Id,
+    boot: Option<BootSessionEpoch>,
     pub(crate) org_config: Vec<task_runtime_core::org_policy::OrgConfig>,
     #[cfg(feature = "fault-injection")]
     pub(crate) fault: Mutex<Option<crate::FaultPoint>>,
@@ -101,6 +102,7 @@ pub(crate) struct Touched {
 /// One open transaction. Write methods need `&mut Tx`, which only [`Store::immediate`] provides.
 #[derive(Debug)]
 pub struct Tx<'a> {
+    pub(crate) boot: Option<&'a BootSessionEpoch>,
     pub(crate) connection: &'a Connection,
     pub(crate) org_config: &'a [task_runtime_core::org_policy::OrgConfig],
     pub(crate) verified_voters: Option<std::collections::BTreeSet<String>>,
@@ -125,19 +127,25 @@ impl<'a> Tx<'a> {
 }
 
 impl Store {
-    pub(crate) fn new(connection: Connection, database_epoch: Id) -> Self {
+    pub(crate) fn new(connection: Connection) -> Self {
         Self {
             connection: Mutex::new(connection),
-            database_epoch,
+            boot: None,
             org_config: Vec::new(),
             #[cfg(feature = "fault-injection")]
             fault: Mutex::new(None),
         }
     }
 
-    /// Returns the epoch at open. Use Tx::neuron_epoch after a strict restore.
-    pub fn database_epoch(&self) -> &Id {
-        &self.database_epoch
+    /// Bind runtime transactions to this process boot.
+    pub fn with_boot_session_epoch(mut self, boot: BootSessionEpoch) -> Self {
+        self.boot = Some(boot);
+        self
+    }
+
+    /// Read the current epoch, including rotations committed by another connection.
+    pub fn database_epoch(&self) -> Result<Id, StoreError> {
+        self.read(|tx| Ok(Id::parse(&tx.database_epoch()?)?))
     }
 
     /// Runs `f` inside one `BEGIN IMMEDIATE` transaction on the writer connection.
@@ -202,6 +210,7 @@ impl Store {
         let mut locked = self.lock()?;
         let transaction = locked.connection.transaction_with_behavior(behavior)?;
         let result = f(&mut Tx {
+            boot: self.boot.as_ref(),
             connection: &transaction,
             org_config: &self.org_config,
             verified_voters: None,

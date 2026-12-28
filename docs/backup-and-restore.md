@@ -14,7 +14,7 @@ a step at the next start that quarantines the work that the copy may have lost t
   manifest.json          the list of the files above, with their digests
 ```
 
-A backup does not hold workspaces or lease files. Both are rebuilt when a task starts again.
+A backup does not hold workspaces or lease files. A fresh task creates both after restore.
 
 Every file has mode 0600, and every directory has mode 0700. The destination must be an absolute path
 and must not exist. `Runtime::backup` first reserves it with an exclusive `create_dir`, writes the
@@ -151,24 +151,23 @@ An attempt that never reserved anything reconciles with an unknown settlement, b
 charge is not known. A reconciler records its outcome with `record_reconciliation`, or releases it
 with `release_known_no_effect`, as for any attempt of unknown outcome.
 
-## Release a restored task
+## Reconcile a restored task
 
 A restored task stays quarantined. `Runtime::clear_restore_quarantine` needs the `reconciler` role
 for the organization of the task. It is refused with `RECONCILIATION_REQUIRED` while the task holds
 any attempt that is not closed. Otherwise it clears the open restore quarantine and records
 `reconciler:<subject>` as the clearer.
 
-A task that holds an open quarantine does not work. `start_task` refuses it with the reason of the
-quarantine, in its early check and again inside its commit. `resume_task` refuses it as well. After
-the quarantine clears, a `start_task` of a task that was ready, or a `resume_task` of a paused task,
-lets it work. A resume raises the run epoch, and the store keeps refusing dispatch at the old one.
+Clearing the quarantine permits the reconciler to finish the restore procedure. A task from an
+earlier `database_epoch` cannot start, resume, or open a session, even after the quarantine clears.
+Reconciliation can still record the outcome of an ambiguous action that was already dispatched.
+Create a fresh task in the restored epoch for new work.
 
 ## What a backup does not hold
 
-- Workspaces and lease files. A restored task starts a new workspace and a new lease.
+- Workspaces and lease files. A fresh task gets a new workspace and lease.
 - Anything that happened after the backup. A target may have acted on a request that the copy never
-  recorded. The quarantine exists so that a reconciler establishes what the target holds before the
-  task runs again.
+  recorded. Reconcile that action before you submit new work in the restored epoch.
 - Credentials, role maps, policy files, and the other inputs of the adapters. The manifest records
   the identity and digest of the profiles and the trust source that the runtime used, and the
   operator restores the rest.

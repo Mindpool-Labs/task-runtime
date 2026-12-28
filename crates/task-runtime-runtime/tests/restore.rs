@@ -125,7 +125,7 @@ fn mode_of(path: &Path) -> u32 {
 /// A running task with one approved attempt, and a backup of that state.
 struct Pending {
     h: Harness,
-    lanes: Arc<LaneWorkspace>,
+    _lanes: Arc<LaneWorkspace>,
     _lane: Lane,
     _run: Run,
     attempt: task_runtime_core::records::action_intent::ActionIntent,
@@ -138,7 +138,7 @@ async fn pending() -> Pending {
     let backup = take_backup(&h, "pending").await;
     Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt,
@@ -548,7 +548,12 @@ fn restored_from(h: &Harness, backup: &Path, name: &str) -> (PathBuf, Runtime, A
 #[tokio::test]
 async fn reconciliation_after_a_restore_records_the_target_outcome_without_a_second_send() {
     let _serial = serial().await;
-    let p = lost_answer_world(Setup::default()).await;
+    let counter = Arc::new(CountInference::default());
+    let p = lost_answer_world(Setup {
+        inference: Some(counter.clone()),
+        ..Setup::default()
+    })
+    .await;
     assert_eq!(p.h.target.sent(), 1);
     let (_dir, rt, reader) = restored(&p, "restored");
 
@@ -569,7 +574,7 @@ async fn reconciliation_after_a_restore_records_the_target_outcome_without_a_sec
     assert_eq!(attempt.state, ActionState::Succeeded);
     assert_eq!(report.quarantined, vec![task_id(1)]);
 
-    // Clearing and resuming give the task a new epoch that can work.
+    // Reconciliation closes the attempt. The old task cannot run again.
     let before = reader
         .read(|tx| tx.get_task(&task_id(1)))
         .expect("reads")
@@ -584,14 +589,37 @@ async fn reconciliation_after_a_restore_records_the_target_outcome_without_a_sec
         .is_empty());
     let cleared = reader.read(|tx| tx.list_open_quarantines()).expect("reads");
     assert!(cleared.is_empty());
-    let started = rt
-        .resume_task(&principal(ISSUER), &task_id(1))
+    assert_eq!(
+        code(
+            rt.request_inference(&task_id(1), before.run_epoch, inference_probe())
+                .await
+                .map(drop)
+        ),
+        ReasonCode::QuarantinedRestore
+    );
+    assert_no_inference(&reader, &counter);
+    assert_eq!(
+        code(
+            rt.issue_grant(&principal(ISSUER), &task_id(1), grant_request(1, 77))
+                .await
+                .map(drop)
+        ),
+        ReasonCode::QuarantinedRestore
+    );
+    assert_eq!(
+        code(
+            rt.resume_task(&principal(ISSUER), &task_id(1))
+                .await
+                .map(drop)
+        ),
+        ReasonCode::QuarantinedRestore
+    );
+    let err = rt
+        .dispatch(&task_id(1), &p.attempt.action_id)
         .await
-        .expect("the task resumes");
-    assert_eq!(started.task.run_epoch, before.run_epoch + 1);
-    assert_eq!(started.task.state, TaskState::Running);
-    let _lane = p.lanes.take_lane();
-    let _run = started.run;
+        .unwrap_err();
+    assert_eq!(err.reason_code, ReasonCode::QuarantinedRestore);
+    assert_eq!(p.h.target.sent(), 1);
 }
 
 #[tokio::test]
@@ -831,7 +859,7 @@ async fn pending_with_switch() -> (Pending, Arc<SwitchedStatus>) {
     let backup = take_backup(&h, "pending").await;
     let p = Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt,
@@ -1120,7 +1148,7 @@ async fn lost_answer_world(setup: Setup) -> Pending {
     let backup = take_backup(&h, "lost-answer").await;
     Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt,
@@ -1237,17 +1265,18 @@ async fn an_attempt_that_the_target_ran_after_the_backup_is_reconciled_and_never
     assert_eq!(task.state, TaskState::PausedDependency);
     assert_latest_entries_match(&reader);
 
-    // The quarantine clears once the attempt is closed, and a resume gives a new epoch.
+    // Clearing the quarantine does not change the task creation epoch.
     rt.clear_restore_quarantine(&reconciler(), &task_id(1))
         .await
         .expect("clears");
-    let started = rt
-        .resume_task(&principal(ISSUER), &task_id(1))
-        .await
-        .expect("resumes");
-    assert_eq!(started.task.run_epoch, task.run_epoch + 1);
-    let _lane = p.lanes.take_lane();
-    let _run = started.run;
+    assert_eq!(
+        code(
+            rt.resume_task(&principal(ISSUER), &task_id(1))
+                .await
+                .map(drop)
+        ),
+        ReasonCode::QuarantinedRestore
+    );
 }
 
 #[tokio::test]
@@ -1265,7 +1294,7 @@ async fn a_quarantine_stays_until_the_restored_attempt_is_reconciled_by_an_opera
         .expect("dispatch");
     let p = Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt,
@@ -1323,13 +1352,14 @@ async fn a_quarantine_stays_until_the_restored_attempt_is_reconciled_by_an_opera
         .await
         .expect("clears");
     assert_latest_entries_match(&reader);
-    let started = rt
-        .resume_task(&principal(ISSUER), &task_id(1))
-        .await
-        .expect("resumes");
-    assert_eq!(started.task.state, TaskState::Running);
-    let _lane = p.lanes.take_lane();
-    let _run = started.run;
+    assert_eq!(
+        code(
+            rt.resume_task(&principal(ISSUER), &task_id(1))
+                .await
+                .map(drop)
+        ),
+        ReasonCode::QuarantinedRestore
+    );
 }
 
 #[tokio::test]
@@ -1344,7 +1374,7 @@ async fn a_target_without_a_status_query_leaves_the_attempt_to_an_operator_in_bo
         let backup = take_backup(&h, "ready").await;
         let p = Pending {
             h,
-            lanes,
+            _lanes: lanes,
             _lane: lane,
             _run: run,
             attempt,
@@ -1405,7 +1435,7 @@ async fn a_never_ran_answer_leaves_a_restored_attempt_to_a_reconciler() {
     let backup = take_backup(&h, "waiting").await;
     let p = Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt: proposed.clone(),
@@ -1567,7 +1597,7 @@ async fn an_attempt_that_was_only_proposed_waits_for_a_reconciler_too() {
     let backup = take_backup(&h, "proposed").await;
     let p = Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt: second.clone(),
@@ -1624,7 +1654,7 @@ async fn a_known_settlement_for_an_attempt_without_a_stored_reservation_is_refus
     let backup = take_backup(&h, "proposed").await;
     let p = Pending {
         h,
-        lanes,
+        _lanes: lanes,
         _lane: lane,
         _run: run,
         attempt: second.clone(),
@@ -1703,7 +1733,10 @@ async fn a_database_file_of_another_epoch_with_the_same_empty_chain_is_refused()
         },
     )
     .expect("the other database opens");
-    assert_ne!(other.database_epoch(), reader.database_epoch());
+    assert_ne!(
+        other.database_epoch().unwrap(),
+        reader.database_epoch().unwrap()
+    );
     assert!(other.evidence_head().expect("reads").is_none());
     drop(other);
     let on_disk = std::fs::read(dir.join("store.db")).expect("reads");
@@ -1852,7 +1885,7 @@ async fn the_restore_epoch_is_the_first_entry_the_restore_writes_even_without_a_
 // Start, and the release of a restored task.
 
 #[tokio::test]
-async fn a_restored_ready_task_cannot_start_before_the_clear_and_can_after_it() {
+async fn a_restored_ready_task_stays_fenced_after_clear_and_fresh_work_can_start() {
     let _serial = serial().await;
     let (h, lanes, lane, run) = lanes_world(Setup::default()).await;
     h.runtime
@@ -1890,8 +1923,35 @@ async fn a_restored_ready_task_cannot_start_before_the_clear_and_can_after_it() 
     rt.clear_restore_quarantine(&reconciler(), &task_id(3))
         .await
         .expect("clears");
-    let started = rt
+    let refusal = rt
         .start_task(&principal(ISSUER), &task_id(3))
+        .await
+        .err()
+        .expect("creation epoch is immutable");
+    assert_eq!(refusal.reason_code, ReasonCode::QuarantinedRestore);
+    let roles = std::fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+    h.write_role_map(&roles.replace("local:operator-5", "local:operator-1"));
+    let tenant = neuronedge_os_types::TenantId::parse(ORG).unwrap();
+    let boot = rt.boot_session_epoch().clone();
+    let open = |n| neuronedge_os_types::TaskId::parse(task_id(n).as_str()).unwrap();
+    assert_eq!(
+        rt.open_session(&principal(1005), &tenant, &open(3), &boot)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::QuarantinedRestore
+    );
+    rt.create_task(&principal(ISSUER), create_request(4))
+        .await
+        .unwrap();
+    rt.issue_grant(&principal(ISSUER), &task_id(4), grant_request(4, 4))
+        .await
+        .unwrap();
+    rt.open_session(&principal(1005), &tenant, &open(4), &boot)
+        .await
+        .unwrap();
+    let started = rt
+        .start_task(&principal(ISSUER), &task_id(4))
         .await
         .expect("starts");
     assert_eq!(started.task.state, TaskState::Running);

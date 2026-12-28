@@ -268,6 +268,7 @@ impl Runtime {
         self.refuse_while_restoring()?;
         let parent = self.pinned(channel)?;
         let _guard = self.handoff(&parent.task_id).lock_owned().await;
+        self.read(|tx| tx.require_task_execution(&parent.task_id))?;
         let policy = self
             .inner
             .adapters
@@ -333,6 +334,7 @@ impl Runtime {
         }
         let previous = replace.map(|id| self.load_grant(id)).transpose()?;
         let issued = self.immediate(|tx| {
+            tx.require_task_execution(&parent.task_id)?;
             if let Some(old) = &previous {
                 if !old
                     .lineage

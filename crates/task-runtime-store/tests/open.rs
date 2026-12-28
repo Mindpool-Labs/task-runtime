@@ -16,8 +16,8 @@ fn a_new_database_records_the_supplied_epoch() {
     )
     .unwrap();
     assert_eq!(
-        store.database_epoch(),
-        &id("db_00000000000000000000000000000007")
+        store.database_epoch().unwrap(),
+        id("db_00000000000000000000000000000007")
     );
 }
 
@@ -28,8 +28,8 @@ fn a_second_open_keeps_the_stored_epoch() {
     drop(Store::open(&path, options("db_00000000000000000000000000000001")).unwrap());
     let store = Store::open(&path, options("db_00000000000000000000000000000002")).unwrap();
     assert_eq!(
-        store.database_epoch(),
-        &id("db_00000000000000000000000000000001")
+        store.database_epoch().unwrap(),
+        id("db_00000000000000000000000000000001")
     );
     drop(store);
     let connection = Connection::open(&path).unwrap();
@@ -100,13 +100,16 @@ fn the_schema_holds_every_table() {
         "revocation_work",
         "root_rotations",
         "tasks",
+        "sessions",
+        "session_tombstones",
+        "task_quarantines",
     ] {
         assert!(tables.iter().any(|name| name == table), "missing {table}");
     }
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -116,7 +119,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 13)
+        .pragma_update(None, "user_version", 14)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -204,7 +207,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 12);
+    assert_eq!(store.schema_version().unwrap(), 13);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -222,7 +225,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 #[test]
@@ -289,7 +292,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 12);
+    assert_eq!(store.schema_version().unwrap(), 13);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -301,6 +304,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
 }
 
 fn undo_org_schema(db: &Connection) {
+    db.execute_batch(UNDO_SESSIONS).unwrap();
     db.execute_batch(
         "DROP TABLE actuator_locks; DROP TABLE edge_observations; DROP TABLE hardware_no_send_closures; DROP TABLE action_hardware_provenance;
 DROP TABLE neuron_epoch_base; DROP TABLE neuron_receipt_archive;
@@ -363,4 +367,68 @@ fn upgrade_normalizes_queued_action_events_only() {
         rows[1].event_json,
         br#"{"event_type":"action_dispatched","summary":"action.uncertain"}"#
     );
+}
+
+#[test]
+fn migration_stamps_existing_and_new_tasks_and_limits_active_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = open_at(&path);
+    let mut world = World::new();
+    store.immediate(|tx| world.seed(tx)).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let epoch = store.database_epoch().unwrap().as_str().to_owned();
+    let stamp = || {
+        db.query_row("SELECT created_database_epoch FROM tasks", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(stamp(), epoch);
+    drop(store);
+    db.execute_batch(UNDO_SESSIONS).unwrap();
+    db.pragma_update(None, "user_version", 12).unwrap();
+    let upgraded = open_at(&path);
+    assert_eq!(upgraded.schema_version().unwrap(), 13);
+    assert_eq!(stamp(), epoch);
+    let insert = |id: &str| {
+        db.execute("INSERT INTO sessions SELECT ?,org_id,task_id,1,created_database_epoch,'boot_00000000000000000000000000000001',1,NULL,NULL FROM tasks",[id])
+    };
+    insert("first").unwrap();
+    assert_eq!(
+        insert("second")
+            .unwrap_err()
+            .sqlite_error()
+            .unwrap()
+            .extended_code,
+        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    );
+    db.execute("UPDATE sessions SET closed_cleanly_at_ms=2", [])
+        .unwrap();
+    insert("second").unwrap();
+}
+
+const UNDO_SESSIONS:&str="DROP TABLE sessions; DROP TABLE session_tombstones; DROP TABLE task_quarantines; ALTER TABLE tasks DROP COLUMN created_database_epoch;";
+
+#[test]
+fn migration_preserves_uncertainty_for_nonterminal_tasks_after_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = open_at(&path);
+    let mut world = World::new();
+    store.immediate(|tx| world.seed(tx)).unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(UNDO_SESSIONS).unwrap();
+    db.execute(
+        "INSERT INTO restore_epochs(restore_epoch,created_at) VALUES('prior','now')",
+        [],
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 12).unwrap();
+    let _store = open_at(&path);
+    let stamp: Option<String> = db
+        .query_row("SELECT created_database_epoch FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stamp, None);
 }

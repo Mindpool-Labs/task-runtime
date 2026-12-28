@@ -1922,3 +1922,25 @@ async fn motion_activation_gate_blocks_open_and_stops_active_envelope() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn administrator_containment_stops_an_active_envelope() {
+    let (h, _) = harness();
+    let (a, r) = opened(&h, 9).await;
+    h.runtime
+        .contain_task_as_admin(
+            &principal(RUNTIME_ADMIN),
+            &neuronedge_os_types::TenantId::parse(ORG).unwrap(),
+            &a.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.stops.lock().unwrap()[0].payload.stop_reason,
+        Some(StopReason::Cancelled)
+    );
+    assert!(h
+        .admin
+        .read(|tx| tx.is_tombstoned(&a.grant_ref.id))
+        .unwrap());
+}

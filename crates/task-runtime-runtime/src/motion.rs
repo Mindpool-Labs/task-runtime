@@ -480,6 +480,7 @@ impl Runtime {
             }
             permit.check(&marked, r.instant).map_err(from_reason)?;
             let remaining = self.read(|tx| {
+                tx.require_task_execution(task_id)?;
                 self.inner.motion.audit.check(tx, 0)?;
                 self.motion_lease(tx, &task, &r)
             })?;

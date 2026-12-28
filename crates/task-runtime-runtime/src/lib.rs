@@ -14,6 +14,8 @@ pub mod backup;
 mod bridge;
 mod broker;
 pub mod config;
+pub mod containment;
+pub use containment::{SessionRecord, SessionTombstoneRecord, TaskQuarantineRecord};
 pub mod coordinator;
 pub mod delegation;
 pub mod error;
@@ -46,3 +48,4 @@ pub use hardware::{
     NeuronEdgeOsStrictConfig,
 };
 mod wire;
+pub use ledger::{LedgerExportSnapshot, SignedExportHead};

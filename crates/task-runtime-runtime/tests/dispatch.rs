@@ -1240,7 +1240,7 @@ async fn missing_organization_votes_keep_the_exact_attempt_open() {
         &f.h.dir.path().join("store.db"),
         OpenOptions {
             busy_timeout_ms: 2000,
-            new_epoch: f.h.admin.database_epoch().clone(),
+            new_epoch: f.h.admin.database_epoch().unwrap(),
         },
     )
     .unwrap()

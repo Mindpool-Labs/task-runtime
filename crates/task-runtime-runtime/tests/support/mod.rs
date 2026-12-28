@@ -522,10 +522,13 @@ pub fn write_secret(dir: &Path, name: &str, value: &str) {
 
 impl Harness {
     pub fn build(setup: Setup) -> Harness {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("a temporary directory");
         let root = dir.path().to_path_buf();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("temp dir mode");
         let state_dir = root.join("state");
         fs::create_dir_all(&state_dir).expect("state directory");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("state dir mode");
 
         let policies = root.join("policies");
         fs::create_dir_all(&policies).expect("policy directory");
@@ -2652,4 +2655,40 @@ impl WorkspaceHandle for GatedHandle {
             .forget();
         self.inner.stop().await
     }
+}
+
+/// Counts every call that reaches the inference adapter.
+#[derive(Default)]
+pub struct CountInference(pub std::sync::atomic::AtomicUsize);
+#[async_trait]
+impl InferenceAdapter for CountInference {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::of(&[task_runtime_adapters::capabilities::Capability::InferenceComplete])
+    }
+    async fn complete(
+        &self,
+        _: &task_runtime_adapters::traits::InferenceRequest,
+        _: &Secret,
+    ) -> Result<task_runtime_adapters::traits::InferenceResult, DispatchError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(DispatchError::NotSent(ReasonCode::DependencyUnavailable))
+    }
+}
+pub fn inference_probe() -> task_runtime_runtime::inference::BridgeInferenceRequest {
+    use task_runtime_adapters::traits::{Message, MessageRole};
+    task_runtime_runtime::inference::BridgeInferenceRequest {
+        messages: vec![Message {
+            role: MessageRole::User,
+            content: "hello".into(),
+        }],
+        max_units: 100,
+        max_prompt_units: 50,
+    }
+}
+pub fn assert_no_inference(store: &Store, counter: &CountInference) {
+    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(store
+        .read(|tx| tx.list_inference_in_state(task_runtime_store::InferenceState::Reserved))
+        .unwrap()
+        .is_empty());
 }

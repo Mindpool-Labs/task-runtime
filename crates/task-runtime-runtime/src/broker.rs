@@ -287,6 +287,7 @@ impl Runtime {
     ) -> Result<(ActionIntent, Prepared, crate::ledger::SendPermit), RuntimeError> {
         self.refuse_while_restoring()?;
         let task = self.load_task(task_id)?;
+        self.read(|tx| tx.require_task_execution(task_id))?;
         let (attempt, version) = self
             .read(|tx| tx.get_action_versioned(action_id))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the action is not stored"))?;
@@ -341,6 +342,7 @@ impl Runtime {
             return Err(self.close_ready(&attempt, version, e.into()));
         }
         let recorded = match self.inner.store.immediate(|tx| {
+            tx.require_task_execution(task_id)?;
             self.restrict_votes(tx, &attempt)?;
             self.inner.motion.audit.check(tx, 1)?;
             tx.record_verified_intent(&intent)
@@ -853,6 +855,7 @@ impl Runtime {
         };
         let lock = self.ledger_lock().await;
         match self.inner.store.immediate(|tx| {
+            tx.require_task_execution(&committed.task_id)?;
             self.restrict_votes(tx, committed)?;
             if committed.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER {
                 let action: task_runtime_core::motion::MotionEnvelopeActionV1 =
@@ -1148,6 +1151,9 @@ impl Runtime {
             None => task_runtime_adapters::traits::Secret::new(Vec::new()),
         };
         let _guard = self.handoff(&marked.task_id).lock_owned().await;
+        if let Err(e) = self.read(|tx| tx.require_task_execution(&marked.task_id)) {
+            return Answer::not_sent(e.reason_code);
+        }
         let grant = match self.load_grant(&marked.grant_ref.id) {
             Ok(g) => g,
             Err(e) => return Answer::not_sent(e.reason_code),
@@ -1280,13 +1286,31 @@ impl Runtime {
             (Settlement::Unknown, empty_values()?, disposition)
         };
         let ambiguous = answer.next_state == ActionState::ReconcileNeeded;
-        let task = if answer.next_state == ActionState::Acknowledged
+        let mut task = if answer.next_state == ActionState::Acknowledged
             || marked.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER
         {
             None
         } else {
             self.task_update(marked, now, ambiguous)?
         };
+        // A known outcome removes the last ambiguity for an administrator's cancellation.
+        let mut cancelled = false;
+        if let Some(update) = task.as_mut() {
+            if !ambiguous
+                && update.next.cancel_requested_at.is_some()
+                && self.read(|tx| tx.is_task_contained_or_quarantined(&marked.task_id))?
+            {
+                update.next.state = task_transition(
+                    update.next.state,
+                    &TaskEvent::CancelRequested {
+                        has_ambiguous_action: false,
+                    },
+                )
+                .map_err(from_reason)?;
+                update.next.terminal_at = Some(now);
+                cancelled = true;
+            }
+        }
         let mut receipt = ActionReceipt {
             lineage: self.read(|tx| tx.receipt_lineage(marked))?,
             schema_version: marked.schema_version,
@@ -1373,8 +1397,7 @@ impl Runtime {
                         input.max_records_per_epoch,
                         now,
                     )?;
-                    tx.record_receipt(&request)?;
-                    self.log_outcome(tx, &receipt, now)
+                    self.commit_signed_outcome(tx, &request).map(drop)
                 });
                 if let Err(e) = result {
                     if e.reason_code == ReasonCode::TargetConflict {
@@ -1386,6 +1409,9 @@ impl Runtime {
             _ => {
                 self.record_signed_outcome(&request).map_err(from_store)?;
             }
+        }
+        if cancelled {
+            self.signal_run(&marked.task_id);
         }
         Ok(receipt)
     }

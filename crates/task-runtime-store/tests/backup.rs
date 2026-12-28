@@ -49,7 +49,10 @@ fn a_copy_opens_and_holds_the_same_rows_and_the_same_evidence_head() {
     store.backup_into(&copy).unwrap();
 
     let opened = open_at(&copy);
-    assert_eq!(opened.database_epoch(), store.database_epoch());
+    assert_eq!(
+        opened.database_epoch().unwrap(),
+        store.database_epoch().unwrap()
+    );
     assert_eq!(
         opened.evidence_walk(0).unwrap(),
         store.evidence_walk(0).unwrap()
@@ -207,7 +210,10 @@ fn a_destination_with_query_characters_produces_exactly_that_file() {
             0o600
         );
         let copy = open_at(&target);
-        assert_eq!(copy.database_epoch(), store.database_epoch());
+        assert_eq!(
+            copy.database_epoch().unwrap(),
+            store.database_epoch().unwrap()
+        );
     }
     assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| !entry
         .unwrap()
@@ -254,7 +260,7 @@ fn the_identity_of_a_file_is_its_epoch_its_schema_and_its_evidence_head() {
 
     let identity = task_runtime_store::database_identity(&copy).unwrap();
 
-    assert_eq!(&identity.database_epoch, store.database_epoch());
+    assert_eq!(identity.database_epoch, store.database_epoch().unwrap());
     assert_eq!(identity.schema, latest_schema());
     assert_eq!(identity.evidence_head, store.evidence_head().unwrap());
 }

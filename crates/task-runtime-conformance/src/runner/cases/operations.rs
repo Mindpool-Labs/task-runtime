@@ -398,31 +398,39 @@ pub async fn conf_017(ctx: Arc<Ctx>) -> Outcome {
         .map_err(|e| format!("{e:?}"))?
         .ok_or("the task is stored")?;
     same(task.state, TaskState::PausedDependency, "the restored task")?;
-    ensure(
-        runtime
-            .dispatch(&task_id(1), &attempt.action_id)
-            .await
-            .is_err(),
-        "the old attempt does not dispatch after the restore",
+    refused(
+        runtime.dispatch(&task_id(1), &attempt.action_id).await,
+        ReasonCode::QuarantinedRestore,
+        "the old attempt after restore",
     )?;
     same(h.target.sent(), 1, "sends after the refused dispatch")?;
     runtime
         .clear_restore_quarantine(&principal(RECONCILER), &task_id(1))
         .await
         .map_err(|e| format!("the quarantine clears: {e:?}"))?;
-    let started = runtime
-        .resume_task(&principal(ISSUER), &task_id(1))
-        .await
-        .map_err(|e| format!("the task resumes: {e:?}"))?;
-    same(
-        started.task.run_epoch,
-        task.run_epoch + 1,
-        "the run epoch after the resume",
+    let issuer = principal(ISSUER);
+    refused(
+        runtime.resume_task(&issuer, &task_id(1)).await.map(drop),
+        ReasonCode::QuarantinedRestore,
+        "resume after clearing the quarantine",
     )?;
+    runtime
+        .create_task(&issuer, ctx.fixtures.create_request(2))
+        .await
+        .map_err(|e| format!("create a fresh task: {e:?}"))?;
+    runtime
+        .issue_grant(&issuer, &task_id(2), grant_request(2, 2))
+        .await
+        .map_err(|e| format!("grant for fresh task: {e:?}"))?;
+    let started = runtime
+        .start_task(&issuer, &task_id(2))
+        .await
+        .map_err(|e| format!("start fresh task: {e:?}"))?;
+    same(started.task.state, TaskState::Running, "the new task")?;
     let _lane = h.lanes.take_lane();
     let _run = started.run;
-    same(h.target.sent(), 1, "sends after the resume")?;
-    Ok("the restore quarantined the task, expired its approval, reconciled the effect without a second send, and a resume opened a new epoch".to_owned())
+    same(h.target.sent(), 1, "sends after starting fresh work")?;
+    Ok("Restore expired the approval and reconciled the effect without a second send. The old task remained fenced and a fresh task started.".to_owned())
 }
 
 /// CONF-020: no secret and no payload appears in the evidence, the state files, the refusals, or

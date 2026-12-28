@@ -1,7 +1,7 @@
 //! Independent signed dispatch confirmations. The sink directory must survive SQLite restores.
 use crate::{
     error::from_reason,
-    wire::{self, Entry},
+    wire::{self, LedgerEntry},
 };
 use neuronedge_os_crypto_fips::{FipsCsprng, FipsEd25519Signer, FipsEd25519Verifier, FipsHasher};
 use neuronedge_os_crypto_traits::{Csprng, Ed25519Signer, Ed25519Verifier, SecretBytes};
@@ -87,7 +87,7 @@ pub(crate) fn denied() -> RuntimeError {
 /// Inputs for one newly committed dispatch. The sink checks the entire prefix.
 pub struct Confirmation<'a> {
     /// Complete signed log through the marker.
-    pub entries: &'a [ReceiptEntry],
+    pub entries: &'a [LedgerReceiptEntry],
     /// Independent writer trust anchor.
     pub writer: TrustedKey<'a>,
     /// Previously observed sink head.
@@ -96,6 +96,27 @@ pub struct Confirmation<'a> {
     pub approval_id: Option<&'a str>,
     /// Original attempt identifier.
     pub attempt_id: &'a str,
+    /// Independent live indexes and hardware watermarks.
+    pub live: &'a [LiveAuthorization],
+    /// Hardware watermarks in the marker transaction.
+    pub counts: &'a BTreeMap<String, u32>,
+    /// Fresh, single-use request challenge.
+    pub challenge: [u8; 32],
+    /// Trusted time at request creation.
+    pub now: TimestampMs,
+    /// Authenticated transition from the preceding database epoch.
+    pub epoch_link: Option<EpochLink>,
+    /// Closing state from a separately verified preceding epoch.
+    pub carry_over: Option<&'a LiveStateIndex>,
+}
+/// Inputs for one committed defense event.
+pub struct DefenseEventConfirmation<'a> {
+    /// Complete signed log through the defense event.
+    pub entries: &'a [LedgerReceiptEntry],
+    /// Independent writer trust anchor.
+    pub writer: TrustedKey<'a>,
+    /// Previously observed sink head.
+    pub expected_previous_head: Option<Sha256Digest>,
     /// Independent live indexes and hardware watermarks.
     pub live: &'a [LiveAuthorization],
     /// Hardware watermarks in the marker transaction.
@@ -144,6 +165,13 @@ pub trait ExternalCheckpointSink: Send + Sync + std::fmt::Debug {
         FipsCsprng.fill_bytes(&mut b).map_err(|_| unavailable())?;
         Ok(b)
     }
+    /// Confirm a defense event only when supported by this authority.
+    async fn confirm_defense_event(
+        &self,
+        _request: DefenseEventConfirmation<'_>,
+    ) -> Result<ExternalCheckpoint, RuntimeError> {
+        Err(denied())
+    }
     /// Persist the confirmation before returning the signed response.
     async fn confirm_pre_dispatch(
         &self,
@@ -157,7 +185,7 @@ struct State {
     last_confirmed: ExternalCheckpoint,
     confirmed_attempt_ids: BTreeSet<String>,
     confirmed_approval_ids: BTreeSet<String>,
-    receipt_log: Vec<Entry>,
+    receipt_log: Vec<LedgerEntry>,
     max_hw_sign_counts: BTreeMap<String, u32>,
     live: Vec<LiveAuthorization>,
     writer_key: [u8; 32],
@@ -332,15 +360,15 @@ impl FileExternalCheckpointSink {
                     public_key: &pk,
                 },
                 TrustedKey {
-                    id: &last.0.signer_key_id,
+                    id: last.0.signer_key_id(),
                     public_key: &state.writer_key,
                 },
                 &FipsHasher,
                 &FipsEd25519Verifier,
             )
             .map_err(|_| denied())?;
-        if last.0.entry_hash != state.last_confirmed.head_hash
-            || last.0.seq != state.last_confirmed.confirmed_seq
+        if last.0.entry_hash() != state.last_confirmed.head_hash
+            || last.0.seq() != state.last_confirmed.confirmed_seq
         {
             return Err(denied());
         }
@@ -396,7 +424,7 @@ impl FileExternalCheckpointSink {
             return Err(denied());
         }
         Ok((
-            s.receipt_log.into_iter().map(|e| e.0).collect(),
+            crate::ledger::legacy(s.receipt_log.into_iter().map(|e| e.0))?,
             s.last_confirmed,
         ))
     }
@@ -462,6 +490,61 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
         &self,
         r: Confirmation<'_>,
     ) -> Result<ExternalCheckpoint, RuntimeError> {
+        let action = match r.entries.last() {
+            Some(LedgerReceiptEntry::V1(e)) if e.kind == ReceiptKind::DispatchStarted => {
+                &e.action_id
+            }
+            Some(LedgerReceiptEntry::V2(ReceiptEntryV2 {
+                kind: ReceiptKindV2::DispatchStarted,
+                subject: ReceiptSubject::Action { action_id },
+                ..
+            })) => action_id,
+            _ => return Err(denied()),
+        };
+        if &crate::ledger::attempt_action(r.attempt_id).map_err(|_| denied())? != action
+            || r.approval_id
+                .is_some_and(|id| neuronedge_os_types::ApprovalId::parse(id).is_err())
+        {
+            return Err(denied());
+        }
+        self.confirm(
+            DefenseEventConfirmation {
+                entries: r.entries,
+                writer: r.writer,
+                expected_previous_head: r.expected_previous_head,
+                live: r.live,
+                counts: r.counts,
+                challenge: r.challenge,
+                now: r.now,
+                epoch_link: r.epoch_link,
+                carry_over: r.carry_over,
+            },
+            Some((r.attempt_id, r.approval_id)),
+        )
+        .await
+    }
+    async fn confirm_defense_event(
+        &self,
+        r: DefenseEventConfirmation<'_>,
+    ) -> Result<ExternalCheckpoint, RuntimeError> {
+        if !matches!(
+            r.entries.last(),
+            Some(LedgerReceiptEntry::V2(ReceiptEntryV2 {
+                kind: ReceiptKindV2::DefenseEvent { .. },
+                ..
+            }))
+        ) {
+            return Err(denied());
+        }
+        self.confirm(r, None).await
+    }
+}
+impl FileExternalCheckpointSink {
+    async fn confirm(
+        &self,
+        r: DefenseEventConfirmation<'_>,
+        dispatch: Option<(&str, Option<&str>)>,
+    ) -> Result<ExternalCheckpoint, RuntimeError> {
         let mut head = self.head.lock().await;
         // A second process opening this directory must not race the read/rename pair.
         let lock = File::from(
@@ -481,24 +564,17 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
             return Err(denied());
         }
         let last = r.entries.last().ok_or_else(denied)?;
-        if last.kind != ReceiptKind::DispatchStarted || r.challenge == [0; 32] {
-            return Err(denied());
-        }
-        if last.signer_key_id != r.writer.id
-            || r.approval_id
-                .is_some_and(|id| neuronedge_os_types::ApprovalId::parse(id).is_err())
-        {
+        if r.challenge == [0; 32] || last.signer_key_id() != r.writer.id {
             return Err(denied());
         }
         let prior = &old.last_confirmed;
-        if prior.ledger_id != last.ledger_id
+        if &prior.ledger_id != last.ledger_id()
             || prior.sink_challenge == r.challenge
             || (prior.confirmed_seq != 0 && old.writer_key != *r.writer.public_key)
             || old
                 .max_hw_sign_counts
                 .iter()
                 .any(|(k, v)| r.counts.get(k) < Some(v))
-            || crate::ledger::attempt_action(r.attempt_id).map_err(|_| denied())? != last.action_id
         {
             return Err(denied());
         }
@@ -507,14 +583,14 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
                 return Err(denied());
             }
             None
-        } else if prior.database_epoch == last.database_epoch {
-            if last.seq <= prior.confirmed_seq
+        } else if &prior.database_epoch == last.database_epoch() {
+            if last.seq() <= prior.confirmed_seq
                 || prior.epoch_link != r.epoch_link
                 || r.entries
                     .get(prior.confirmed_seq as usize - 1)
-                    .map(|e| e.entry_hash)
+                    .map(LedgerReceiptEntry::entry_hash)
                     != Some(prior.head_hash)
-                || state_roots(
+                || state_roots_ledger(
                     &r.entries[..prior.confirmed_seq as usize],
                     r.carry_over,
                     &FipsHasher,
@@ -541,24 +617,26 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
         };
         let mut actions = old.confirmed_attempt_ids;
         let mut approvals = old.confirmed_approval_ids;
-        if !actions.insert(r.attempt_id.into())
-            || r.approval_id.is_some_and(|id| !approvals.insert(id.into()))
-        {
-            return Err(denied());
+        if let Some((attempt, approval)) = dispatch {
+            if !actions.insert(attempt.into())
+                || approval.is_some_and(|id| !approvals.insert(id.into()))
+            {
+                return Err(denied());
+            }
         }
         let live = crate::ledger::index(r.live).map_err(|_| denied())?;
         if live_state_roots(&live.approvals, &live.grants, &live.holds, &FipsHasher)
-            != state_roots(r.entries, r.carry_over, &FipsHasher)
+            != state_roots_ledger(r.entries, r.carry_over, &FipsHasher)
         {
             return Err(denied());
         }
         let (consumed_approvals_digest, active_reservations_digest) =
-            state_roots(r.entries, r.carry_over, &FipsHasher);
+            state_roots_ledger(r.entries, r.carry_over, &FipsHasher);
         let cp = ExternalCheckpoint {
-            ledger_id: last.ledger_id.clone(),
-            database_epoch: last.database_epoch.clone(),
-            confirmed_seq: last.seq,
-            head_hash: last.entry_hash,
+            ledger_id: last.ledger_id().clone(),
+            database_epoch: last.database_epoch().clone(),
+            confirmed_seq: last.seq(),
+            head_hash: last.entry_hash(),
             previous_confirmed: previous,
             consumed_approvals_digest,
             active_reservations_digest,
@@ -578,11 +656,11 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
                 public_key: &pk,
             },
         };
-        if verify_receipt_chain(
+        if verify_receipt_chain_ledger(
             r.entries,
             Some(&cp),
-            &last.ledger_id,
-            &last.database_epoch,
+            last.ledger_id(),
+            last.database_epoch(),
             previous.as_ref(),
             r.epoch_link.as_ref(),
             r.carry_over,
@@ -599,7 +677,7 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
             last_confirmed: cp.clone(),
             confirmed_attempt_ids: actions,
             confirmed_approval_ids: approvals,
-            receipt_log: r.entries.iter().cloned().map(Entry).collect(),
+            receipt_log: r.entries.iter().cloned().map(LedgerEntry).collect(),
             writer_key: *r.writer.public_key,
             live: r.live.to_vec(),
             max_hw_sign_counts: r.counts.clone(),

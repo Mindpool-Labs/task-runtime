@@ -114,6 +114,7 @@ fn setup_with_hook(
     }
     let mut h = Harness::build(setup);
     let roles = fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+    let roles = roles.replace("local:operator-5", "local:operator-1");
     h.write_role_map(&format!("{roles}\n[[entries]]\nuid = {SECOND}\nroles = [\"issuer\"]\nperson_subject = \"local:issuer\"\norg_ids = [\"{ORG}\"]\n"));
     let (ledger, epoch) = h.runtime.hardware_identity().unwrap();
     let sink = FileExternalCheckpointSink::provision_new(
@@ -405,8 +406,10 @@ async fn changed_destination_payload_or_policy_prevents_send() {
 }
 #[test]
 fn sink_rejects_symlinks_state_paths_oversize_and_invalid_files() {
+    use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let state = root.join("state");
     fs::create_dir(&state).unwrap();
     assert!(open(&state.join("cp"), &state).is_err());
@@ -609,6 +612,7 @@ async fn supported_restore_quarantines_replay_and_allows_fresh_work() {
     let new = rt.hardware_identity().unwrap();
     assert_eq!(new.0, old.0);
     assert_ne!(new.1, old.1);
+    assert_eq!(reader.database_epoch().unwrap().as_str(), new.1);
     assert_eq!(
         reader.read(|tx| tx.get_hw_sign_count("approve")).unwrap(),
         1
@@ -619,7 +623,23 @@ async fn supported_restore_quarantines_replay_and_allows_fresh_work() {
         .iter()
         .any(|v| v.reservation.is_some()));
     assert!(rt.dispatch(&a.task_id, &a.action_id).await.is_err());
+    let snapshot = rt
+        .export_neuronedge_os_ledger_with_head(&"12".repeat(32))
+        .await
+        .unwrap();
+    assert!(snapshot.checkpoint.is_none());
+    assert_eq!(snapshot.export_head.confirmed_seq, 0);
+    assert_eq!(snapshot.epoch_link.unwrap().previous_epoch.as_str(), old.1);
     issue(&h, &rt, N + 1, 2, None).await;
+    let pending = rt
+        .export_neuronedge_os_ledger_with_head(&"34".repeat(32))
+        .await
+        .unwrap();
+    assert!(!pending.entries.is_empty());
+    assert!(pending.checkpoint.is_none());
+    assert_eq!(pending.export_head.confirmed_seq, 0);
+    assert_eq!(pending.export_head.epoch_link, pending.epoch_link);
+    assert_eq!(pending.epoch_link.unwrap().previous_epoch.as_str(), old.1);
     let (_run2, _lane2, b) = propose(&rt, &lanes, N + 1).await;
     approve(&rt, &key, &b, 2).await;
     assert_eq!(
@@ -710,7 +730,7 @@ async fn strict_org_votes_require_current_hardware() {
             &h.dir.path().join("store.db"),
             OpenOptions {
                 busy_timeout_ms: 2000,
-                new_epoch: h.admin.database_epoch().clone(),
+                new_epoch: h.admin.database_epoch().unwrap(),
             },
         )
         .unwrap()
@@ -786,6 +806,7 @@ async fn strict_org_votes_require_current_hardware() {
 #[derive(Debug)]
 struct PausingSink {
     inner: Arc<dyn ExternalCheckpointSink>,
+    lose_defense_reply: bool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     calls: std::sync::atomic::AtomicUsize,
@@ -796,6 +817,18 @@ impl ExternalCheckpointSink for PausingSink {
         &self,
     ) -> Result<Option<ExternalCheckpoint>, task_runtime_core::error::RuntimeError> {
         self.inner.latest_confirmed().await
+    }
+    async fn confirm_defense_event(
+        &self,
+        r: task_runtime_runtime::checkpoint::DefenseEventConfirmation<'_>,
+    ) -> Result<ExternalCheckpoint, task_runtime_core::error::RuntimeError> {
+        let cp = self.inner.confirm_defense_event(r).await?;
+        if self.lose_defense_reply {
+            self.entered.notify_one();
+            std::future::pending().await
+        } else {
+            Ok(cp)
+        }
     }
     async fn confirm_pre_dispatch(
         &self,
@@ -817,6 +850,7 @@ async fn settlement_waits_for_concurrent_confirmation() {
     };
     let gate = Arc::new(PausingSink {
         inner: cfg.checkpoint_sink.clone(),
+        lose_defense_reply: false,
         entered: Default::default(),
         release: Default::default(),
         calls: Default::default(),
@@ -859,7 +893,19 @@ async fn settlement_waits_for_concurrent_confirmation() {
     assert!(tokio::time::timeout(Duration::from_millis(50), &mut first)
         .await
         .is_err());
+    let before = h.admin.read(|tx| tx.neuron_receipts()).unwrap();
+    let mut event = std::pin::pin!(defense(
+        rt,
+        neuronedge_os_types::DefenseEventKind::CanaryTripped
+    ));
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut event)
+        .await
+        .is_err());
+    assert_eq!(h.admin.read(|tx| tx.neuron_receipts()).unwrap(), before);
     gate.release.notify_one();
+    let (entry, proof) = event.await.unwrap();
+    assert_eq!(proof.unwrap().event_seq(), entry.seq);
+
     for task in [first, second] {
         assert_eq!(
             task.await.unwrap().unwrap().outcome_state,
@@ -1053,4 +1099,392 @@ async fn checkpoint_compacts_and_refuses_exhaustion_before_intent() {
     assert_eq!(f.h.attempt(&a.action_id), a);
     assert!(f.reservation(&a).is_none());
     assert_eq!(f.h.target.sent(), 0);
+}
+
+async fn defense(
+    rt: &Runtime,
+    kind: neuronedge_os_types::DefenseEventKind,
+) -> Result<
+    (ReceiptEntryV2, Option<DefenseEventReceiptConfirmation>),
+    task_runtime_core::error::RuntimeError,
+> {
+    use neuronedge_os_types::{DefenseSeverity, Sha256Digest, TaskId, TenantId};
+    let tenant = TenantId::parse(ORG).unwrap();
+    let task_id = TaskId::parse(task_id(N).as_str()).unwrap();
+    let peer = principal(1005);
+    let boot = rt.boot_session_epoch();
+    let session = rt.open_session(&peer, &tenant, &task_id, boot).await?;
+    rt.close_session_cleanly(&peer, &tenant, &session.session_id, boot)
+        .await?;
+    rt.record_and_confirm_defense_event(
+        ReceiptSubject::Session {
+            session_id: session.session_id,
+            task_id,
+        },
+        kind,
+        DefenseSeverity::High,
+        Some("T1001".into()),
+        Sha256Digest::from_bytes([8; 32]),
+        Sha256Digest::from_bytes([9; 32]),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn mixed_receipts_survive_reopen_and_export_pins_the_unconfirmed_tail() {
+    use neuronedge_os_types::DefenseEventKind::*;
+    let (f, a) = ready(false, None).await;
+    let rt = &f.h.runtime;
+    let before = f.h.admin.read(|tx| tx.neuron_receipts()).unwrap();
+    assert!(!before.is_empty());
+    let (event, proof) = defense(rt, SessionContained).await.unwrap();
+    let proof = proof.unwrap();
+    assert_eq!(event.schema_version, 2);
+    assert_eq!(proof.entry_hash(), &event.entry_hash);
+    assert_eq!(proof.subject(), &event.subject);
+    assert_eq!(proof.kind(), SessionContained);
+    assert_eq!(proof.confirmed_seq(), event.seq);
+    let path = f.h.dir.path().join("checkpoint");
+    let reopened = open(&path, &f.h.state_dir).unwrap();
+    assert_eq!(
+        reopened
+            .latest_confirmed()
+            .await
+            .unwrap()
+            .unwrap()
+            .head_hash,
+        event.entry_hash
+    );
+    assert_eq!(
+        f.dispatch(&a).await.unwrap().outcome_state,
+        OutcomeState::Succeeded
+    );
+    assert!(defense(rt, DefensePolicyChanged).await.unwrap().1.is_some());
+    for kind in [TaintEscalated, FrictionFreeze] {
+        assert!(defense(rt, kind).await.unwrap().1.is_none());
+    }
+    let after = f.h.admin.read(|tx| tx.neuron_receipts()).unwrap();
+    assert_eq!(&after[..before.len()], before);
+    let nonce = "ab".repeat(32);
+    for bad in ["ab".repeat(31), "AB".repeat(32), "gg".repeat(32)] {
+        assert!(rt
+            .export_neuronedge_os_ledger_with_head(&bad)
+            .await
+            .is_err());
+    }
+    let snapshot = rt
+        .export_neuronedge_os_ledger_with_head(&nonce)
+        .await
+        .unwrap();
+    let head = &snapshot.export_head;
+    let cp = snapshot.checkpoint.as_ref().unwrap();
+    assert_eq!(head.last_seq, cp.confirmed_seq + 2);
+    assert_eq!(head.total_entries, after.len() as u64);
+    assert!(matches!(
+        snapshot.entries.first(),
+        Some(LedgerReceiptEntry::V1(_))
+    ));
+    assert!(snapshot.entries[before.len()..]
+        .iter()
+        .all(|e| matches!(e, LedgerReceiptEntry::V2(_))));
+    let encoded = serde_json::to_vec(&SignedExportHead(head.clone())).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<SignedExportHead>(&encoded)
+            .unwrap()
+            .0,
+        *head
+    );
+    let verify = |entries: &[LedgerReceiptEntry], challenge: &str| {
+        verify_receipt_export(
+            head,
+            entries,
+            Some(cp),
+            Some(challenge),
+            &event.ledger_id,
+            &event.database_epoch,
+            cp.previous_confirmed.as_ref(),
+            None,
+            None,
+            TrustKeys {
+                writer: TrustedKey {
+                    id: "writer",
+                    public_key: &public(30),
+                },
+                checkpoint: TrustedKey {
+                    id: "checkpoint",
+                    public_key: &public(31),
+                },
+            },
+            &FipsHasher,
+            &FipsEd25519Verifier,
+        )
+    };
+    assert!(verify(&snapshot.entries, &nonce).unwrap().nonce_verified);
+    assert!(verify(&snapshot.entries[..snapshot.entries.len() - 1], &nonce).is_err());
+    assert!(verify(&snapshot.entries, &"cd".repeat(32)).is_err());
+    assert!(rt.export_neuronedge_os_receipts().await.is_err());
+    assert_eq!(f.h.target.sent(), 1);
+}
+#[tokio::test]
+async fn defense_event_survives_unavailable_checkpoint_without_a_confirmation() {
+    let (h, _, _, _) = setup(false, None);
+    h.runtime
+        .create_task(&principal(ISSUER), create_request(N))
+        .await
+        .unwrap();
+    std::fs::rename(
+        h.dir.path().join("checkpoint"),
+        h.dir.path().join("offline"),
+    )
+    .unwrap();
+    assert_eq!(
+        defense(
+            &h.runtime,
+            neuronedge_os_types::DefenseEventKind::CanaryTripped
+        )
+        .await
+        .unwrap_err()
+        .reason_code,
+        ReasonCode::DependencyUnavailable
+    );
+    let rows = h.admin.read(|tx| tx.neuron_receipts()).unwrap();
+    assert_eq!(rows.len(), 1);
+    fs::rename(
+        h.dir.path().join("offline"),
+        h.dir.path().join("checkpoint"),
+    )
+    .unwrap();
+    assert_eq!(
+        h.runtime
+            .confirm_existing_defense_event(1)
+            .await
+            .unwrap()
+            .confirmed_seq,
+        1
+    );
+    assert_eq!(h.admin.read(|tx| tx.neuron_receipts()).unwrap(), rows);
+}
+
+#[tokio::test]
+async fn export_refuses_a_different_signed_head_from_the_restore_epoch() {
+    use neuronedge_os_types::DefenseEventKind::CanaryTripped;
+    let (h, _, _, _) = setup(false, None);
+    let admin = principal(RUNTIME_ADMIN);
+    let backup = h.dir.path().join("backup");
+    h.runtime.backup(&admin, &backup).await.unwrap();
+    h.runtime
+        .create_task(&principal(ISSUER), create_request(N))
+        .await
+        .unwrap();
+    defense(&h.runtime, CanaryTripped).await.unwrap();
+    let dir = h.dir.path().join("restored");
+    restore::restore_state(&backup, &dir).unwrap();
+    let (rt, _) = h.runtime_over(&dir);
+    rt.begin_restore(&admin).await.unwrap();
+    let nonce = "13".repeat(32);
+    rt.export_neuronedge_os_ledger_with_head(&nonce)
+        .await
+        .unwrap();
+    // The original writer advances its signed head after restore took its snapshot.
+    defense(&h.runtime, CanaryTripped).await.unwrap();
+    assert_eq!(
+        rt.export_neuronedge_os_ledger_with_head(&nonce)
+            .await
+            .err()
+            .unwrap()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+}
+
+#[tokio::test]
+async fn file_sink_rejects_invalid_defense_confirmations_without_advancing() {
+    use neuronedge_os_types::{DefenseEventKind::*, Sha256Digest};
+    use task_runtime_runtime::checkpoint::DefenseEventConfirmation;
+    let (f, _) = ready(false, None).await;
+    let rt = &f.h.runtime;
+    let (ordinary, _) = rt.export_neuronedge_os_ledger().await.unwrap();
+    defense(rt, CanaryTripped).await.unwrap();
+    let (event, _) = defense(rt, TaintEscalated).await.unwrap();
+    let (entries, cp) = rt.export_neuronedge_os_ledger().await.unwrap();
+    let cp = cp.unwrap();
+    let sink = open(&f.h.dir.path().join("checkpoint"), &f.h.state_dir).unwrap();
+    let (live, counts) =
+        f.h.admin
+            .read(|tx| Ok((tx.live_authorizations()?, tx.hardware_counts()?)))
+            .unwrap();
+    let mut lower = counts.clone();
+    let count = lower.get_mut("issue").unwrap();
+    *count = count.checked_sub(1).unwrap();
+    let writer = public(30);
+    let wrong = public(32);
+    let challenge = sink.challenge().unwrap();
+    let valid = || DefenseEventConfirmation {
+        entries: &entries,
+        writer: TrustedKey {
+            id: "writer",
+            public_key: &writer,
+        },
+        expected_previous_head: Some(cp.head_hash),
+        live: &live,
+        counts: &counts,
+        challenge,
+        now: event.timestamp_ms,
+        epoch_link: None,
+        carry_over: None,
+    };
+    for request in [
+        DefenseEventConfirmation {
+            challenge: [0; 32],
+            ..valid()
+        },
+        DefenseEventConfirmation {
+            challenge: cp.sink_challenge,
+            ..valid()
+        },
+        DefenseEventConfirmation {
+            entries: &ordinary,
+            ..valid()
+        },
+        DefenseEventConfirmation {
+            expected_previous_head: Some(Sha256Digest::from_bytes([0; 32])),
+            ..valid()
+        },
+        DefenseEventConfirmation {
+            counts: &lower,
+            ..valid()
+        },
+        DefenseEventConfirmation {
+            writer: TrustedKey {
+                id: "writer",
+                public_key: &wrong,
+            },
+            ..valid()
+        },
+    ] {
+        assert_eq!(
+            sink.confirm_defense_event(request)
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert_eq!(sink.latest_confirmed().await.unwrap().as_ref(), Some(&cp));
+    }
+    let lock = fs::File::open(f.h.dir.path()).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(
+        sink.confirm_defense_event(valid())
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::DependencyUnavailable
+    );
+    drop(lock);
+    assert_eq!(
+        sink.confirm_defense_event(valid()).await.unwrap().head_hash,
+        event.entry_hash
+    );
+}
+
+#[tokio::test]
+async fn defense_refuses_unknown_subjects_before_append() {
+    use neuronedge_os_types::{
+        ActionId, DefenseEventKind, DefenseSeverity, SessionId, Sha256Digest, TaskId,
+    };
+    let (h, _, _, _) = setup(false, None);
+    let rt = &h.runtime;
+    rt.create_task(&principal(ISSUER), create_request(N))
+        .await
+        .unwrap();
+    let task = TaskId::parse(task_id(N).as_str()).unwrap();
+    let tenant = neuronedge_os_types::TenantId::parse(ORG).unwrap();
+    let session = rt
+        .open_session(&principal(1005), &tenant, &task, rt.boot_session_epoch())
+        .await
+        .unwrap();
+    for subject in [
+        ReceiptSubject::Session {
+            session_id: SessionId::parse("sess_00000000000000000000000000000011").unwrap(),
+            task_id: task,
+        },
+        ReceiptSubject::Session {
+            session_id: session.session_id,
+            task_id: TaskId::parse(task_id(N + 1).as_str()).unwrap(),
+        },
+        ReceiptSubject::Action {
+            action_id: ActionId::parse("act_00000000000000000000000000000011").unwrap(),
+        },
+    ] {
+        assert_eq!(
+            rt.record_and_confirm_defense_event(
+                subject,
+                DefenseEventKind::CanaryTripped,
+                DefenseSeverity::High,
+                None,
+                Sha256Digest::from_bytes([1; 32]),
+                Sha256Digest::from_bytes([2; 32])
+            )
+            .await
+            .unwrap_err()
+            .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+    }
+    assert!(h.admin.read(|tx| tx.neuron_receipts()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retry_recovers_a_durable_checkpoint_after_a_lost_reply() {
+    let (mut h, _, _, _) = setup(false, None);
+    let AuthorityHardening::NeuronEdgeOsStrict(cfg) = &mut h.config.authority_hardening else {
+        unreachable!()
+    };
+    let gate = Arc::new(PausingSink {
+        inner: cfg.checkpoint_sink.clone(),
+        lose_defense_reply: true,
+        entered: Default::default(),
+        release: Default::default(),
+        calls: Default::default(),
+    });
+    cfg.checkpoint_sink = gate.clone();
+    h.runtime = h.restart();
+    h.runtime
+        .create_task(&principal(ISSUER), create_request(N))
+        .await
+        .unwrap();
+    tokio::select! {
+        _=gate.entered.notified()=>{},
+        r=defense(&h.runtime,neuronedge_os_types::DefenseEventKind::CanaryTripped)=>panic!("unexpected response {r:?}"),
+    }
+    let stored = gate.latest_confirmed().await.unwrap().unwrap();
+    assert_eq!(stored.confirmed_seq, 1);
+    let rows = h.admin.read(|tx| tx.neuron_receipts()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        h.runtime.confirm_existing_defense_event(1).await.unwrap(),
+        stored
+    );
+    assert_eq!(gate.latest_confirmed().await.unwrap().unwrap(), stored);
+    assert_eq!(h.admin.read(|tx| tx.neuron_receipts()).unwrap(), rows);
+}
+
+#[tokio::test]
+async fn failed_clock_refuses_a_signed_export() {
+    let (h, _, _, _) = setup(false, None);
+    let nonce = "ab".repeat(32);
+    h.runtime
+        .export_neuronedge_os_ledger_with_head(&nonce)
+        .await
+        .unwrap();
+    h.clock.set(at(NOW), 1, 2);
+    assert_eq!(
+        h.runtime
+            .export_neuronedge_os_ledger_with_head(&nonce)
+            .await
+            .err()
+            .unwrap()
+            .reason_code,
+        ReasonCode::TrustedTimeUncertain
+    );
 }

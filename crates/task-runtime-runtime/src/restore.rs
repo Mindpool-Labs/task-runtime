@@ -278,15 +278,6 @@ impl Runtime {
     /// other two.
     fn check_marker_database(&self, manifest: &BackupManifest) -> Result<Option<Id>, RuntimeError> {
         let same_epoch = self.read(|tx| tx.neuron_epoch())? == manifest.database_epoch.as_str();
-        if !same_epoch
-            && (self.strict().is_none()
-                || self.read(|tx| tx.restore_source())?.as_deref()
-                    != Some(manifest.database_epoch.as_str()))
-        {
-            return Err(ambiguous(
-                "the database does not have the epoch of the restore marker",
-            ));
-        }
         let rows = self.inner.store.evidence_walk(0).map_err(from_store)?;
         evidence_verify(&rows).map_err(|_| ambiguous("the evidence chain does not verify"))?;
         let after = match &manifest.evidence_head {
@@ -315,14 +306,23 @@ impl Runtime {
                 "the database holds changes made after the head of the restore marker",
             ));
         }
-        let Some(finished) = after.iter().position(|row| is(row, "restore.finished")) else {
-            return Ok(None);
-        };
-        if finished + 1 != after.len() {
+        let finished = after.iter().position(|row| is(row, "restore.finished"));
+        if finished.is_some_and(|pos| pos + 1 != after.len()) {
             return Err(ambiguous(
                 "the database holds a restore that finished after the head of the restore marker",
             ));
         }
+        if !same_epoch
+            && self.read(|tx| tx.restore_source())?.as_deref()
+                != Some(manifest.database_epoch.as_str())
+        {
+            return Err(ambiguous(
+                "the database does not have the epoch of the restore marker",
+            ));
+        }
+        let Some(finished) = finished else {
+            return Ok(None);
+        };
         let Some(KeyPart::Text(epoch)) = after[finished].entry.object.key.first() else {
             return Err(ambiguous("the restore entry names no epoch"));
         };
@@ -476,6 +476,8 @@ impl Runtime {
                     &s.live,
                     &s.counts,
                 )?;
+            } else {
+                tx.rotate_database_epoch(mint("db")?.as_str(), manifest.database_epoch.as_str())?;
             }
             Ok((quarantined, expired))
         })?;

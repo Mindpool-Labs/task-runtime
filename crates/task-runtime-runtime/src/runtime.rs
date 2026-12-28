@@ -83,6 +83,7 @@ type RunLocks = BTreeMap<(Id, u8), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// The shared state of one runtime.
 pub(crate) struct Inner {
+    pub(crate) boot_session_epoch: neuronedge_os_types::BootSessionEpoch,
     pub(crate) motion: crate::motion::MotionEnvelopeController,
     pub(crate) confirmation: tokio::sync::Mutex<()>,
     pub(crate) gateway: crate::mcp::Gateway,
@@ -173,7 +174,19 @@ impl Runtime {
         config: RuntimeConfig,
         lock: StateDirLock,
     ) -> Result<Self, RuntimeError> {
-        use neuronedge_os_crypto_fips::{startup_self_test, FipsPolicy};
+        Self::new_with_boot_session_epoch(store, adapters, config, lock, None)
+    }
+
+    /// Trusted hosts can supply a unique epoch for this boot or request a fresh random epoch.
+    pub fn new_with_boot_session_epoch(
+        store: Store,
+        adapters: Adapters,
+        config: RuntimeConfig,
+        lock: StateDirLock,
+        boot: Option<neuronedge_os_types::BootSessionEpoch>,
+    ) -> Result<Self, RuntimeError> {
+        use neuronedge_os_crypto_fips::{startup_self_test, FipsCsprng, FipsPolicy};
+        use neuronedge_os_crypto_traits::Csprng;
         startup_self_test(if cfg!(feature = "fips") {
             FipsPolicy::Required
         } else {
@@ -245,6 +258,20 @@ impl Runtime {
             adapters.observations.capabilities(),
             Capability::AdmissionEvidence,
         )?;
+        let boot_session_epoch = match boot {
+            Some(epoch) => epoch,
+            None => {
+                let mut bytes = [0; 16];
+                FipsCsprng
+                    .fill_bytes(&mut bytes)
+                    .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?;
+                neuronedge_os_types::BootSessionEpoch::parse(&format!(
+                    "boot_{}",
+                    hex::encode(bytes)
+                ))
+                .map_err(|_| from_reason(ReasonCode::AuthorityDenied))?
+            }
+        };
         let recovering = store
             .read(|tx| Ok(!tx.governed_keys()?.is_empty()))
             .map_err(from_store)?;
@@ -254,7 +281,8 @@ impl Runtime {
                 confirmation: tokio::sync::Mutex::new(()),
                 gateway: crate::mcp::Gateway::new()?,
                 recovery_required: std::sync::atomic::AtomicBool::new(recovering),
-                store,
+                store: store.with_boot_session_epoch(boot_session_epoch.clone()),
+                boot_session_epoch,
                 adapters,
                 config,
                 runs: Mutex::new(BTreeMap::new()),

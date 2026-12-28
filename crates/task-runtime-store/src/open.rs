@@ -52,9 +52,9 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        let database_epoch = Id::parse(&stored).map_err(StoreError::Reason)?;
+        Id::parse(&stored).map_err(StoreError::Reason)?;
         transaction.commit()?;
-        Ok(Store::new(connection, database_epoch))
+        Ok(Store::new(connection))
     }
 }
 

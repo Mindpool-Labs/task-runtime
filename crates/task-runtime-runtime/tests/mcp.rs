@@ -817,7 +817,7 @@ fn apply_policy(h: &Harness, revision: u64, change: &str) {
         &h.dir.path().join("store.db"),
         OpenOptions {
             busy_timeout_ms: 2000,
-            new_epoch: h.admin.database_epoch().clone(),
+            new_epoch: h.admin.database_epoch().unwrap(),
         },
     )
     .unwrap()
@@ -933,4 +933,45 @@ fn mcp_grant(approval: bool, unit: Option<&str>) -> task_runtime_runtime::tasks:
         max_tree_grants: 8,
     };
     r
+}
+
+#[tokio::test]
+async fn tombstone_after_marker_cancels_mcp_before_any_write() {
+    let f = setup_unit("side_effect", false, true, false, Some(LEAF)).await;
+    apply_policy(&f.h, 1, "active");
+    let rt = &f.h.runtime;
+    let roles = std::fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+    f.h.write_role_map(&roles.replace("local:operator-5", "local:operator-1"));
+    let t = neuronedge_os_types::TenantId::parse(ORG).unwrap();
+    let id = neuronedge_os_types::TaskId::parse(task_id(42).as_str()).unwrap();
+    let b = rt.boot_session_epoch();
+    let s = rt.open_session(&principal(1005), &t, &id, b).await.unwrap();
+    let stop = async {
+        f.adapter.received.notified().await;
+        assert_eq!(count_markers(&f.h.admin), 1);
+        rt.commit_session_tombstone(&t, &id, &s.session_id, "stop", "host", b)
+            .await
+            .unwrap();
+    };
+    let (v, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(f.call(), stop)
+    })
+    .await
+    .unwrap();
+    f.adapter.resume_write.as_ref().unwrap().notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        f.adapter.received.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["outcome"], "known_no_effect", "{v}");
+    assert!(f.adapter.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        rt.mcp_open(&principal(ISSUER), &f.grant)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
 }

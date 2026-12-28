@@ -229,6 +229,7 @@ impl Runtime {
         };
         self.refuse_while_restoring()?;
         let task = self.load_task(task_id)?;
+        self.read(|tx| tx.require_task_execution(&task.task_id))?;
         if task.state != TaskState::Running || task.run_epoch != run_epoch {
             return Err(not_running(&task));
         }
@@ -354,6 +355,7 @@ impl Runtime {
         let admission = self.handoff(task_id).lock_owned().await;
         self.admit_grant(&grant).await?;
         self.immediate(|tx| {
+            tx.require_task_execution(&task.task_id)?;
             tx.insert_placement(&placement)?;
             chain(
                 tx,
@@ -418,6 +420,10 @@ impl Runtime {
             }
         };
         let guard = self.handoff(task_id).lock_owned().await;
+        if let Err(e) = self.read(|tx| tx.require_task_execution(&task.task_id)) {
+            self.settle_inference(&settling, &zeros, 0, None)?;
+            return Err(e);
+        }
         if let Err(e) = self.admit_grant(&grant).await {
             self.settle_inference(&settling, &zeros, 0, None)?;
             return Err(e);

@@ -263,7 +263,7 @@ async fn a_backup_of_tasks_in_several_states_verifies_and_lists_what_it_copied()
             std::fs::read(w.h.state_dir.join(&file.path)).expect("the source reads")
         );
     }
-    assert_eq!(manifest.database_epoch, *w.h.admin.database_epoch());
+    assert_eq!(manifest.database_epoch, w.h.admin.database_epoch().unwrap());
     assert_eq!(manifest.store_schema, task_runtime_store::latest_schema());
     let head =
         w.h.admin

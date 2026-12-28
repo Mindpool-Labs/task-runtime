@@ -124,6 +124,7 @@ impl Runtime {
         if let Some(reason) = self.read(|tx| open_quarantine_reason(tx, task_id))? {
             return Err(from_reason(reason));
         }
+        self.read(|tx| tx.require_task_execution(task_id))?;
         let actor = principal_actor(principal);
         self.begin_run(RunEntry::Start, &actor, task, run_policy)
             .await
@@ -144,6 +145,7 @@ impl Runtime {
     ) -> Result<Started, RuntimeError> {
         self.reconcile_revocations().await?;
         let task_id = &task.task_id.clone();
+        self.read(|tx| tx.require_task_execution(task_id))?;
         let contract = self.contract(&task.workflow_id, task.workflow_version)?;
         let (profile_id, profile_version) = self
             .inner
@@ -308,6 +310,7 @@ impl Runtime {
             }
         }
         self.immediate(|tx| {
+            tx.require_task_execution(task_id)?;
             if entry == RunEntry::Resume && resume_blocked(tx, &task.task_id)? {
                 return Err(StoreError::Reason(ReasonCode::ReconciliationRequired));
             }

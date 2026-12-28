@@ -1203,7 +1203,31 @@ impl Tx<'_> {
     /// reference must be stored for this task; otherwise the insert fails with `INPUT_AMBIGUOUS`.
     /// A second record with the same `task_id` fails with `IDEMPOTENCY_CONFLICT`.
     pub fn insert_task(&mut self, record: &TaskRun) -> Result<(), StoreError> {
-        insert(self, record)
+        let epoch = self.database_epoch()?;
+        insert(self, record)?;
+        self.writable()?.execute(
+            "UPDATE tasks SET created_database_epoch=? WHERE task_id=?",
+            [&epoch, record.task_id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the current database epoch in this transaction.
+    pub fn database_epoch(&self) -> Result<String, StoreError> {
+        self.neuron_epoch()
+    }
+
+    /// The immutable epoch at creation. Missing stamps cannot authorize work.
+    pub fn task_created_database_epoch(&self, task_id: &Id) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT created_database_epoch FROM tasks WHERE task_id=?",
+                [task_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// Returns the `TaskRun` with this `task_id`, if one is stored.

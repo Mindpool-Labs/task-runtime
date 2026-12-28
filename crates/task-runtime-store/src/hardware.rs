@@ -223,15 +223,7 @@ impl Tx<'_> {
         )?;
         db.execute("DELETE FROM neuronedge_os_receipts", [])?;
         db.execute("DELETE FROM neuron_live_state", [])?;
-        db.execute("INSERT OR IGNORE INTO meta(key,value) SELECT 'ledger_origin',value FROM meta WHERE key='database_epoch'",[])?;
-        db.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES ('restore_source_epoch',?)",
-            [source],
-        )?;
-        db.execute(
-            "UPDATE meta SET value=? WHERE key='database_epoch'",
-            [epoch],
-        )?;
+        self.rotate_database_epoch(epoch, source)?;
         db.execute(
             "INSERT INTO neuron_epoch_base VALUES(?,?)",
             params![epoch, snapshot],
@@ -336,5 +328,22 @@ impl Tx<'_> {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+impl Tx<'_> {
+    /// Rotate the database generation without changing the creation epoch of any task.
+    pub fn rotate_database_epoch(&mut self, epoch: &str, source: &str) -> Result<(), StoreError> {
+        let db = self.writable()?;
+        db.execute("INSERT OR IGNORE INTO meta(key,value) SELECT 'ledger_origin',value FROM meta WHERE key='database_epoch'",[])?;
+        db.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES ('restore_source_epoch',?)",
+            [source],
+        )?;
+        db.execute(
+            "UPDATE meta SET value=? WHERE key='database_epoch'",
+            [epoch],
+        )?;
+        Ok(())
     }
 }

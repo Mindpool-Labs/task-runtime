@@ -59,7 +59,7 @@ fn a_restore_epoch_is_recorded_once_and_the_newest_is_current() {
         })),
         ReasonCode::IdempotencyConflict
     );
-    let database = store.database_epoch().clone();
+    let database = store.database_epoch().unwrap();
     assert_eq!(
         reason(store.immediate(|tx| {
             tx.begin_restore_epoch(&database, instant("2026-09-16T12:01:00.000+00:00"))

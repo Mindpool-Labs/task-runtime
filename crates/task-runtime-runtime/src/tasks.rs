@@ -512,6 +512,7 @@ impl Runtime {
         let person = self
             .authorize(principal, Role::Issuer, &task.org_id)
             .await?;
+        self.read(|tx| tx.require_task_execution(task_id))?;
         if task.state.is_terminal()
             || request.task_id != task.task_id
             || request.org_id != task.org_id
@@ -538,7 +539,10 @@ impl Runtime {
         let now = self.time()?.instant;
         let _guard = self.handoff(task_id).lock_owned().await;
         self.reconcile_revocations().await?;
-        let previous = self.read(|tx| tx.current_grant(&request.grant_id))?;
+        let previous = self.read(|tx| {
+            tx.require_task_execution(task_id)?;
+            tx.current_grant(&request.grant_id)
+        })?;
         if previous
             .as_ref()
             .is_some_and(|old| old.org_unit_id.is_some() && old.org_unit_id != request.org_unit_id)
@@ -635,6 +639,7 @@ impl Runtime {
         let actor = principal_actor(principal);
         let _lock = self.ledger_lock().await;
         self.immediate(|tx| {
+            tx.require_task_execution(task_id)?;
             insert_policy_if_absent(tx, &policy, &actor, now)?;
             if let Some(old) = replace {
                 tx.check_lineage(old)?;
@@ -1142,6 +1147,7 @@ impl Runtime {
         let task = self.load_task(task_id)?;
         self.authorize(principal, Role::Issuer, &task.org_id)
             .await?;
+        self.read(|tx| tx.require_task_execution(task_id))?;
         match task.state {
             TaskState::PausedDependency => {}
             TaskState::ReconcileNeeded => {

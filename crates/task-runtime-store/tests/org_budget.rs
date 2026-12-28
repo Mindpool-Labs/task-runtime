@@ -206,6 +206,7 @@ fn signed_revision_conflicts_and_restore() {
     assert_eq!(first, apply(&s, &p).unwrap());
     p["threshold_rules"] = json!([]);
     assert_eq!(reason(apply(&s, &p)), R::OrgPolicyConflict);
+    let database = s.database_epoch().unwrap();
     let epoch = id("rst_00000000000000000000000000000003");
     s.immediate(|tx| tx.begin_restore_epoch(&epoch, now()))
         .unwrap();
@@ -214,7 +215,7 @@ fn signed_revision_conflicts_and_restore() {
         R::OrgRestoreFenceActive
     );
     assert_eq!(
-        reason(s.immediate(|tx| tx.clear_org_fence(&org(), s.database_epoch(), 2, now()))),
+        reason(s.immediate(|tx| tx.clear_org_fence(&org(), &database, 2, now()))),
         R::OrgRestoreFenceActive
     );
     p["policy_revision"] = json!(3);
@@ -223,7 +224,7 @@ fn signed_revision_conflicts_and_restore() {
         reason(s.immediate(|tx| tx.clear_org_fence(&org(), &epoch, 3, now()))),
         R::OrgRestoreFenceActive
     );
-    s.immediate(|tx| tx.clear_org_fence(&org(), s.database_epoch(), 3, now()))
+    s.immediate(|tx| tx.clear_org_fence(&org(), &database, 3, now()))
         .unwrap();
     let rows = s.evidence_walk(1).unwrap();
     evidence_verify(&rows).unwrap();

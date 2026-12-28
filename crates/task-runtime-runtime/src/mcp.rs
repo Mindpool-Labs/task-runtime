@@ -83,6 +83,9 @@ impl Gateway {
     pub fn end_run(&self, task: &Id, epoch: u64) {
         self.retire(|c| c.task == *task && c.epoch == epoch)
     }
+    pub fn revoke_task(&self, task: &Id) {
+        self.retire(|c| c.task == *task)
+    }
     pub fn revoke(&self, id: &Id) {
         self.retire(|c| c.path.contains(id))
     }
@@ -270,6 +273,7 @@ impl Runtime {
     async fn open_mcp(&self, uid: u32, grant: &GrantChannel) -> Result<Value> {
         let g = self.pinned(grant)?;
         let _guard = self.handoff(&g.task_id).lock_owned().await;
+        self.read(|tx| tx.require_task_execution(&g.task_id))?;
         self.admit_grant(&g).await?;
         let t = self.load_task(&g.task_id)?;
         if g.schema_version.major != 2
@@ -318,6 +322,7 @@ impl Runtime {
         Ok(())
     }
     async fn live(&self, c: &Channel) -> Result<AuthorityGrant> {
+        self.read(|tx| tx.require_task_execution(&c.task))?;
         if *c.cancel.borrow() {
             return Err(from_reason(GrantRevoked));
         }
@@ -612,6 +617,10 @@ impl Runtime {
                 let now = self.time().map_err(|e| e.reason_code)?.instant;
                 if Instant::now() >= c.deadline || now >= grant.expires_at {
                     return Err(GrantExpired.into());
+                }
+                tx.require_task_execution(&a.task_id)?;
+                if *c.channel.cancel.borrow() {
+                    return Err(GrantRevoked.into());
                 }
                 tx.check_org_handoff(a, now)?;
                 permit.as_ref().ok_or(AuthorityDenied)?.check(a, now)?;
