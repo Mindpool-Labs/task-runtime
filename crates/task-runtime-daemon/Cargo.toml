@@ -9,7 +9,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-neuronos-crypto-fips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
 aws-lc-rs.workspace = true
 hyper = { workspace = true }
 hyper-util = { workspace = true }
@@ -54,4 +54,4 @@ name = "task-runtime-guard"
 path = "src/bin/task-runtime-guard.rs"
 
 [features]
-fips = ["task-runtime-runtime/fips", "task-runtime-adapters/fips", "task-runtime-core/fips", "neuronos-crypto-fips/fips", "aws-lc-rs/fips"]
+fips = ["task-runtime-runtime/fips", "task-runtime-adapters/fips", "task-runtime-core/fips", "neuronedge-os-crypto-fips/fips", "aws-lc-rs/fips"]

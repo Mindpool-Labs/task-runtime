@@ -9,12 +9,12 @@ rust-version.workspace = true
 
 [dependencies]
 rustix.workspace = true
-neuronos-crypto-fips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
 aws-lc-rs.workspace = true
-neuronos-crypto-traits.workspace = true
-neuronos-policy.workspace = true
-neuronos-types.workspace = true
-neuronos-receipts.workspace = true
+neuronedge-os-crypto-traits.workspace = true
+neuronedge-os-policy.workspace = true
+neuronedge-os-types.workspace = true
+neuronedge-os-receipts.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-store = { path = "../task-runtime-store" }
 task-runtime-adapters = { path = "../task-runtime-adapters" }
@@ -41,6 +41,6 @@ proptest = { workspace = true }
 task-runtime-conformance = { path = "../task-runtime-conformance" }
 
 [features]
-fips = ["neuronos-crypto-fips/fips", "aws-lc-rs/fips"]
+fips = ["neuronedge-os-crypto-fips/fips", "aws-lc-rs/fips"]
 # Lets a test set a fault point inside the store of the runtime.
 fault-injection = ["task-runtime-store/fault-injection"]

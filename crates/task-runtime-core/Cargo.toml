@@ -9,9 +9,9 @@ rust-version.workspace = true
 
 [dependencies]
 crypto-bigint.workspace = true
-neuronos-crypto-fips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
 aws-lc-rs.workspace = true
-neuronos-crypto-traits.workspace = true
+neuronedge-os-crypto-traits.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_jcs = { workspace = true }
@@ -25,4 +25,4 @@ zeroize = { workspace = true }
 proptest = { workspace = true }
 
 [features]
-fips = ["neuronos-crypto-fips/fips", "aws-lc-rs/fips"]
+fips = ["neuronedge-os-crypto-fips/fips", "aws-lc-rs/fips"]

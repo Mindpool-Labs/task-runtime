@@ -42,6 +42,6 @@ pub use checkpoint::{ExternalCheckpointSink, FileExternalCheckpointSink};
 pub use hardware::{
     approval_hardware_challenge, grant_hardware_challenge, org_vote_hardware_challenge,
     AuthorityHardening, EnrolledHardwareKey, HardwareKeyAlgorithm, HardwareKeySubmission,
-    NeuronOsStrictConfig,
+    NeuronEdgeOsStrictConfig,
 };
 mod wire;

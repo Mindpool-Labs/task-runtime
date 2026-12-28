@@ -172,7 +172,7 @@ impl Runtime {
         config: RuntimeConfig,
         lock: StateDirLock,
     ) -> Result<Self, RuntimeError> {
-        use neuronos_crypto_fips::{startup_self_test, FipsPolicy};
+        use neuronedge_os_crypto_fips::{startup_self_test, FipsPolicy};
         startup_self_test(if cfg!(feature = "fips") {
             FipsPolicy::Required
         } else {
@@ -181,7 +181,7 @@ impl Runtime {
             }
         })
         .map_err(|_| from_reason(ReasonCode::AuthorityDenied))?;
-        if let crate::AuthorityHardening::NeuronOsStrict(strict) = &config.authority_hardening {
+        if let crate::AuthorityHardening::NeuronEdgeOsStrict(strict) = &config.authority_hardening {
             strict.validate()?;
             if let Some(path) = strict.checkpoint_sink.checkpoint_path() {
                 crate::checkpoint::validate_path(path, &config.state_dir)?;

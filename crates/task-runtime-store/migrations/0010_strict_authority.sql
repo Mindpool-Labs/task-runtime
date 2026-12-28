@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS hardware_key_counters (
     credential_id TEXT PRIMARY KEY,
     sign_count INTEGER NOT NULL CHECK (sign_count >= 0)
 );
-CREATE TABLE IF NOT EXISTS neuronos_receipts (
+CREATE TABLE IF NOT EXISTS neuronedge_os_receipts (
     seq INTEGER PRIMARY KEY CHECK (seq > 0),
     entry BLOB NOT NULL
 );

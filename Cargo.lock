@@ -830,50 +830,56 @@ dependencies = [
 ]
 
 [[package]]
-name = "neuronos-crypto-fips"
+name = "neuronedge-os-crypto-fips"
 version = "0.1.0"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=1d13fad98e1d70a42d1ad1216de85d9bb28093bf#1d13fad98e1d70a42d1ad1216de85d9bb28093bf"
 dependencies = [
  "aws-lc-rs",
  "base64",
  "ciborium",
  "hex-literal",
  "mindpool-fips",
- "neuronos-crypto-traits",
+ "neuronedge-os-crypto-traits",
  "rustls",
  "serde",
  "serde_json",
  "subtle",
  "thiserror",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
-name = "neuronos-crypto-traits"
+name = "neuronedge-os-crypto-traits"
 version = "0.1.0"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=1d13fad98e1d70a42d1ad1216de85d9bb28093bf#1d13fad98e1d70a42d1ad1216de85d9bb28093bf"
 dependencies = [
  "subtle",
  "zeroize",
 ]
 
 [[package]]
-name = "neuronos-policy"
+name = "neuronedge-os-policy"
 version = "0.1.0"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=1d13fad98e1d70a42d1ad1216de85d9bb28093bf#1d13fad98e1d70a42d1ad1216de85d9bb28093bf"
 dependencies = [
- "neuronos-crypto-traits",
- "neuronos-types",
+ "neuronedge-os-crypto-traits",
+ "neuronedge-os-types",
 ]
 
 [[package]]
-name = "neuronos-receipts"
+name = "neuronedge-os-receipts"
 version = "0.1.0"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=1d13fad98e1d70a42d1ad1216de85d9bb28093bf#1d13fad98e1d70a42d1ad1216de85d9bb28093bf"
 dependencies = [
- "neuronos-crypto-traits",
- "neuronos-types",
+ "neuronedge-os-crypto-traits",
+ "neuronedge-os-types",
 ]
 
 [[package]]
-name = "neuronos-types"
+name = "neuronedge-os-types"
 version = "0.1.0"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=1d13fad98e1d70a42d1ad1216de85d9bb28093bf#1d13fad98e1d70a42d1ad1216de85d9bb28093bf"
 dependencies = [
  "serde",
  "subtle",
@@ -1477,7 +1483,7 @@ dependencies = [
  "async-trait",
  "hex",
  "ipnet",
- "neuronos-crypto-fips",
+ "neuronedge-os-crypto-fips",
  "rand 0.10.2",
  "rcgen",
  "rustls",
@@ -1503,7 +1509,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "clap",
- "neuronos-crypto-fips",
+ "neuronedge-os-crypto-fips",
  "serde",
  "serde_json",
  "task-runtime-adapters",
@@ -1527,7 +1533,7 @@ dependencies = [
  "aws-lc-rs",
  "clap",
  "hex",
- "neuronos-crypto-fips",
+ "neuronedge-os-crypto-fips",
  "rustix",
  "serde",
  "serde_json",
@@ -1551,8 +1557,8 @@ dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
  "hex",
- "neuronos-crypto-fips",
- "neuronos-crypto-traits",
+ "neuronedge-os-crypto-fips",
+ "neuronedge-os-crypto-traits",
  "proptest",
  "serde",
  "serde_jcs",
@@ -1574,7 +1580,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "neuronos-crypto-fips",
+ "neuronedge-os-crypto-fips",
  "rcgen",
  "rustix",
  "rustls",
@@ -1605,11 +1611,11 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "hex",
- "neuronos-crypto-fips",
- "neuronos-crypto-traits",
- "neuronos-policy",
- "neuronos-receipts",
- "neuronos-types",
+ "neuronedge-os-crypto-fips",
+ "neuronedge-os-crypto-traits",
+ "neuronedge-os-policy",
+ "neuronedge-os-receipts",
+ "neuronedge-os-types",
  "proptest",
  "rand 0.10.2",
  "rusqlite",

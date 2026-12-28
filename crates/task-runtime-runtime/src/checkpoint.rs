@@ -3,11 +3,11 @@ use crate::{
     error::from_reason,
     wire::{self, Entry},
 };
-use neuronos_crypto_fips::{FipsCsprng, FipsEd25519Signer, FipsEd25519Verifier, FipsHasher};
-use neuronos_crypto_traits::{Csprng, Ed25519Signer, Ed25519Verifier, SecretBytes};
-use neuronos_receipts::*;
-use neuronos_types::{DatabaseEpoch, LedgerId};
-use neuronos_types::{Sha256Digest, TimestampMs};
+use neuronedge_os_crypto_fips::{FipsCsprng, FipsEd25519Signer, FipsEd25519Verifier, FipsHasher};
+use neuronedge_os_crypto_traits::{Csprng, Ed25519Signer, Ed25519Verifier, SecretBytes};
+use neuronedge_os_receipts::*;
+use neuronedge_os_types::{DatabaseEpoch, LedgerId};
+use neuronedge_os_types::{Sha256Digest, TimestampMs};
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
@@ -56,7 +56,7 @@ fn genesis_bytes(cp: &ExternalCheckpoint) -> Result<Vec<u8>, RuntimeError> {
     struct Genesis(#[serde(with = "wire::ExternalCheckpointDef")] ExternalCheckpoint);
     let mut copy = cp.clone();
     copy.signature = [0; 64];
-    let mut b = b"neuronos.checkpoint-genesis.v1\0".to_vec();
+    let mut b = b"neuronedge-os.checkpoint-genesis.v1\0".to_vec();
     serde_json::to_writer(&mut b, &Genesis(copy)).map_err(|_| denied())?;
     Ok(b)
 }
@@ -486,7 +486,7 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
         }
         if last.signer_key_id != r.writer.id
             || r.approval_id
-                .is_some_and(|id| neuronos_types::ApprovalId::parse(id).is_err())
+                .is_some_and(|id| neuronedge_os_types::ApprovalId::parse(id).is_err())
         {
             return Err(denied());
         }

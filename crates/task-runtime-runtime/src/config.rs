@@ -62,5 +62,5 @@ pub struct RuntimeConfig {
 }
 
 pub use crate::hardware::{
-    AuthorityHardening, EnrolledHardwareKey, HardwareKeyAlgorithm, NeuronOsStrictConfig,
+    AuthorityHardening, EnrolledHardwareKey, HardwareKeyAlgorithm, NeuronEdgeOsStrictConfig,
 };

@@ -5,10 +5,10 @@ use crate::{
     tasks::GrantRequest,
     ExternalCheckpointSink,
 };
-use neuronos_crypto_fips::{
+use neuronedge_os_crypto_fips::{
     FipsEd25519Signer, FipsHardwareKeyVerifier, FipsHasher, HardwarePublicKey,
 };
-use neuronos_crypto_traits::{
+use neuronedge_os_crypto_traits::{
     Ed25519Signer, HardwareKeyAssertion, HardwareKeyPolicy, HardwareKeyVerifier, Hasher,
     SecretBytes,
 };
@@ -30,7 +30,7 @@ pub enum AuthorityHardening {
     #[default]
     Standard,
     /// Require hardware assertions and independent dispatch confirmation.
-    NeuronOsStrict(NeuronOsStrictConfig),
+    NeuronEdgeOsStrict(NeuronEdgeOsStrictConfig),
 }
 /// Algorithms accepted at enrollment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub struct HardwareKeySubmission {
 }
 /// Strict runtime trust anchors and relying party.
 #[derive(Debug)]
-pub struct NeuronOsStrictConfig {
+pub struct NeuronEdgeOsStrictConfig {
     /// Relying party domain.
     pub rp_id: String,
     /// Exact HTTPS origin.
@@ -88,7 +88,7 @@ pub struct NeuronOsStrictConfig {
     /// Independent checkpoint public key.
     pub checkpoint_verifying_key: [u8; 32],
 }
-impl Clone for NeuronOsStrictConfig {
+impl Clone for NeuronEdgeOsStrictConfig {
     fn clone(&self) -> Self {
         Self {
             rp_id: self.rp_id.clone(),
@@ -127,7 +127,7 @@ impl EnrolledHardwareKey {
         Ok(bytes)
     }
 }
-impl NeuronOsStrictConfig {
+impl NeuronEdgeOsStrictConfig {
     /// Create a configuration with separation of duties enabled.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -186,7 +186,7 @@ impl NeuronOsStrictConfig {
         {
             return Err(error(
                 ReasonCode::AuthorityDenied,
-                format!("{:?}", neuronos_receipts::ReceiptError::KeySeparation),
+                format!("{:?}", neuronedge_os_receipts::ReceiptError::KeySeparation),
             ));
         }
         if self
@@ -275,7 +275,7 @@ pub fn org_vote_hardware_challenge(
     database_epoch: &str,
 ) -> Result<[u8; 32], RuntimeError> {
     challenge(&(
-        "neuronos.org-vote.v1",
+        "neuronedge-os.org-vote.v1",
         attempt_id,
         core_digest,
         ledger_id,
@@ -314,10 +314,10 @@ impl Runtime {
         let suffix = db.split_once('_').ok_or(DENY)?.1;
         Ok((format!("ldg_{suffix}"), tx.neuron_epoch()?))
     }
-    pub(crate) fn strict(&self) -> Option<&NeuronOsStrictConfig> {
+    pub(crate) fn strict(&self) -> Option<&NeuronEdgeOsStrictConfig> {
         match &self.inner.config.authority_hardening {
             AuthorityHardening::Standard => None,
-            AuthorityHardening::NeuronOsStrict(s) => Some(s),
+            AuthorityHardening::NeuronEdgeOsStrict(s) => Some(s),
         }
     }
     pub(crate) fn verify_hardware(

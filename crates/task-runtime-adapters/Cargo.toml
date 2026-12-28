@@ -8,7 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-neuronos-crypto-fips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
 ipnet.workspace = true
 tracing.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
@@ -32,4 +32,4 @@ rcgen = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
-fips = ["neuronos-crypto-fips/fips"]
+fips = ["neuronedge-os-crypto-fips/fips"]

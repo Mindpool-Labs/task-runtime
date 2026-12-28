@@ -8,8 +8,8 @@
 //! The verifier reads no network state, so a caller can check an assertion offline.
 
 use crate::ed25519::VerifyingKey;
-use neuronos_crypto_fips::{FipsHardwareKeyVerifier, HardwarePublicKey};
-use neuronos_crypto_traits::{HardwareKeyAssertion, HardwareKeyPolicy, HardwareKeyVerifier};
+use neuronedge_os_crypto_fips::{FipsHardwareKeyVerifier, HardwarePublicKey};
+use neuronedge_os_crypto_traits::{HardwareKeyAssertion, HardwareKeyPolicy, HardwareKeyVerifier};
 use sha2::{Digest as _, Sha256};
 
 use crate::reason::ReasonCode;

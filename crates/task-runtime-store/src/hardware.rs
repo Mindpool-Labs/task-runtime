@@ -218,10 +218,10 @@ impl Tx<'_> {
     ) -> Result<(), StoreError> {
         let db = self.writable()?;
         db.execute(
-            "INSERT INTO neuron_receipt_archive SELECT ?,seq,entry FROM neuronos_receipts",
+            "INSERT INTO neuron_receipt_archive SELECT ?,seq,entry FROM neuronedge_os_receipts",
             [self.neuron_epoch()?],
         )?;
-        db.execute("DELETE FROM neuronos_receipts", [])?;
+        db.execute("DELETE FROM neuronedge_os_receipts", [])?;
         db.execute("DELETE FROM neuron_live_state", [])?;
         db.execute("INSERT OR IGNORE INTO meta(key,value) SELECT 'ledger_origin',value FROM meta WHERE key='database_epoch'",[])?;
         db.execute(
@@ -251,7 +251,7 @@ impl Tx<'_> {
         Ok(self
             .connection
             .query_row(
-                "SELECT entry FROM neuronos_receipts ORDER BY seq DESC LIMIT 1",
+                "SELECT entry FROM neuronedge_os_receipts ORDER BY seq DESC LIMIT 1",
                 [],
                 |r| r.get(0),
             )
@@ -261,14 +261,14 @@ impl Tx<'_> {
     pub fn neuron_receipts(&self) -> Result<Vec<Vec<u8>>, StoreError> {
         let mut stmt = self
             .connection
-            .prepare("SELECT entry FROM neuronos_receipts ORDER BY seq")?;
+            .prepare("SELECT entry FROM neuronedge_os_receipts ORDER BY seq")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
     /// Append a signed event without replacing any existing event.
     pub fn append_neuron_receipt(&mut self, seq: u64, entry: &[u8]) -> Result<(), StoreError> {
         self.writable()?.execute(
-            "INSERT INTO neuronos_receipts VALUES (?,?)",
+            "INSERT INTO neuronedge_os_receipts VALUES (?,?)",
             params![
                 i64::try_from(seq).map_err(|_| ReasonCode::InputAmbiguous)?,
                 entry

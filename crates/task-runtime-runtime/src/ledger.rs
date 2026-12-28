@@ -5,10 +5,10 @@ use crate::{
     runtime::Runtime,
     wire::Entry,
 };
-use neuronos_crypto_fips::{FipsEd25519Verifier, FipsHasher};
-use neuronos_crypto_traits::{Ed25519Signer, Ed25519Verifier, Hasher};
-use neuronos_receipts::*;
-use neuronos_types::*;
+use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsHasher};
+use neuronedge_os_crypto_traits::{Ed25519Signer, Ed25519Verifier, Hasher};
+use neuronedge_os_receipts::*;
+use neuronedge_os_types::*;
 use task_runtime_core::{
     canonical,
     error::RuntimeError,
@@ -139,7 +139,7 @@ impl Runtime {
     // cannot settle a live hold or race the ledger confirmation.
     fn closure_bytes(&self, tx: &Tx<'_>, receipt: &ActionReceipt) -> Result<Vec<u8>, StoreError> {
         Ok(canonical::bytes(&(
-            "neuronos.no-send.v1",
+            "neuronedge-os.no-send.v1",
             self.signing_identity(tx)?,
             receipt,
         ))?)
@@ -386,7 +386,7 @@ impl Runtime {
         self.append(tx, attempt, now, [(kind, hash(receipt)?, None)])
     }
     /// Export the SQLite chain and the independently retained prefix confirmation.
-    pub async fn export_neuronos_receipts(
+    pub async fn export_neuronedge_os_receipts(
         &self,
     ) -> Result<(Vec<ReceiptEntry>, Option<ExternalCheckpoint>), RuntimeError> {
         let cfg = self.strict().ok_or_else(denied)?;

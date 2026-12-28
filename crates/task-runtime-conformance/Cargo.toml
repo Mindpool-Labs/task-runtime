@@ -9,7 +9,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-neuronos-crypto-fips.workspace = true
+neuronedge-os-crypto-fips.workspace = true
 aws-lc-rs.workspace = true
 task-runtime-core = { path = "../task-runtime-core" }
 task-runtime-store = { path = "../task-runtime-store" }
@@ -31,4 +31,4 @@ rustix = { workspace = true }
 zeroize = { workspace = true }
 
 [features]
-fips = ["task-runtime-runtime/fips", "task-runtime-adapters/fips", "task-runtime-core/fips", "neuronos-crypto-fips/fips", "aws-lc-rs/fips"]
+fips = ["task-runtime-runtime/fips", "task-runtime-adapters/fips", "task-runtime-core/fips", "neuronedge-os-crypto-fips/fips", "aws-lc-rs/fips"]

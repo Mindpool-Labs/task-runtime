@@ -4,9 +4,9 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
 };
-use neuronos_crypto_fips::{FipsEd25519Verifier, FipsHasher};
-use neuronos_crypto_traits::{Hasher, SecretBytes};
-use neuronos_receipts::*;
+use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsHasher};
+use neuronedge_os_crypto_traits::{Hasher, SecretBytes};
+use neuronedge_os_receipts::*;
 use serde_json::json;
 use std::{fs, path::Path, sync::Arc};
 use support::*;
@@ -129,7 +129,7 @@ fn setup_with_hook(
     let approver = Key::new(!ec, 9);
     let mut own = Key::Ed(10).enrollment("self", "local:operator-1", Role::Issuer);
     own.1.allowed_roles.insert(Role::Approver);
-    let cfg = NeuronOsStrictConfig::new(
+    let cfg = NeuronEdgeOsStrictConfig::new(
         "runtime.example".into(),
         "https://runtime.example".into(),
         [
@@ -144,7 +144,7 @@ fn setup_with_hook(
         "checkpoint".into(),
         public(31),
     );
-    h.config.authority_hardening = AuthorityHardening::NeuronOsStrict(cfg);
+    h.config.authority_hardening = AuthorityHardening::NeuronEdgeOsStrict(cfg);
     h.runtime = h.restart();
     (h, lanes, issuer, approver)
 }
@@ -278,7 +278,7 @@ async fn both_algorithms_bind_each_role_and_export_an_unconfirmed_outcome() {
             f.dispatch(&a).await.unwrap().outcome_state,
             OutcomeState::Succeeded
         );
-        let (entries, cp) = f.h.runtime.export_neuronos_receipts().await.unwrap();
+        let (entries, cp) = f.h.runtime.export_neuronedge_os_receipts().await.unwrap();
         let cp = cp.unwrap();
         let keys = TrustKeys {
             writer: TrustedKey {
@@ -377,7 +377,7 @@ async fn last_unit_race_and_lost_response_retain_one_hold() {
     assert_eq!(f.ledger(&a, "operations"), (1, 0));
     assert_eq!(
         f.h.runtime
-            .export_neuronos_receipts()
+            .export_neuronedge_os_receipts()
             .await
             .unwrap()
             .0
@@ -446,7 +446,7 @@ async fn delayed_credential_cannot_use_an_expired_checkpoint() {
 #[test]
 fn invalid_configuration_and_shared_signers_are_refused_at_startup() {
     let (mut h, _, _, _) = setup(true, None);
-    let AuthorityHardening::NeuronOsStrict(base) = h.config.authority_hardening.clone() else {
+    let AuthorityHardening::NeuronEdgeOsStrict(base) = h.config.authority_hardening.clone() else {
         unreachable!()
     };
     assert!(base.require_separation_from_initiator);
@@ -468,7 +468,7 @@ fn invalid_configuration_and_shared_signers_are_refused_at_startup() {
             7 => cfg.checkpoint_verifying_key = public(30),
             _ => cfg.expected_origin = "https://runtime.example/".into(),
         }
-        h.config.authority_hardening = AuthorityHardening::NeuronOsStrict(cfg);
+        h.config.authority_hardening = AuthorityHardening::NeuronEdgeOsStrict(cfg);
         let e = h.try_restart_with_lock(h.lock.clone()).err().unwrap();
         assert_eq!(e.reason_code, ReasonCode::AuthorityDenied);
         if matches!(i, 6 | 7) {
@@ -561,7 +561,7 @@ async fn approve(rt: &Runtime, key: &Key, a: &ActionIntent, count: u32) {
 }
 fn without(h: &Harness, key: &str) -> Runtime {
     h.restart_with(|config| {
-        let AuthorityHardening::NeuronOsStrict(cfg) = &mut config.authority_hardening else {
+        let AuthorityHardening::NeuronEdgeOsStrict(cfg) = &mut config.authority_hardening else {
             unreachable!()
         };
         cfg.enrolled_keys.remove(key);
@@ -629,7 +629,7 @@ async fn supported_restore_quarantines_replay_and_allows_fresh_work() {
             .outcome_state,
         OutcomeState::Succeeded
     );
-    let cp = rt.export_neuronos_receipts().await.unwrap().1.unwrap();
+    let cp = rt.export_neuronedge_os_receipts().await.unwrap().1.unwrap();
     assert_eq!(cp.epoch_link.unwrap().previous_epoch.as_str(), old.1);
     assert_eq!(h.target.sent(), 2);
 }
@@ -812,7 +812,7 @@ impl ExternalCheckpointSink for PausingSink {
 async fn settlement_waits_for_concurrent_confirmation() {
     use std::time::Duration;
     let (mut h, lanes, _, key) = setup(false, None);
-    let AuthorityHardening::NeuronOsStrict(cfg) = &mut h.config.authority_hardening else {
+    let AuthorityHardening::NeuronEdgeOsStrict(cfg) = &mut h.config.authority_hardening else {
         unreachable!()
     };
     let gate = Arc::new(PausingSink {
@@ -965,7 +965,7 @@ async fn genesis_is_exclusive_authenticated_and_outside_state() {
         &epoch,
     )
     .unwrap();
-    let AuthorityHardening::NeuronOsStrict(cfg) = &mut h.config.authority_hardening else {
+    let AuthorityHardening::NeuronEdgeOsStrict(cfg) = &mut h.config.authority_hardening else {
         unreachable!()
     };
     cfg.checkpoint_sink = Arc::new(wrong);
@@ -997,7 +997,7 @@ async fn marker_denial_commits_signed_settlement_with_the_closure() {
     let receipt = h.receipt_of(&h.attempt(&a.action_id)).unwrap();
     assert_eq!(receipt.outcome_state, OutcomeState::KnownNoEffect);
     assert!(h.task(&a.task_id).unwrap().active_action_id.is_none());
-    let (entries, _) = rt.export_neuronos_receipts().await.unwrap();
+    let (entries, _) = rt.export_neuronedge_os_receipts().await.unwrap();
     let last = entries.last().unwrap();
     assert_eq!(last.kind, ReceiptKind::DispatchOutcomeKnown);
     assert_eq!(

@@ -1,6 +1,6 @@
 //! Fixed-size Ed25519 keys and signatures shared by the runtime surfaces.
-use neuronos_crypto_fips::{FipsEd25519Signer, FipsEd25519Verifier, HardwarePublicKey};
-use neuronos_crypto_traits::{CryptoError, Ed25519Signer, Ed25519Verifier};
+use neuronedge_os_crypto_fips::{FipsEd25519Signer, FipsEd25519Verifier, HardwarePublicKey};
+use neuronedge_os_crypto_traits::{CryptoError, Ed25519Signer, Ed25519Verifier};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 

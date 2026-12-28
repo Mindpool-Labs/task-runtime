@@ -28,12 +28,12 @@ rust-version = "1.98"
 [workspace.dependencies]
 crypto-bigint = { version = "0.5.5", default-features = false }
 aws-lc-rs = { version = "1.13", default-features = false, features = ["aws-lc-sys"] }
-# Switch these local paths to a pinned git rev when NeuronOS is published.
-neuronos-types = { path = "../neuronos/crates/neuronos-types" }
-neuronos-crypto-traits = { path = "../neuronos/crates/neuronos-crypto-traits" }
-neuronos-policy = { path = "../neuronos/crates/neuronos-policy" }
-neuronos-receipts = { path = "../neuronos/crates/neuronos-receipts" }
-neuronos-crypto-fips = { path = "../neuronos/crates/neuronos-crypto-fips" }
+# Pinned public Apache-2.0 NeuronEdge OS Tier-1 core crates.
+neuronedge-os-types = { git = "https://github.com/Mindpool-Labs/neuronedge-os", rev = "1d13fad98e1d70a42d1ad1216de85d9bb28093bf" }
+neuronedge-os-crypto-traits = { git = "https://github.com/Mindpool-Labs/neuronedge-os", rev = "1d13fad98e1d70a42d1ad1216de85d9bb28093bf" }
+neuronedge-os-policy = { git = "https://github.com/Mindpool-Labs/neuronedge-os", rev = "1d13fad98e1d70a42d1ad1216de85d9bb28093bf" }
+neuronedge-os-receipts = { git = "https://github.com/Mindpool-Labs/neuronedge-os", rev = "1d13fad98e1d70a42d1ad1216de85d9bb28093bf" }
+neuronedge-os-crypto-fips = { git = "https://github.com/Mindpool-Labs/neuronedge-os", rev = "1d13fad98e1d70a42d1ad1216de85d9bb28093bf" }
 # The outbound HTTP transport uses rustls with the AWS-LC provider. Certificate roots come from
 # the operating system store only, so no bundled root set (and no MPL-2.0 or CDLA-licensed
 # root data) enters the dependency tree.

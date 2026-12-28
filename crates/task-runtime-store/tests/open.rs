@@ -70,7 +70,7 @@ fn the_schema_holds_every_table() {
         "grants",
         "hardware_key_counters",
         "hardware_authorizations",
-        "neuronos_receipts",
+        "neuronedge_os_receipts",
         "neuron_live_state",
         "idempotency",
         "inference_requests",
@@ -303,7 +303,7 @@ fn undo_org_schema(db: &Connection) {
         "DROP TABLE hardware_no_send_closures; DROP TABLE action_hardware_provenance;
 DROP TABLE neuron_epoch_base; DROP TABLE neuron_receipt_archive;
 DROP TABLE hardware_authorizations; DROP TABLE hardware_key_counters;
-DROP TABLE neuronos_receipts; DROP TABLE neuron_live_state;
+DROP TABLE neuronedge_os_receipts; DROP TABLE neuron_live_state;
 DROP TABLE org_policy_revisions; DROP TABLE org_units;
 DROP TABLE org_role_bindings; DROP TABLE org_budget_ledgers;
 DROP TABLE org_threshold_rules; DROP TABLE org_action_approvals; DROP TABLE org_restore_fence;

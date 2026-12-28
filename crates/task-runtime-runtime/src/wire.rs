@@ -1,6 +1,6 @@
 //! Strict local persistence format for the provider types.
-use neuronos_receipts::*;
-use neuronos_types::*;
+use neuronedge_os_receipts::*;
+use neuronedge_os_types::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 mod digest {
     use super::*;
