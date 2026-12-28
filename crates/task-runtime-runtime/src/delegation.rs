@@ -108,6 +108,11 @@ impl Runtime {
                     } else if matches!(source.is_revoked(&id).await, Ok(true)) {
                         let now = self.time()?.instant;
                         self.immediate(|tx| tx.revoke_lineage(&id, "external", now))?;
+                        let g = self.load_grant(&id)?;
+                        self.stop_if_present(
+                            &g.task_id,
+                            task_runtime_core::motion::StopReason::GrantRevoked,
+                        );
                     }
                 }
                 Ok::<(), RuntimeError>(())
@@ -183,6 +188,10 @@ impl Runtime {
             if source.is_revoked(&id).await.map_err(from_reason)? {
                 let now = self.time()?.instant;
                 self.immediate(|tx| tx.revoke_lineage(&id, "external", now))?;
+                self.stop_if_present(
+                    &g.task_id,
+                    task_runtime_core::motion::StopReason::GrantRevoked,
+                );
                 self.inner.gateway.revoke(&id);
             }
         }
@@ -346,6 +355,10 @@ impl Runtime {
             Ok(actual)
         })?;
         if let Some(old) = &previous {
+            self.stop_if_present(
+                &parent.task_id,
+                task_runtime_core::motion::StopReason::GrantRevoked,
+            );
             self.inner.gateway.revoke(&old.grant_id)
         }
         drop(_guard);
@@ -378,6 +391,10 @@ impl Runtime {
     pub(crate) fn commit_revocation(&self, g: &AuthorityGrant, actor: &str) -> Result<()> {
         let now = self.time()?.instant;
         self.immediate(|tx| tx.revoke_lineage(&g.grant_id, actor, now))?;
+        self.stop_if_present(
+            &g.task_id,
+            task_runtime_core::motion::StopReason::GrantRevoked,
+        );
         self.inner.gateway.revoke(&g.grant_id);
         Ok(())
     }

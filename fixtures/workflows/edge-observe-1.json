@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "workflow_id": "edge-observe",
+  "workflow_version": 1,
+  "input_schema_version": "1.0",
+  "result_schema_version": "1.0",
+  "action_classes": [
+    {
+      "adapter_id": "edge_observe",
+      "version": 1
+    }
+  ],
+  "eligible_task_class": "edge-observe",
+  "task_requirements": {
+    "task_class": "edge-observe",
+    "consequence_class": "stationary-observation",
+    "data_class": "internal-code",
+    "tools": [
+      "edge_observe"
+    ],
+    "action_classes": [
+      "edge_observe"
+    ],
+    "needs_human_approval": false,
+    "runtime": {
+      "operating_system": "linux",
+      "architecture": "aarch64",
+      "accelerator": "none",
+      "runtime": "process",
+      "model": "none",
+      "memory": "2GiB",
+      "storage": "8GiB",
+      "network": "none",
+      "adapter": "edge_observe-1",
+      "kernel": ">= 6.10",
+      "landlock_abi": "v5"
+    }
+  }
+}

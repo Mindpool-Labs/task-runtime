@@ -409,6 +409,9 @@ impl Runtime {
         self.change(id, epoch, "governance.interrupt", false, |s, _| {
             Ok(((), s.enqueue(epoch, event)?))
         })?;
+        if halt {
+            self.stop_if_present(id, task_runtime_core::motion::StopReason::GrantRevoked);
+        }
         drop(_guard);
         if halt && self.run_registered_at(id, epoch) {
             self.signal_run(id)

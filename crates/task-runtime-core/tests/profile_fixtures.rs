@@ -38,7 +38,7 @@ fn all_profile_files() -> Vec<PathBuf> {
 #[test]
 fn every_profile_fixture_requires_boot_evidence_that_matches_the_instance() {
     let files = all_profile_files();
-    assert_eq!(files.len(), 15);
+    assert_eq!(files.len(), 17);
     for file in files {
         let profile: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         let requirements = profile["admission_evidence_requirements"]
@@ -95,5 +95,64 @@ fn reject_fixtures_that_fail_after_parsing_keep_a_matching_digest() {
     ] {
         let bytes = fs::read(rejects.join(name)).unwrap();
         assert!(parse_profile(&bytes, now).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn edge_profiles_match_their_workflows_and_simulation_limits() {
+    use serde_json::json;
+    for (name, workflow, class, stop) in [
+        (
+            "motion",
+            "edge-motion-envelope",
+            "simulated-bounded-motion",
+            "safe-stop-motion-envelope",
+        ),
+        (
+            "observe",
+            "edge-observe",
+            "stationary-observation",
+            "stop-workspace",
+        ),
+    ] {
+        let bytes =
+            fs::read(profiles_dir().join(format!("linux-aarch64-edge-{name}-1.json"))).unwrap();
+        let profile = parse_profile(&bytes, Instant::parse(NOW).unwrap()).unwrap();
+        let p: Value = serde_json::from_slice(&bytes).unwrap();
+        let w: Value = serde_json::from_slice(
+            &fs::read(profiles_dir().join(format!("../workflows/{workflow}-1.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p["isolation"]["strength"], "process-confinement");
+        assert_eq!(
+            p["isolation"]["residual_access"],
+            json!(["shared-linux-kernel"])
+        );
+        assert_eq!(
+            p["isolation"]["non_claims"],
+            json!([
+                "hardware-attestation",
+                "vm-isolation",
+                "safety-plc",
+                "cmvp-validated-fips",
+                "physical-actuation"
+            ])
+        );
+        assert_eq!(
+            p["eligible_task_classes"]["consequence_classes"],
+            json!([class])
+        );
+        assert_eq!(p["offline_behavior"]["local_stop_condition"], stop);
+        assert_eq!(p["runtime_capabilities"]["kernel"], ">= 6.10");
+        assert_eq!(p["runtime_capabilities"]["landlock_abi"], "v5");
+        assert_eq!(w["task_requirements"]["runtime"], p["runtime_capabilities"]);
+        assert_eq!(w["task_requirements"]["consequence_class"], class);
+        task_runtime_core::profile::check_compatibility(
+            &profile,
+            &serde_json::from_value::<task_runtime_core::records::workflow::WorkflowContract>(w)
+                .unwrap()
+                .task_requirements,
+        )
+        .unwrap();
     }
 }

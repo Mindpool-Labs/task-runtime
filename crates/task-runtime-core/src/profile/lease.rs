@@ -164,6 +164,41 @@ pub fn lease_check(
     Ok((duration - elapsed).min(wall_remaining))
 }
 
+/// Return the smaller of the wall and monotonic lease balances in milliseconds.
+pub fn lease_check_ms(
+    lease: &ExecutionLease,
+    now: Instant,
+    boot_generation: &str,
+    monotonic_ok: bool,
+    monotonic_elapsed_ms: u64,
+) -> Result<u64, ReasonCode> {
+    if !monotonic_ok
+        || boot_generation != lease.boot_generation.to_string()
+        || now < lease.issued_at
+    {
+        return Err(ReasonCode::TrustedTimeUncertain);
+    }
+    if lease.drain_state != DrainState::None
+        || lease.drain_requested_at.is_some()
+        || lease.stopped_at.is_some()
+        || lease.reason_code != ReasonCode::LeaseActive
+    {
+        return Err(ReasonCode::ExecutionLeaseExpired);
+    }
+    let duration = lease
+        .issued_at
+        .milliseconds_until(lease.not_after)
+        .ok_or(ReasonCode::InputAmbiguous)?;
+    let wall = now
+        .milliseconds_until(lease.not_after)
+        .ok_or(ReasonCode::ExecutionLeaseExpired)?;
+    duration
+        .checked_sub(monotonic_elapsed_ms)
+        .map(|m| m.min(wall))
+        .filter(|v| *v > 0)
+        .ok_or(ReasonCode::ExecutionLeaseExpired)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +746,32 @@ mod tests {
     }
 
     #[test]
+    fn millisecond_balance_and_clock_refusals() {
+        let (_, _, l) = issued();
+        let now = l.issued_at;
+        assert_eq!(
+            lease_check_ms(&l, instant("2026-09-20T12:14:59.999+00:00"), "5", true, 0),
+            Ok(1)
+        );
+        assert_eq!(lease_check_ms(&l, now, "5", true, 899_998), Ok(2));
+        for (time, boot, ok) in [
+            (now, "6", true),
+            (now, "5", false),
+            (instant("2026-09-20T11:59:59.999+00:00"), "5", true),
+        ] {
+            assert_eq!(
+                lease_check_ms(&l, time, boot, ok, 0),
+                Err(ReasonCode::TrustedTimeUncertain)
+            );
+        }
+        for (t, m) in [(l.not_after, 0), (now, 900_000), (now, u64::MAX)] {
+            assert_eq!(
+                lease_check_ms(&l, t, "5", true, m),
+                Err(ReasonCode::ExecutionLeaseExpired)
+            );
+        }
+    }
+    #[test]
     fn each_stop_or_drain_field_expires_the_lease() {
         for change in 0..4 {
             let (_, _, mut lease) = issued();
@@ -721,6 +782,10 @@ mod tests {
                 3 => lease.reason_code = ReasonCode::ExecutionLeaseExpired,
                 _ => unreachable!(),
             }
+            assert_eq!(
+                lease_check_ms(&lease, lease.issued_at, "5", true, 0),
+                Err(ReasonCode::ExecutionLeaseExpired)
+            );
             assert_eq!(
                 lease_check(&lease, lease.issued_at, 5, true, 0),
                 Err(ReasonCode::ExecutionLeaseExpired),

@@ -96,7 +96,7 @@ pub(crate) fn clear_in_flight_quarantines(
 }
 
 /// Writes the evidence entry of a manual reconciliation, with the reference of the operator.
-fn chain_reconciled(
+pub(crate) fn chain_reconciled(
     tx: &mut Tx<'_>,
     attempt: &ActionIntent,
     reference: &str,
@@ -131,6 +131,9 @@ impl Runtime {
         actor: &str,
         authority_current: bool,
     ) -> Result<Option<ActionOutcome>, RuntimeError> {
+        if attempt.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER {
+            return Ok(None);
+        }
         let Some(answer) = self.ask_target_status(attempt).await else {
             return Ok(None);
         };
@@ -489,6 +492,39 @@ impl Runtime {
 }
 
 impl Runtime {
+    /// Record a named reconciler's authenticated proof of closure or reset and rest.
+    /// A free-form evidence reference alone cannot release an actuator.
+    pub async fn record_motion_reconciliation(
+        &self,
+        principal: &Principal,
+        action_id: &Id,
+        reply: &task_runtime_core::motion::SignedEnvelope<
+            task_runtime_core::motion::ReceiverStatusReplyV1,
+        >,
+    ) -> Result<ActionReceipt, RuntimeError> {
+        self.refuse_while_restoring()?;
+        self.map_peer(principal, Role::Reconciler).await?;
+        let (attempt, _) = self
+            .read(|tx| tx.get_action_versioned(action_id))?
+            .ok_or_else(|| from_reason(ReasonCode::InputAmbiguous))?;
+        let task = self.load_task(&attempt.task_id)?;
+        let person = self
+            .authorize(principal, Role::Reconciler, &task.org_id)
+            .await?;
+        if task.active_action_id.as_ref() != Some(action_id)
+            || attempt.adapter_id != task_runtime_core::motion::EDGE_MOTION_ADAPTER
+            || attempt.state != ActionState::ReconcileNeeded
+        {
+            return Err(from_reason(ReasonCode::ReconciliationRequired));
+        }
+        self.reconcile_motion(
+            &task.task_id,
+            &reply.payload.query_nonce_hex,
+            reply,
+            Some(person),
+        )
+        .await
+    }
     /// Checks the caller as a reconciler of the organization of the attempt, and loads the attempt
     /// and its task. The attempt must be in reconciliation, unless `allow_closed` is set.
     /// Returns the person subject of the caller.
@@ -506,6 +542,9 @@ impl Runtime {
         let person = self
             .authorize(principal, Role::Reconciler, &task.org_id)
             .await?;
+        if attempt.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER {
+            return Err(from_reason(ReasonCode::ReconciliationRequired));
+        }
         if attempt.state != ActionState::ReconcileNeeded && !allow_closed {
             return Err(error(
                 ReasonCode::InputAmbiguous,

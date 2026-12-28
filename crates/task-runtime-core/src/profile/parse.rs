@@ -82,6 +82,10 @@ pub struct EligibleTaskClasses {
 pub struct RuntimeCapabilities {
     /// Required operating system.
     pub operating_system: Option<String>,
+    /// Minimum kernel release.
+    pub kernel: Option<String>,
+    /// Required Landlock ABI.
+    pub landlock_abi: Option<String>,
     /// Required processor architecture.
     pub architecture: Option<String>,
     /// Required accelerator.
@@ -549,6 +553,8 @@ impl RuntimeCapabilities {
     fn entries(&self) -> impl Iterator<Item = (&'static str, &String)> {
         [
             ("operating_system", self.operating_system.as_ref()),
+            ("kernel", self.kernel.as_ref()),
+            ("landlock_abi", self.landlock_abi.as_ref()),
             ("architecture", self.architecture.as_ref()),
             ("accelerator", self.accelerator.as_ref()),
             ("runtime", self.runtime.as_ref()),
@@ -1138,6 +1144,8 @@ mod tests {
             ],
             ("runtime_capabilities", "") => &[
                 "operating_system",
+                "kernel",
+                "landlock_abi",
                 "architecture",
                 "accelerator",
                 "runtime",
@@ -1246,6 +1254,10 @@ mod tests {
             let document: Value = serde_json::from_slice(fixture).unwrap();
             for (member, decode, unchecked) in decoders {
                 let mut sample = document[member].clone();
+                if member == "runtime_capabilities" {
+                    sample["kernel"] = Value::from(">= 6.10");
+                    sample["landlock_abi"] = Value::from("v5");
+                }
                 if member == "withdrawal_behavior" {
                     // Every declared field is present, so a positional array has the full length.
                     sample["max_age_seconds"] = Value::from(3600);

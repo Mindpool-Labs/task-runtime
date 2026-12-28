@@ -284,6 +284,9 @@ impl DaemonConfig {
             );
         }
         let runtime = RuntimeConfig {
+            pinned_sim_actuators: Default::default(),
+            audit_storage_guard: None,
+            motion_activation_gate: None,
             authority_hardening: task_runtime_runtime::config::AuthorityHardening::Standard,
             state_dir,
             harness_command: file.harness_command,

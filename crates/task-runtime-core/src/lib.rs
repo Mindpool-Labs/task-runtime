@@ -28,6 +28,7 @@ pub mod interrupt;
 /// The wire form of the local API of the daemon.
 pub mod local_api;
 pub mod mcp;
+pub mod motion;
 pub mod org_policy;
 /// Execution assurance profile parsing, acceptance, admission, leases, and dispatch checks.
 pub mod profile;

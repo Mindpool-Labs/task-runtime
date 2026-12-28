@@ -660,7 +660,17 @@ impl Runtime {
         let state_dir = &self.inner.config.state_dir;
         let input = std::fs::read(state_dir.join("inputs").join(format!("{id}.json")))
             .map_err(|_| unavailable(format!("the input file of task {id} is missing")))?;
-        let parsed = if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
+        let parsed = if task.workflow_id == task_runtime_core::motion::EDGE_OBSERVE_WORKFLOW {
+            serde_json::json!(strict_json::from_slice::<
+                task_runtime_core::motion::EdgeObserveInputV1,
+            >(&input, StrictMode::NoFloats)
+            .map_err(from_reason)?)
+        } else if task.workflow_id == task_runtime_core::motion::EDGE_MOTION_WORKFLOW {
+            serde_json::json!(strict_json::from_slice::<
+                task_runtime_core::motion::EdgeMotionEnvelopeInputV1,
+            >(&input, StrictMode::NoFloats)
+            .map_err(from_reason)?)
+        } else if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
             // Check the stored input against its original digest. Only admission needs a live catalog.
             serde_json::json!(strict_json::from_slice::<crate::mcp::Input>(
                 &input,

@@ -28,6 +28,12 @@ pub struct EvidenceSigningKey {
 /// The settings of one runtime.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    /// Installation configuration keyed by simulator robot identifier.
+    pub pinned_sim_actuators: BTreeMap<String, task_runtime_core::motion::PinnedSimActuatorConfig>,
+    /// Override the database filesystem probe for capacity tests.
+    pub audit_storage_guard: Option<std::sync::Arc<dyn crate::motion::AuditStorageProbe>>,
+    /// Optional host activation gate checked before motion envelope challenge, open, and setpoint evaluation.
+    pub motion_activation_gate: Option<std::sync::Arc<dyn crate::motion::MotionActivationGate>>,
     /// Required proof of authority before writes.
     pub authority_hardening: AuthorityHardening,
     /// The absolute state directory. The input, output, and workspace directories lie below it.

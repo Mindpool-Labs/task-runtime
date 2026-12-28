@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0",
+  "workflow_id": "edge-motion-envelope",
+  "workflow_version": 1,
+  "input_schema_version": "1.0",
+  "result_schema_version": "1.0",
+  "action_classes": [
+    {
+      "adapter_id": "motion_envelope",
+      "version": 1
+    }
+  ],
+  "eligible_task_class": "edge-motion-envelope",
+  "task_requirements": {
+    "task_class": "edge-motion-envelope",
+    "consequence_class": "simulated-bounded-motion",
+    "data_class": "internal-code",
+    "tools": [
+      "motion_envelope"
+    ],
+    "action_classes": [
+      "motion_envelope"
+    ],
+    "needs_human_approval": false,
+    "runtime": {
+      "operating_system": "linux",
+      "architecture": "aarch64",
+      "accelerator": "none",
+      "runtime": "process",
+      "model": "none",
+      "memory": "2GiB",
+      "storage": "8GiB",
+      "network": "isolated-sim-loopback",
+      "adapter": "motion_envelope-1",
+      "kernel": ">= 6.10",
+      "landlock_abi": "v5"
+    }
+  }
+}

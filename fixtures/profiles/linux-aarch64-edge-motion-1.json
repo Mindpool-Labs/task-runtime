@@ -1,0 +1,131 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "prof_00000000000000000000000000000004",
+  "profile_version": "1.0.0",
+  "profile_digest": "sha-256:b04d47c839f86c9fb96d89b1abeff13c3fbc4801551e84d10c6e081327187387",
+  "publisher": "reference-publisher",
+  "publisher_provenance": {
+    "method": "administrator-acceptance"
+  },
+  "trust_source_ref": "none",
+  "trust_source_version": 0,
+  "status": "supported",
+  "valid_from": "2026-09-16T00:00:00.000+00:00",
+  "expires_at": "2027-09-16T00:00:00.000+00:00",
+  "withdrawal_ref": null,
+  "withdrawal_behavior": {
+    "on_withdrawn": "deny",
+    "on_unavailable": "deny",
+    "on_stale": "deny"
+  },
+  "trust_boundary": {
+    "trusted": [
+      "local-operator"
+    ],
+    "untrusted": [
+      "task-input"
+    ]
+  },
+  "isolation": {
+    "mechanism": "linux-landlock-seccomp",
+    "strength": "process-confinement",
+    "denied_routes": [
+      "physical-actuators",
+      "external-network"
+    ],
+    "residual_access": [
+      "shared-linux-kernel"
+    ],
+    "non_claims": [
+      "hardware-attestation",
+      "vm-isolation",
+      "safety-plc",
+      "cmvp-validated-fips",
+      "physical-actuation"
+    ]
+  },
+  "admission_evidence_requirements": [
+    {
+      "evidence_kind": "boot",
+      "accepted_source": "operator-file",
+      "verifier_profile": "trusted-operator-reported",
+      "expected": {
+        "constraint": "matches-instance"
+      },
+      "freshness_seconds": 3600,
+      "on_missing_or_invalid": "deny"
+    }
+  ],
+  "eligible_task_classes": {
+    "task_classes": [
+      "edge-motion-envelope"
+    ],
+    "consequence_classes": [
+      "simulated-bounded-motion"
+    ],
+    "data_classes": [
+      "internal-code"
+    ],
+    "tools": [
+      "motion_envelope"
+    ],
+    "external_action_classes": [
+      "motion_envelope"
+    ],
+    "human_approval_classes": [
+      "not-required"
+    ]
+  },
+  "runtime_capabilities": {
+    "operating_system": "linux",
+    "architecture": "aarch64",
+    "accelerator": "none",
+    "runtime": "process",
+    "model": "none",
+    "memory": "2GiB",
+    "storage": "8GiB",
+    "network": "isolated-sim-loopback",
+    "adapter": "motion_envelope-1",
+    "kernel": ">= 6.10",
+    "landlock_abi": "v5"
+  },
+  "offline_behavior": {
+    "max_lease_seconds": 60,
+    "trusted_time_rule": "monotonic-plus-boot-generation",
+    "execution_lease_owner": "local-guard",
+    "running_work_mode": "terminate",
+    "local_stop_condition": "safe-stop-motion-envelope",
+    "daemon_loss_behavior": "stop",
+    "offline_authority": {
+      "task": "local",
+      "budget": "local",
+      "approval": "local",
+      "evidence": "local",
+      "dependency": "fail-closed",
+      "expiry": "local"
+    }
+  },
+  "lifecycle_integration": {
+    "owner": "operator-file",
+    "status_source": {
+      "ref": "lifecycle.json",
+      "kind": "operator-file"
+    },
+    "drain_request_supported": true,
+    "acknowledgement_supported": true,
+    "local_enforcement_owner": "local-guard",
+    "install_upgrade_handoff": "operator-managed",
+    "prohibited_actions": [
+      "enrollment",
+      "inventory",
+      "patching",
+      "base-system-management"
+    ]
+  },
+  "operator_support": {
+    "topology": "single-host",
+    "capacity": "reference",
+    "recovery": "operator-managed",
+    "exclusions": []
+  }
+}

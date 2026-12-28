@@ -176,6 +176,9 @@ fn random_nonce() -> String {
 
 #[async_trait]
 impl CoordinatorClient for HttpCoordinatorClient {
+    fn authenticated_exchanges(&self) -> bool {
+        self.transport.is_some()
+    }
     fn coordinator_id(&self) -> &str {
         &self.config.coordinator_id
     }

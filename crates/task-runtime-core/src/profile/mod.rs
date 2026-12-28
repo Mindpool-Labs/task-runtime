@@ -12,7 +12,7 @@ pub use admission::{
     check_observation, evaluate_admission, InstanceIdentity, LifecycleInput, LifecycleStatusRead,
     ObservationFault,
 };
-pub use lease::{issue_lease, lease_check};
+pub use lease::{issue_lease, lease_check, lease_check_ms};
 pub use recheck::dispatch_recheck;
 
 pub use parse::{

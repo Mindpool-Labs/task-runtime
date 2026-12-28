@@ -147,4 +147,6 @@ fn temporary_path(target: &Path) -> Result<PathBuf, ReasonCode> {
     let count = TEMPORARY_COUNT.fetch_add(1, Ordering::SeqCst);
     Ok(parent.join(format!("{name}.{}.{count}.tmp", std::process::id())))
 }
+pub mod edge;
 pub mod target_mcp;
+pub use edge::{EdgeObserveAdapter, MotionEnvelopeAdapter};

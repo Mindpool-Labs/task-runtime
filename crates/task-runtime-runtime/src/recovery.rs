@@ -106,6 +106,29 @@ impl Runtime {
         {
             let _lock = self.ledger_lock().await;
             self.recover_open_attempts(&mut report)?;
+            // Only attempts with no possible transmission may lose a stale claim.
+            self.immediate(|tx| {
+                for owner in tx.list_actuator_locks()? {
+                    if let Some((a, _)) = tx.get_action_versioned(&owner.action_id)? {
+                        if a.attempt_id == owner.attempt_id
+                            && a.task_id == owner.task_id
+                            && matches!(
+                                a.state,
+                                ActionState::Ready
+                                    | ActionState::KnownNoEffect
+                                    | ActionState::Cancelled
+                            )
+                        {
+                            tx.release_actuator_lock(
+                                &owner.actuator_id,
+                                &owner.task_id,
+                                &owner.attempt_id,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
         self.mark_reserved_inference_unknown()?;
         self.pause_orphaned_tasks(&mut report)?;
@@ -258,7 +281,9 @@ impl Runtime {
                 acknowledgement_state: AckState::Unknown,
                 outcome_state: OutcomeState::Unknown,
                 status_query_ref: None,
-                outcome_reason_code: None,
+                outcome_reason_code: (attempt.adapter_id
+                    == task_runtime_core::motion::EDGE_MOTION_ADAPTER)
+                    .then_some(ReasonCode::OutcomeUnknown),
                 claim_disposition: AuthorityDisposition::Retained,
                 approval_disposition: if attempt.approval_ref.is_some() {
                     AuthorityDisposition::Consumed
@@ -266,7 +291,8 @@ impl Runtime {
                     AuthorityDisposition::Released
                 },
                 response_digest: None,
-                bounded_result: None,
+                bounded_result: crate::motion::MotionOutcome::recovered(attempt)
+                    .map_err(from_reason)?,
                 redaction_class: "default".to_owned(),
                 usage_settlement: crate::broker::empty_values()?,
                 reservation_disposition: ReservationDisposition::Unknown,

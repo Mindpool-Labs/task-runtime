@@ -609,6 +609,17 @@ fn restore_open_attempt(
     let (attempt, version) = tx
         .get_action_versioned(&open.action_id)?
         .ok_or(StoreError::Reason(ReasonCode::InputAmbiguous))?;
+    // A snapshot can predate a later send. Keep an unresolved attempt as
+    // an actuator hold until the receiver proves rest for the whole attempt.
+    if attempt.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER
+        && attempt.dispatch_started_at.is_none()
+    {
+        for owner in tx.list_actuator_locks()? {
+            if owner.task_id == task.task_id && owner.attempt_id == attempt.attempt_id {
+                tx.release_actuator_lock(&owner.actuator_id, &task.task_id, &attempt.attempt_id)?;
+            }
+        }
+    }
     if attempt.state != ActionState::ReconcileNeeded {
         write_unknown_receipt(runtime, tx, &attempt, actor, now)?;
         let mut next = attempt.clone();
@@ -714,7 +725,7 @@ fn write_unknown_receipt(
                     AuthorityDisposition::Released
                 },
                 response_digest: None,
-                bounded_result: None,
+                bounded_result: crate::motion::MotionOutcome::recovered(attempt)?,
                 redaction_class: "default".to_owned(),
                 usage_settlement: crate::broker::empty_values().map_err(|_| ambiguous())?,
                 reservation_disposition: ReservationDisposition::Unknown,

@@ -469,7 +469,11 @@ impl Runtime {
     /// input digest.
     fn task_context(&self, task_id: &Id) -> Result<Value, RuntimeError> {
         let task = self.load_task(task_id)?;
-        let input = if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
+        let input = if task.workflow_id == task_runtime_core::motion::EDGE_OBSERVE_WORKFLOW {
+            json!(self.edge_input::<task_runtime_core::motion::EdgeObserveInputV1>(&task)?)
+        } else if task.workflow_id == task_runtime_core::motion::EDGE_MOTION_WORKFLOW {
+            json!(self.edge_input::<task_runtime_core::motion::EdgeMotionEnvelopeInputV1>(&task)?)
+        } else if task.workflow_id == task_runtime_core::mcp::WORKFLOW {
             json!(self.mcp_input(&task)?)
         } else {
             json!(self.stored_input(&task)?)

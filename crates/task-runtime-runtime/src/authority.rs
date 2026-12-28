@@ -108,12 +108,14 @@ pub(crate) fn entries_of(values: &BudgetValues) -> Result<Vec<BudgetValue>, Runt
         .map_err(|_| error(ReasonCode::InputAmbiguous, "the budget values do not parse"))
 }
 
-/// Returns the budget that an attempt reserves: the policy operation count, and every other unit of the grant at
-/// zero. The bound is enforceable when the grant limits operations.
+/// Reserve the operation count and the exact additional unit of each edge adapter.
+/// An edge grant must bound both units under a hard cap.
 pub(crate) fn reservation_request(
     grant: &AuthorityGrant,
     rule: &PolicyRule,
     units: u64,
+    adapter: &str,
+    params: &Value,
 ) -> Result<ReservationRequest, RuntimeError> {
     if grant.bounded_tree()
         && (rule.budget_mode != BudgetMode::HardCap
@@ -123,6 +125,28 @@ pub(crate) fn reservation_request(
         return Err(from_reason(ReasonCode::UsageBoundUnenforceable));
     }
     let mut values = zero_units(grant)?;
+    use task_runtime_core::motion::*;
+    let extra = match adapter {
+        EDGE_MOTION_ADAPTER => Some((
+            "motion_setpoints",
+            params["max_setpoints"]
+                .as_u64()
+                .ok_or_else(|| from_reason(ReasonCode::InputAmbiguous))?,
+        )),
+        EDGE_OBSERVE_ADAPTER => Some(("observation_records", 1)),
+        _ => None,
+    };
+    if let Some((unit, amount)) = extra {
+        if rule.budget_mode != BudgetMode::HardCap || !values.iter().any(|v| v.unit == ACTION_UNIT)
+        {
+            return Err(from_reason(ReasonCode::UsageBoundUnenforceable));
+        }
+        values
+            .iter_mut()
+            .find(|v| v.unit == unit)
+            .ok_or_else(|| from_reason(ReasonCode::UsageBoundUnenforceable))?
+            .amount = amount;
+    }
     let enforceable_bound = values.iter().any(|entry| entry.unit == ACTION_UNIT);
     for entry in &mut values {
         if entry.unit == ACTION_UNIT {
@@ -236,7 +260,13 @@ impl Runtime {
             )
             .await?;
         self.check_context_classes(task, &grant)?;
-        let budget = reservation_request(&grant, &rule, self.operation_units(adapter_id, raw)?)?;
+        let budget = reservation_request(
+            &grant,
+            &rule,
+            self.operation_units(adapter_id, raw)?,
+            adapter_id,
+            raw,
+        )?;
         let execution_profile = self.execution_profile(task, false)?;
         let context = self.context_of(task)?;
         let core = ApprovalBindingCore::new(
@@ -332,8 +362,32 @@ impl Runtime {
             }
             return Ok(());
         }
-        if task.workflow_id != CHANGE_REVIEW {
-            return Ok(());
+        use task_runtime_core::motion::*;
+        match task.workflow_id.as_str() {
+            EDGE_OBSERVE_WORKFLOW => {
+                let input: EdgeObserveInputV1 = self.edge_input(task)?;
+                let a: EdgeObserveActionV1 = crate::motion::decode(parameters)?;
+                a.validate().map_err(from_reason)?;
+                return if a.node_id == input.node_id && input.sensor_channels.contains(&a.channel) {
+                    Ok(())
+                } else {
+                    Err(from_reason(ReasonCode::TargetDenied))
+                };
+            }
+            EDGE_MOTION_WORKFLOW => {
+                let input: EdgeMotionEnvelopeInputV1 = self.edge_input(task)?;
+                return validate_motion_action(
+                    &crate::motion::decode(parameters)?,
+                    &input,
+                    self.sim_config(&input.robot_id)?,
+                    task.external_refs
+                        .iter()
+                        .any(|r| r.coordinator_id.is_some() || r.kind == "coordination"),
+                )
+                .map_err(from_reason);
+            }
+            CHANGE_REVIEW => {}
+            _ => return Err(from_reason(ReasonCode::SchemaUnsupported)),
         }
         let input = self.stored_input(task)?;
         let merge_method = serde_json::to_value(input.merge_method).map_err(|_| {

@@ -294,6 +294,8 @@ fn parse_reason_code(value: &str) -> Option<ReasonCode> {
         "PRE_DISPATCH_INTERRUPTED" => PreDispatchInterrupted,
         "TARGET_DENIED" => TargetDenied,
         "TARGET_CONFLICT" => TargetConflict,
+        "ENVELOPE_CLOSED" => EnvelopeClosed,
+        "ENVELOPE_BOUNDS_EXCEEDED" => EnvelopeBoundsExceeded,
         "OUTCOME_UNKNOWN" => OutcomeUnknown,
         "RECONCILIATION_REQUIRED" => ReconciliationRequired,
         "QUARANTINED_RESTORE" => QuarantinedRestore,

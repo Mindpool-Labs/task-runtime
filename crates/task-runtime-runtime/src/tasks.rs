@@ -261,7 +261,10 @@ impl Runtime {
             .await?;
         if !matches!(
             request.workflow_id.as_str(),
-            CHANGE_REVIEW | task_runtime_core::mcp::WORKFLOW
+            CHANGE_REVIEW
+                | task_runtime_core::mcp::WORKFLOW
+                | task_runtime_core::motion::EDGE_MOTION_WORKFLOW
+                | task_runtime_core::motion::EDGE_OBSERVE_WORKFLOW
         ) {
             return Err(from_reason(ReasonCode::SchemaUnsupported));
         }
@@ -272,7 +275,33 @@ impl Runtime {
                 "the task identifier has no task prefix",
             ));
         }
-        let (input, refs, merge) = if request.workflow_id == task_runtime_core::mcp::WORKFLOW {
+        use task_runtime_core::motion::*;
+        let (input, refs, merge) = if matches!(
+            request.workflow_id.as_str(),
+            EDGE_OBSERVE_WORKFLOW | EDGE_MOTION_WORKFLOW
+        ) {
+            let (adapter, input) = if request.workflow_id == EDGE_OBSERVE_WORKFLOW {
+                let i: EdgeObserveInputV1 =
+                    strict_json::from_slice(&request.input, StrictMode::NoFloats)
+                        .map_err(from_reason)?;
+                i.validate().map_err(from_reason)?;
+                (EDGE_OBSERVE_ADAPTER, json!(i))
+            } else {
+                let i: EdgeMotionEnvelopeInputV1 =
+                    strict_json::from_slice(&request.input, StrictMode::NoFloats)
+                        .map_err(from_reason)?;
+                validate_motion_input(&i, self.sim_config(&i.robot_id)?).map_err(from_reason)?;
+                (EDGE_MOTION_ADAPTER, json!(i))
+            };
+            if !request.context_refs.is_empty()
+                || contract.action_classes.len() != 1
+                || contract.action_classes[0].adapter_id != adapter
+                || contract.action_classes[0].version != 1
+            {
+                return Err(from_reason(ReasonCode::SchemaUnsupported));
+            }
+            (input, vec![], None)
+        } else if request.workflow_id == task_runtime_core::mcp::WORKFLOW {
             if contract.action_classes.len() != 1
                 || contract.action_classes[0].adapter_id != task_runtime_core::mcp::ADAPTER
                 || contract.action_classes[0].version != 1
@@ -701,6 +730,9 @@ impl Runtime {
             }
             Ok(())
         })?;
+        if previous.is_some() {
+            self.stop_if_present(task_id, task_runtime_core::motion::StopReason::GrantRevoked);
+        }
         if let Some(old) = replace {
             self.inner.gateway.revoke(&old.grant_id)
         }
@@ -750,6 +782,7 @@ impl Runtime {
         }
         if target.lineage.is_some() {
             self.commit_revocation(&target, &principal_actor(principal))?;
+            self.stop_if_present(task_id, task_runtime_core::motion::StopReason::GrantRevoked);
             drop(_guard);
             self.drain_revocations().await?;
             return Ok(task);
@@ -792,6 +825,8 @@ impl Runtime {
             )?;
             Self::close_revoked_run(tx, &next, now, has_live_root)
         })?;
+        self.stop_if_present(task_id, task_runtime_core::motion::StopReason::GrantRevoked);
+        self.cancel_imported_motion(&task)?;
         self.inner.gateway.revoke(grant_id);
         drop(_guard);
         self.drain_revocations().await?;
@@ -818,6 +853,11 @@ impl Runtime {
             .authorize(principal, Role::Issuer, &task.org_id)
             .await?;
         let actor = principal_actor(principal);
+        if task.workflow_id == task_runtime_core::motion::EDGE_MOTION_WORKFLOW {
+            self.stop_if_present(task_id, task_runtime_core::motion::StopReason::Cancelled);
+            let _guard = self.handoff(task_id).lock_owned().await;
+            return self.cancel_authorized(&actor, self.load_task(task_id)?, person);
+        }
         self.cancel_authorized(&actor, task, person)
     }
 
@@ -829,6 +869,70 @@ impl Runtime {
         task: TaskRun,
         person: String,
     ) -> Result<TaskRun, RuntimeError> {
+        if task.workflow_id == task_runtime_core::motion::EDGE_MOTION_WORKFLOW {
+            self.stop_if_present(
+                &task.task_id,
+                task_runtime_core::motion::StopReason::Cancelled,
+            );
+            let now = self.time_or(task.updated_at);
+            let result = self.immediate(|tx| {
+                let current = tx
+                    .get_task(&task.task_id)?
+                    .ok_or(ReasonCode::InputAmbiguous)?;
+                if current.state.is_terminal() || current.cancel_requested_at.is_some() {
+                    return Ok(Some(current));
+                }
+                let ambiguous = if let Some(action) = &current.active_action_id {
+                    let (a, _) = tx
+                        .get_action_versioned(action)?
+                        .ok_or(ReasonCode::InputAmbiguous)?;
+                    if !matches!(
+                        a.state,
+                        ActionState::Dispatching
+                            | ActionState::Acknowledged
+                            | ActionState::ReconcileNeeded
+                    ) {
+                        return Ok(None);
+                    }
+                    true
+                } else {
+                    false
+                };
+                let state = task_transition(
+                    current.state,
+                    &TaskEvent::CancelRequested {
+                        has_ambiguous_action: ambiguous,
+                    },
+                )?;
+                let next = cancel_record(&current, state, person.clone(), now);
+                if state == TaskState::Cancelled {
+                    if let Some(l) = &current.execution_lease_ref {
+                        stop_live_lease(tx, &l.id, actor, now)?
+                    }
+                }
+                tx.update_task(&next, current.state_version)?;
+                chain(
+                    tx,
+                    "task.updated",
+                    task_object(&next.task_id)?,
+                    actor,
+                    None,
+                    now,
+                    None,
+                )?;
+                Ok(Some(next))
+            })?;
+            self.stop_if_present(
+                &task.task_id,
+                task_runtime_core::motion::StopReason::Cancelled,
+            );
+            if let Some(next) = result {
+                if next.state == TaskState::Cancelled {
+                    self.signal_run(&next.task_id)
+                }
+                return Ok(next);
+            }
+        }
         if task.state.is_terminal() || task.cancel_requested_at.is_some() {
             return Ok(task);
         }

@@ -48,6 +48,9 @@ impl Instant {
         self.0.unix_timestamp()
     }
 
+    pub(crate) fn milliseconds_until(self, later: Self) -> Option<u64> {
+        u64::try_from((later.0 - self.0).whole_milliseconds()).ok()
+    }
     /// Returns the whole seconds until a later instant.
     pub fn seconds_until(self, later: Self) -> Option<u64> {
         if later < self {

@@ -244,11 +244,12 @@ impl CoordinatorService {
     /// Applies every pending cancellation of this coordinator, and returns how many tasks it
     /// cancelled. A pending row whose task is missing, terminal, or outside the scope of its
     /// coordinator is removed without a cancel. A cancel that fails keeps its row for the next drain.
-    pub fn drain_pending_cancellations(&self) -> Result<usize, RuntimeError> {
+    pub async fn drain_pending_cancellations(&self) -> Result<usize, RuntimeError> {
         self.drain_cancellations_for(Some(&self.coordinator_id))
+            .await
     }
 
-    fn drain_cancellations_for(
+    async fn drain_cancellations_for(
         &self,
         coordinator_filter: Option<&str>,
     ) -> Result<usize, RuntimeError> {
@@ -261,9 +262,38 @@ impl CoordinatorService {
                 }
             }
             if let Ok(task_id) = Id::parse(&row.task_id) {
+                if let Some(pre) = self.runtime.read(|tx| tx.get_task(&task_id))? {
+                    if names_coordinator(&pre, &row.coordinator_id) && !pre.state.is_terminal() {
+                        let cause = if row.cause == CancelCause::CoordinatorRefused.as_str() {
+                            task_runtime_core::motion::StopReason::CoordinatorRefused
+                        } else if row.cause == CancelCause::PreflightRefused.as_str()
+                            || row.cause == CancelCause::CredentialWithdrawn.as_str()
+                        {
+                            task_runtime_core::motion::StopReason::GrantRevoked
+                        } else {
+                            task_runtime_core::motion::StopReason::Cancelled
+                        };
+                        self.runtime.stop_if_present(&task_id, cause);
+                    }
+                }
+                let _guard = self.runtime.handoff(&task_id).lock_owned().await;
                 let task = self.runtime.read(|tx| tx.get_task(&task_id))?;
                 if let Some(task) = task {
                     if names_coordinator(&task, &row.coordinator_id) && !task.state.is_terminal() {
+                        if row.cause == CancelCause::CoordinatorRefused.as_str() {
+                            self.runtime.stop_if_present(
+                                &task_id,
+                                task_runtime_core::motion::StopReason::CoordinatorRefused,
+                            );
+                        }
+                        if row.cause == CancelCause::PreflightRefused.as_str()
+                            || row.cause == CancelCause::CredentialWithdrawn.as_str()
+                        {
+                            self.runtime.stop_if_present(
+                                &task_id,
+                                task_runtime_core::motion::StopReason::GrantRevoked,
+                            );
+                        }
                         self.runtime
                             .cancel_authorized(&row.actor, task, row.actor.clone())?;
                         cancelled += 1;
@@ -287,18 +317,33 @@ impl CoordinatorService {
             .map_peer(principal, Role::CoordinatorAdapter)
             .await?;
         self.runtime.drain_revocations().await?;
-        self.drain_pending_cancellations()?;
+        self.drain_pending_cancellations().await?;
         let start = self
             .runtime
             .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
+        let sent = self.runtime.time().ok();
         let page = match self.client.poll(start, POLL_LIMIT).await {
             Ok(page) => page,
             Err(ReasonCode::CoordinatorRefused) => {
-                self.schedule_open_tasks(CancelCause::CoordinatorRefused)?;
+                self.runtime.stop_coordinator_motion(
+                    &self.coordinator_id,
+                    task_runtime_core::motion::StopReason::CoordinatorRefused,
+                );
+                self.schedule_open_tasks(CancelCause::CoordinatorRefused)
+                    .await?;
                 return Err(from_reason(ReasonCode::CoordinatorRefused));
             }
-            Err(reason) => return Err(from_reason(reason)),
+            Err(reason) => {
+                if reason == ReasonCode::CoordinatorAuthRejected {
+                    self.runtime.stop_coordinator_motion(
+                        &self.coordinator_id,
+                        crate::motion::stop_cause(reason),
+                    );
+                }
+                return Err(from_reason(reason));
+            }
         };
+        let received = self.runtime.time().ok();
         let mut report = PollReport {
             cursor: start,
             imported: 0,
@@ -325,9 +370,15 @@ impl CoordinatorService {
                 let command: task_runtime_core::coordinator::SubtreeRevocation =
                     serde_json::from_value(item.payload.clone())
                         .map_err(|_| from_reason(ReasonCode::InputAmbiguous))?;
+                let id = Id::parse(&item.unit_id).map_err(from_reason)?;
+                self.runtime
+                    .stop_if_present(&id, task_runtime_core::motion::StopReason::GrantRevoked);
                 self.runtime.inner.gateway.revoke(&command.target_grant_id);
+                self.runtime
+                    .cancel_imported_motion(&self.runtime.load_task(&id)?)?;
             }
             drop(guard);
+            self.drain_pending_cancellations().await?;
             if subtree && outcome == ImportedOutcome::Applied {
                 self.runtime.drain_revocations().await?;
             }
@@ -341,6 +392,14 @@ impl CoordinatorService {
         report.cursor = self
             .runtime
             .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
+        if let (true, Some(start), Some(end)) =
+            (self.client.authenticated_exchanges(), sent, received)
+        {
+            self.runtime
+                .inner
+                .motion
+                .healthy(&self.coordinator_id, &start, &end);
+        }
         self.flush_projections(principal).await?;
         Ok(report)
     }
@@ -403,7 +462,8 @@ impl CoordinatorService {
                 self.schedule_cancel(
                     std::slice::from_ref(&task.task_id),
                     CancelCause::PreflightRefused,
-                )?;
+                )
+                .await?;
                 Ok(Preflight::Cancelled(ReasonCode::CoordinatorDenied))
             }
             Err(ReasonCode::CoordinatorAuthRejected) => {
@@ -414,7 +474,8 @@ impl CoordinatorService {
                 self.schedule_cancel(
                     std::slice::from_ref(&task.task_id),
                     CancelCause::CoordinatorRefused,
-                )?;
+                )
+                .await?;
                 Ok(Preflight::Cancelled(ReasonCode::CoordinatorRefused))
             }
             Err(_) => {
@@ -655,7 +716,7 @@ impl CoordinatorService {
             }
             Ok(record)
         })?;
-        self.drain_cancellations_for(None)?;
+        self.drain_cancellations_for(None).await?;
         Ok(record)
     }
 
@@ -736,7 +797,6 @@ impl CoordinatorService {
             tx.advance_coordinator_cursor(&self.coordinator_id, item.feed_seq, now)?;
             Ok(verdict.outcome)
         })?;
-        self.drain_pending_cancellations()?;
         Ok(outcome)
     }
 
@@ -783,7 +843,7 @@ impl CoordinatorService {
                             )?;
                         }
                     }
-                    _ => verdict = refused(ReasonCode::CoordinatorDenied),
+                    _ => verdict = refused(ReasonCode::ItemOutOfScope),
                 }
             }
             FeedItemType::ApprovalDecision | FeedItemType::GrantDecision => {
@@ -835,15 +895,17 @@ impl CoordinatorService {
                 if !tx
                     .get_task(&task)?
                     .is_some_and(|t| names_coordinator(&t, &self.coordinator_id))
-                    || !tx.apply_subtree_command(
-                        &self.coordinator_id,
-                        &task,
-                        &command,
-                        &item.item_id,
-                        &digest,
-                        now,
-                    )?
                 {
+                    return Ok(refused(ReasonCode::ItemOutOfScope));
+                }
+                if !tx.apply_subtree_command(
+                    &self.coordinator_id,
+                    &task,
+                    &command,
+                    &item.item_id,
+                    &digest,
+                    now,
+                )? {
                     return Ok(refused(ReasonCode::CoordinatorDenied));
                 }
             }
@@ -951,7 +1013,7 @@ impl CoordinatorService {
 
     /// Records a cancellation for each listed task that is open and names this coordinator, and
     /// then applies the pending cancellations.
-    fn schedule_cancel(&self, tasks: &[Id], cause: CancelCause) -> Result<(), RuntimeError> {
+    async fn schedule_cancel(&self, tasks: &[Id], cause: CancelCause) -> Result<(), RuntimeError> {
         let now = self.runtime.time()?.instant;
         self.runtime.immediate(|tx| {
             for task_id in tasks {
@@ -969,12 +1031,12 @@ impl CoordinatorService {
             }
             Ok(())
         })?;
-        self.drain_pending_cancellations()?;
+        self.drain_pending_cancellations().await?;
         Ok(())
     }
 
     /// Records a cancellation for every open task that names this coordinator.
-    fn schedule_open_tasks(&self, cause: CancelCause) -> Result<(), RuntimeError> {
+    async fn schedule_open_tasks(&self, cause: CancelCause) -> Result<(), RuntimeError> {
         let open = self
             .runtime
             .read(|tx| tx.list_tasks_in_states(&OPEN_STATES))?;
@@ -983,10 +1045,12 @@ impl CoordinatorService {
             .filter(|task| names_coordinator(task, &self.coordinator_id))
             .map(|task| task.task_id)
             .collect();
-        self.schedule_cancel(&ids, cause)
+        self.schedule_cancel(&ids, cause).await
     }
 
     fn pause(&self, task: &TaskRun, reason: ReasonCode) -> Result<(), RuntimeError> {
+        self.runtime
+            .stop_if_present(&task.task_id, crate::motion::stop_cause(reason));
         let now = self.runtime.time()?.instant;
         self.runtime.pause_on_dependency(task, reason, now)
     }
@@ -1055,12 +1119,34 @@ fn statement_for(item: &CoordinatorFeedItem) -> Option<Result<String, ReasonCode
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AuthorityWindow {
+    pub wall: (u64, u64),
+    pub sent_mono_ms: u64,
+    pub boot: u64,
+}
 impl Runtime {
+    // The caller serializes this transition with the task handoff.
+    pub(crate) fn cancel_imported_motion(&self, task: &TaskRun) -> Result<(), RuntimeError> {
+        if task.workflow_id == task_runtime_core::motion::EDGE_MOTION_WORKFLOW
+            && task
+                .external_refs
+                .iter()
+                .any(|r| r.coordinator_id.is_some() || r.kind == "coordination")
+        {
+            self.cancel_authorized(
+                COORDINATOR_ACTOR,
+                self.load_task(&task.task_id)?,
+                COORDINATOR_ACTOR.into(),
+            )?;
+        }
+        Ok(())
+    }
     /// A feed decision records provenance. It cannot replace a live allow.
     pub(crate) async fn require_online_authority(
         &self,
         a: &task_runtime_core::records::action_intent::ActionIntent,
-    ) -> Result<Option<(u64, u64)>, RuntimeError> {
+    ) -> Result<Option<AuthorityWindow>, RuntimeError> {
         let task = self.load_task(&a.task_id)?;
         let grant = self.load_grant(&a.grant_ref.id)?;
         let origin = self.read(|tx| tx.grant_origin(grant.root_id()))?;
@@ -1099,12 +1185,46 @@ impl Runtime {
                 a.approval_binding_digest.to_string()
             }),
         };
-        let start = self.time()?.instant.unix_ms();
-        let decision = client
-            .current_authority(&query)
+        let sent = self.time()?;
+        let start = sent.instant.unix_ms();
+        let motion = a.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER;
+        if motion && !client.authenticated_exchanges() {
+            return Err(from_reason(ReasonCode::CoordinatorAuthRejected));
+        }
+        let decision = if motion {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(
+                    task_runtime_core::motion::COORDINATOR_HTTP_TIMEOUT_MS,
+                ),
+                client.current_authority(&query),
+            )
             .await
-            .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?;
-        let now = self.time()?.instant.unix_ms();
+            .map_err(|_| from_reason(ReasonCode::CoordinatorUnavailable))?
+            .map_err(from_reason)?
+        } else {
+            client
+                .current_authority(&query)
+                .await
+                .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?
+        };
+        let received = self.time()?;
+        let now = received.instant.unix_ms();
+        if motion && decision.decision != Decision::Allow {
+            return Err(from_reason(if decision.retryable {
+                ReasonCode::CoordinatorUnavailable
+            } else {
+                ReasonCode::CoordinatorDenied
+            }));
+        }
+        if motion
+            && (sent.boot_generation != received.boot_generation
+                || !matches!(
+                    received.monotonic_ms.checked_sub(sent.monotonic_ms),
+                    Some(0..=500)
+                ))
+        {
+            return Err(from_reason(ReasonCode::CoordinatorUnavailable));
+        }
         let end = decision
             .valid_until
             .map_or(u64::MAX, |v| v.saturating_mul(1000))
@@ -1112,7 +1232,16 @@ impl Runtime {
         if decision.decision != Decision::Allow || now < start || now >= end {
             return Err(from_reason(ReasonCode::AuthorityDenied));
         }
-        Ok(Some((start, end)))
+        if client.authenticated_exchanges() {
+            self.inner
+                .motion
+                .healthy(client.coordinator_id(), &sent, &received);
+        }
+        Ok(Some(AuthorityWindow {
+            wall: (start, end),
+            sent_mono_ms: sent.monotonic_ms,
+            boot: sent.boot_generation,
+        }))
     }
 }
 

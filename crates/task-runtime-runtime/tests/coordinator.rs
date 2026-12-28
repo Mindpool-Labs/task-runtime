@@ -725,6 +725,14 @@ async fn a_cancel_request_touches_only_the_task_of_its_own_coordinator() {
         "another coordinator's task is not cancelled"
     );
     assert_eq!(state_of(&fx, 316), TaskState::Cancelled);
+    for item in ["cancel-1", "cancel-2"] {
+        let row =
+            fx.h.admin
+                .read(|tx| tx.find_imported_item("coordinator-1", item))
+                .unwrap()
+                .unwrap();
+        assert_eq!(row.reason_code.as_deref(), Some("ITEM_OUT_OF_SCOPE"));
+    }
 }
 
 #[tokio::test]

@@ -83,6 +83,7 @@ type RunLocks = BTreeMap<(Id, u8), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// The shared state of one runtime.
 pub(crate) struct Inner {
+    pub(crate) motion: crate::motion::MotionEnvelopeController,
     pub(crate) confirmation: tokio::sync::Mutex<()>,
     pub(crate) gateway: crate::mcp::Gateway,
     pub(crate) store: Store,
@@ -249,6 +250,7 @@ impl Runtime {
             .map_err(from_store)?;
         Ok(Self {
             inner: Arc::new(Inner {
+                motion: crate::motion::MotionEnvelopeController::new(&store, &config)?,
                 confirmation: tokio::sync::Mutex::new(()),
                 gateway: crate::mcp::Gateway::new()?,
                 recovery_required: std::sync::atomic::AtomicBool::new(recovering),

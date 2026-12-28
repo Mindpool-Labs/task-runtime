@@ -279,6 +279,9 @@ impl Runtime {
             request_idempotency_key: request_idempotency_key.to_owned(),
             request_digest: proposal,
         };
+        if adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER {
+            self.motion_preflight(&task, &proposed).await?;
+        }
         let mut pending = proposed.clone();
         let next_state = if required {
             action_transition(ActionState::Proposed, &ActionEvent::NeedApproval)

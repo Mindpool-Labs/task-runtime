@@ -216,7 +216,12 @@ impl AuthorityGrant {
             return Err(ReasonCode::PolicyChanged);
         }
         for a in &self.actions {
-            let (adapter, method) = if self.audience == crate::mcp::ADAPTER && a.starts_with("mcp.")
+            let (adapter, method) = if (self.audience == crate::mcp::ADAPTER
+                && a.starts_with("mcp."))
+                || (self.audience == crate::motion::EDGE_MOTION_ADAPTER
+                    && a == "motion_envelope.patrol_velocity_envelope")
+                || (self.audience == crate::motion::EDGE_OBSERVE_ADAPTER
+                    && a == "edge_observe.record_observation")
             {
                 (self.audience.as_str(), a.as_str())
             } else {

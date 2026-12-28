@@ -75,6 +75,7 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
     if let Ok(service) = runtime.coordinator() {
         let applied = service
             .drain_pending_cancellations()
+            .await
             .map_err(|failure| format!("the coordinator drain failed: {}", failure.reason_code))?;
         tracing::info!(applied, "pending coordinator cancellations applied");
     }

@@ -187,6 +187,12 @@ pub enum ReasonCode {
     /// The target reported a typed conflict.
     #[error("TARGET_CONFLICT")]
     TargetConflict,
+    /// A proposal exceeds the simulation limits.
+    #[error("ENVELOPE_BOUNDS_EXCEEDED")]
+    EnvelopeBoundsExceeded,
+    /// The envelope no longer accepts setpoints.
+    #[error("ENVELOPE_CLOSED")]
+    EnvelopeClosed,
     /// The effect outcome cannot be established.
     #[error("OUTCOME_UNKNOWN")]
     OutcomeUnknown,
@@ -272,6 +278,8 @@ impl ReasonCode {
             | Self::Accepted
             | Self::Admitted
             | Self::LeaseActive
+            | Self::EnvelopeClosed
+            | Self::EnvelopeBoundsExceeded
             | Self::NormalStop => Retry::NotRetryable,
             Self::OrgPolicyConflict
             | Self::OrgPolicyOpenReservations
@@ -374,7 +382,8 @@ impl ReasonCode {
             Self::PreDispatchCheckDenied | Self::PreDispatchInterrupted => {
                 "The attempt is known no-effect only when no `Dispatching` marker exists. Read the exact underlying reason, settle cost independently, and obtain fresh authority before an allowed retry."
             }
-            Self::TargetDenied | Self::TargetConflict => {
+            Self::EnvelopeClosed | Self::EnvelopeBoundsExceeded => "An envelope cannot resume after a stop.",
+Self::TargetDenied | Self::TargetConflict => {
                 "Follow the typed adapter policy; do not generalize as transient."
             }
             Self::OutcomeUnknown | Self::ReconciliationRequired => {
@@ -699,11 +708,21 @@ mod tests {
             (ReasonCode::Accepted, "ACCEPTED", Retry::NotRetryable),
             (ReasonCode::Admitted, "ADMITTED", Retry::NotRetryable),
             (ReasonCode::LeaseActive, "LEASE_ACTIVE", Retry::NotRetryable),
+            (
+                ReasonCode::EnvelopeBoundsExceeded,
+                "ENVELOPE_BOUNDS_EXCEEDED",
+                Retry::NotRetryable,
+            ),
+            (
+                ReasonCode::EnvelopeClosed,
+                "ENVELOPE_CLOSED",
+                Retry::NotRetryable,
+            ),
             (ReasonCode::NormalStop, "NORMAL_STOP", Retry::NotRetryable),
         ];
         // This count guards row drift, not variant coverage: it counts `rows`, not the enum, so a
         // variant added without a row here is still untested. Add the row when adding a variant.
-        assert_eq!(rows.len(), 58);
+        assert_eq!(rows.len(), 60);
         for (reason, spelling, retry) in rows {
             assert_eq!(reason.to_string(), spelling);
             assert_eq!(

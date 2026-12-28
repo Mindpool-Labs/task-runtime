@@ -586,6 +586,10 @@ pub trait TargetStatus: Send + Sync {
 /// decision that it applies on its own.
 #[async_trait]
 pub trait CoordinatorClient: Send + Sync {
+    /// True when successful exchanges use signed requests over verified transport.
+    fn authenticated_exchanges(&self) -> bool {
+        false
+    }
     /// Returns the identifier of the coordinator that this client talks to.
     fn coordinator_id(&self) -> &str;
     /// Returns the capabilities of this client.

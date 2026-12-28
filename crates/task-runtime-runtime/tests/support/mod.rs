@@ -305,6 +305,9 @@ pub fn runtime_config(state_dir: PathBuf, message_overhead_units: u64) -> Runtim
     );
     let evidence_export_dir = state_dir.parent().map(|parent| parent.join("bundles"));
     RuntimeConfig {
+        pinned_sim_actuators: Default::default(),
+        audit_storage_guard: None,
+        motion_activation_gate: None,
         authority_hardening: task_runtime_runtime::config::AuthorityHardening::Standard,
         state_dir,
         harness_command: vec!["/usr/bin/true".to_owned()],

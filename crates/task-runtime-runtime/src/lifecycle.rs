@@ -152,10 +152,15 @@ impl Runtime {
         if !outcome.drain {
             return Ok(outcome);
         }
+        self.stop_all_motion(task_runtime_core::motion::StopReason::LifecycleDrain);
         let selected = self.drainable()?;
         let mut work = Vec::with_capacity(selected.len());
         for (task, lease) in &selected {
             let _guard = self.handoff(&task.task_id).lock_owned().await;
+            self.stop_if_present(
+                &task.task_id,
+                task_runtime_core::motion::StopReason::LifecycleDrain,
+            );
             let now = self.time_or(lease.issued_at);
             let requested = if lease.drain_state == DrainState::None && !ended(task) {
                 self.record_drain_request(&lease.lease_id, generation, now)
@@ -272,6 +277,10 @@ impl Runtime {
         outcome: &mut LifecyclePollReport,
     ) -> Result<(), RuntimeError> {
         let task_id = &task.task_id;
+        self.stop_if_present(
+            task_id,
+            task_runtime_core::motion::StopReason::LifecycleDrain,
+        );
         let ended = ended(task);
         let state = if lease.drain_state == DrainState::None {
             DrainState::Requested

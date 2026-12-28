@@ -115,7 +115,7 @@ impl From<RuntimeError> for Halt {
 }
 
 /// What the dispatch needs from the checks before its intent.
-struct Prepared {
+pub(crate) struct Prepared {
     adapter: Arc<dyn ActionAdapter>,
     credential_ref: Option<String>,
     reservation: ReservationRequest,
@@ -138,6 +138,27 @@ struct Answer {
 }
 
 impl Answer {
+    fn success(unit: &str, amount: u64) -> Self {
+        Self {
+            acknowledgement: AckState::Accepted,
+            outcome: OutcomeState::Succeeded,
+            next_state: ActionState::Succeeded,
+            usage: Some(
+                BudgetValues::new(vec![
+                    BudgetValue {
+                        unit: crate::authority::ACTION_UNIT.into(),
+                        amount: 1,
+                    },
+                    BudgetValue {
+                        unit: unit.into(),
+                        amount,
+                    },
+                ])
+                .expect("two distinct bounded units"),
+            ),
+            ..Self::unknown()
+        }
+    }
     /// The answer of a target that gave no outcome that the runtime can record.
     fn unknown() -> Self {
         Self {
@@ -252,12 +273,26 @@ impl Runtime {
         action_id: &Id,
         mut call: Option<&mut crate::mcp::Call>,
     ) -> Result<ActionReceipt, RuntimeError> {
+        let (marked, prepared, permit) = self
+            .begin_dispatch(task_id, action_id, call.as_deref_mut(), false)
+            .await?;
+        self.send_and_record(&marked, &prepared, call, permit).await
+    }
+    pub(crate) async fn begin_dispatch(
+        &self,
+        task_id: &Id,
+        action_id: &Id,
+        call: Option<&mut crate::mcp::Call>,
+        motion: bool,
+    ) -> Result<(ActionIntent, Prepared, crate::ledger::SendPermit), RuntimeError> {
         self.refuse_while_restoring()?;
         let task = self.load_task(task_id)?;
         let (attempt, version) = self
             .read(|tx| tx.get_action_versioned(action_id))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the action is not stored"))?;
-        if (attempt.adapter_id == task_runtime_core::mcp::ADAPTER) != call.is_some() {
+        if (attempt.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER) != motion
+            || (attempt.adapter_id == task_runtime_core::mcp::ADAPTER) != call.is_some()
+        {
             return Err(from_reason(ReasonCode::GrantMissing));
         }
         if attempt.task_id != task.task_id {
@@ -307,6 +342,7 @@ impl Runtime {
         }
         let recorded = match self.inner.store.immediate(|tx| {
             self.restrict_votes(tx, &attempt)?;
+            self.inner.motion.audit.check(tx, 1)?;
             tx.record_verified_intent(&intent)
         }) {
             Ok(outcome) => outcome,
@@ -332,12 +368,7 @@ impl Runtime {
         }
 
         let (marked, confirmation) = match self
-            .mark(
-                &committed,
-                committed_version,
-                &recorded.reservation,
-                call.as_deref_mut(),
-            )
+            .mark(&committed, committed_version, &recorded.reservation, call)
             .await
         {
             Ok(marked) => marked,
@@ -364,7 +395,7 @@ impl Runtime {
                 return Err(e);
             }
         };
-        self.send_and_record(&marked, &prepared, call, permit).await
+        Ok((marked, prepared, permit))
     }
 
     /// Retries an action whose current attempt is known to have had no effect, and returns the
@@ -615,6 +646,8 @@ impl Runtime {
             &grant,
             &rule,
             self.operation_units(&attempt.adapter_id, attempt.canonical_parameters.as_value())?,
+            &attempt.adapter_id,
+            attempt.canonical_parameters.as_value(),
         )?;
         let adapter = self
             .inner
@@ -666,8 +699,12 @@ impl Runtime {
             .await
             .map_err(from_reason)?;
         check_trust_source(&acceptance, &trust)?;
-        if attempt.adapter_id == task_runtime_core::mcp::ADAPTER
-            || (self.strict().is_some() && adapter.broker_managed_credentials())
+        if matches!(
+            attempt.adapter_id.as_str(),
+            task_runtime_core::motion::EDGE_MOTION_ADAPTER
+                | task_runtime_core::motion::EDGE_OBSERVE_ADAPTER
+                | task_runtime_core::mcp::ADAPTER
+        ) || (self.strict().is_some() && adapter.broker_managed_credentials())
         {
             return Ok(Prepared {
                 adapter,
@@ -731,7 +768,10 @@ impl Runtime {
 
     /// Returns the current acceptance of the profile of the task, which must accept it. A
     /// withdrawal or a rejection is named as such, before any digest comparison can hide it.
-    fn accepted_now(&self, task: &TaskRun) -> Result<ExecutionProfileAcceptance, RuntimeError> {
+    pub(crate) fn accepted_now(
+        &self,
+        task: &TaskRun,
+    ) -> Result<ExecutionProfileAcceptance, RuntimeError> {
         let profile = task
             .execution_profile_ref
             .as_ref()
@@ -814,6 +854,24 @@ impl Runtime {
         let lock = self.ledger_lock().await;
         match self.inner.store.immediate(|tx| {
             self.restrict_votes(tx, committed)?;
+            if committed.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER {
+                let action: task_runtime_core::motion::MotionEnvelopeActionV1 =
+                    crate::motion::decode(committed.canonical_parameters.as_value())
+                        .map_err(|e| StoreError::Reason(e.reason_code))?;
+                let actuator = self
+                    .sim_config(&action.robot_id)
+                    .map_err(|e| StoreError::Reason(e.reason_code))?
+                    .actuator_id();
+                if !tx.get_actuator_lock(&actuator)?.is_some_and(|l| {
+                    l.task_id == committed.task_id
+                        && l.action_id == committed.action_id
+                        && l.attempt_id == committed.attempt_id
+                        && l.state == "Opening"
+                        && l.envelope_id.is_some()
+                }) {
+                    return Err(ReasonCode::TargetConflict.into());
+                }
+            }
             let mut result = tx.commit_marker(&request)?;
             if let MarkerOutcome::Denied {
                 attempt, receipt, ..
@@ -1010,7 +1068,7 @@ impl Runtime {
         mut permit: crate::ledger::SendPermit,
     ) -> Result<ActionReceipt, RuntimeError> {
         permit.online_until = match self.require_online_authority(marked).await {
-            Ok(expiry) => expiry,
+            Ok(expiry) => expiry.map(|w| w.wall),
             Err(e) => {
                 let _lock = self.ledger_lock().await;
                 self.record_answer(marked, &Answer::not_sent(e.reason_code))?;
@@ -1039,10 +1097,13 @@ impl Runtime {
         let _lock = self.ledger_lock().await;
         match self.record_answer(marked, &answer) {
             Ok(receipt) => {
-                if answer.outcome != OutcomeState::Unknown
+                if receipt.outcome_state != OutcomeState::Unknown
                     && self.governed(&marked.task_id, marked.run_epoch)?
                 {
-                    self.settle_effect(marked, answer.outcome == OutcomeState::KnownNoEffect)?;
+                    self.settle_effect(
+                        marked,
+                        receipt.outcome_state == OutcomeState::KnownNoEffect,
+                    )?;
                 }
                 Ok(receipt)
             }
@@ -1131,6 +1192,9 @@ impl Runtime {
             Ok(p) => p,
             Err(e) => return Answer::not_sent(e),
         };
+        if marked.adapter_id == task_runtime_core::motion::EDGE_OBSERVE_ADAPTER {
+            return Answer::success("observation_records", 1);
+        }
         Answer::of(
             crate::governance::handoff_once(
                 _guard,
@@ -1149,10 +1213,43 @@ impl Runtime {
     }
 
     /// Writes the receipt of an answer, its settlement, and the task, in one transaction.
+    pub(crate) async fn motion_receipt(
+        &self,
+        a: &ActionIntent,
+        result: crate::motion::MotionOutcome,
+    ) -> Result<ActionReceipt, RuntimeError> {
+        let _ledger = self.ledger_lock().await;
+        let mut answer = if result.unsent {
+            Answer::not_sent(ReasonCode::PreDispatchInterrupted)
+        } else if let Some(n) = result.amount {
+            Answer::success("motion_setpoints", n)
+        } else {
+            Answer::unknown()
+        };
+        answer.reason = Some(if answer.next_state == ActionState::ReconcileNeeded {
+            ReasonCode::OutcomeUnknown
+        } else {
+            result
+                .cause
+                .map(crate::motion::stop_code)
+                .unwrap_or(ReasonCode::OutcomeUnknown)
+        });
+        answer.response_digest = result.reply_digest.clone();
+        answer.bounded_result = Some(result.bounded_result().map_err(from_reason)?);
+        self.record_answer_for(a, &answer, Some(&result))
+    }
     fn record_answer(
         &self,
         marked: &ActionIntent,
         answer: &Answer,
+    ) -> Result<ActionReceipt, RuntimeError> {
+        self.record_answer_for(marked, answer, None)
+    }
+    fn record_answer_for(
+        &self,
+        marked: &ActionIntent,
+        answer: &Answer,
+        motion: Option<&crate::motion::MotionOutcome>,
     ) -> Result<ActionReceipt, RuntimeError> {
         let now = self.time_or(
             marked
@@ -1183,7 +1280,9 @@ impl Runtime {
             (Settlement::Unknown, empty_values()?, disposition)
         };
         let ambiguous = answer.next_state == ActionState::ReconcileNeeded;
-        let task = if answer.next_state == ActionState::Acknowledged {
+        let task = if answer.next_state == ActionState::Acknowledged
+            || marked.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER
+        {
             None
         } else {
             self.task_update(marked, now, ambiguous)?
@@ -1224,6 +1323,21 @@ impl Runtime {
             durable_at: now,
             evidence_refs: Vec::new(),
         };
+        if marked.state == ActionState::ReconcileNeeded
+            && marked.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER
+        {
+            let (prior, _) = self
+                .read(|tx| tx.get_receipt_for(&marked.action_id, &marked.attempt_id))?
+                .ok_or_else(|| from_reason(ReasonCode::ReconciliationRequired))?;
+            receipt.receipt_id = prior.receipt_id;
+            receipt.bounded_result = prior.bounded_result.or(receipt.bounded_result);
+            receipt.observed_at = now.max(prior.observed_at);
+            receipt.durable_at = now.max(prior.durable_at);
+            receipt.outcome_reason_code = prior
+                .outcome_reason_code
+                .or(Some(ReasonCode::OutcomeUnknown));
+            receipt.acknowledgement_state = prior.acknowledgement_state;
+        }
         self.read(|tx| tx.attach_mcp(&mut receipt))?;
         let request = ReceiptRequest {
             receipt: receipt.clone(),
@@ -1234,7 +1348,45 @@ impl Runtime {
             actor: RUNTIME_ACTOR.to_owned(),
             now,
         };
-        self.record_signed_outcome(&request).map_err(from_store)?;
+        use task_runtime_core::motion::*;
+        match marked.adapter_id.as_str() {
+            EDGE_MOTION_ADAPTER => {
+                let mut request = request;
+                if let Some(operator) = motion.and_then(|m| m.operator.as_ref()) {
+                    request.actor = operator.clone();
+                }
+                self.commit_motion_receipt(marked, request, motion.and_then(|m| m.cause))?
+            }
+            EDGE_OBSERVE_ADAPTER if answer.next_state == ActionState::Succeeded => {
+                let a: EdgeObserveActionV1 =
+                    crate::motion::decode(marked.canonical_parameters.as_value())?;
+                let input: EdgeObserveInputV1 =
+                    self.edge_input(&self.load_task(&marked.task_id)?)?;
+                let result = self.immediate(|tx| {
+                    tx.record_edge_observation(
+                        &marked.task_id,
+                        marked.run_epoch,
+                        a.seq,
+                        &a.node_id,
+                        &a.channel,
+                        &a.reading_digest,
+                        input.max_records_per_epoch,
+                        now,
+                    )?;
+                    tx.record_receipt(&request)?;
+                    self.log_outcome(tx, &receipt, now)
+                });
+                if let Err(e) = result {
+                    if e.reason_code == ReasonCode::TargetConflict {
+                        return self.record_answer(marked, &Answer::not_sent(e.reason_code));
+                    }
+                    return Err(e);
+                }
+            }
+            _ => {
+                self.record_signed_outcome(&request).map_err(from_store)?;
+            }
+        }
         Ok(receipt)
     }
 

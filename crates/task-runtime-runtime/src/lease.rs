@@ -146,6 +146,7 @@ impl Runtime {
         } else {
             reason
         };
+        self.stop_if_present(task_id, crate::motion::stop_cause(reason));
         let changed = match task.state {
             TaskState::Running | TaskState::PausedApproval => {
                 let task = match self.close_unsent_attempt(RUNTIME_ACTOR, &task, now) {
@@ -235,6 +236,43 @@ impl Runtime {
                         invalid.push(root);
                     }
                 }
+            }
+        }
+        if task.workflow_id == task_runtime_core::motion::EDGE_MOTION_WORKFLOW {
+            if let Some(action) = &task.active_action_id {
+                let active = async {
+                    let (a, _) = self
+                        .read(|tx| tx.get_action_versioned(action))?
+                        .ok_or_else(|| crate::error::from_reason(ReasonCode::GrantMissing))?;
+                    let grant = self.load_grant(&a.grant_ref.id)?;
+                    if grant.grant_digest != a.grant_ref.digest
+                        || !task.grant_ids.contains(grant.root_id())
+                    {
+                        return Err(crate::error::from_reason(ReasonCode::GrantRevoked));
+                    }
+                    self.admit_grant(&grant).await
+                }
+                .await;
+                if let Err(e) = active {
+                    live = false;
+                    reason = e.reason_code;
+                }
+            }
+        }
+        if !live || !invalid.is_empty() {
+            self.stop_if_present(&id, crate::motion::stop_cause(reason));
+        }
+        if matches!(
+            reason,
+            ReasonCode::GrantRevoked
+                | ReasonCode::GrantExpired
+                | ReasonCode::CoordinatorRefused
+                | ReasonCode::CoordinatorDenied
+        ) && (!live || !invalid.is_empty())
+        {
+            self.cancel_imported_motion(&task)?;
+            if self.load_task(&id)?.cancel_requested_at.is_some() {
+                return Ok(());
             }
         }
         if !live {

@@ -109,7 +109,10 @@ pub struct SystemTrustedTime {
     max_skew_ms: u64,
     boot_generation: u64,
     boot_ref: String,
+    #[cfg(not(target_os = "linux"))]
     started: std::time::Instant,
+    #[cfg(target_os = "linux")]
+    started: u64,
     state: Mutex<ClockState>,
 }
 
@@ -128,7 +131,10 @@ impl SystemTrustedTime {
             max_skew_ms,
             boot_generation: boot_generation(&boot_ref),
             boot_ref,
+            #[cfg(not(target_os = "linux"))]
             started: std::time::Instant::now(),
+            #[cfg(target_os = "linux")]
+            started: boot_ms()?,
             state: Mutex::new(ClockState::default()),
         })
     }
@@ -143,6 +149,11 @@ impl SystemTrustedTime {
             .map_err(|_| ReasonCode::TrustedTimeUncertain)?;
         Ok(TimeReading {
             instant: instant_from_duration(since_epoch)?,
+            #[cfg(target_os = "linux")]
+            monotonic_ms: boot_ms()?
+                .checked_sub(self.started)
+                .ok_or(ReasonCode::TrustedTimeUncertain)?,
+            #[cfg(not(target_os = "linux"))]
             monotonic_ms: u64::try_from(self.started.elapsed().as_millis())
                 .map_err(|_| ReasonCode::TrustedTimeUncertain)?,
             boot_generation: self.boot_generation,
@@ -262,4 +273,11 @@ fn non_empty(text: String) -> Result<String, ReasonCode> {
     } else {
         Ok(trimmed.to_owned())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn boot_ms() -> Result<u64, ReasonCode> {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    u64::try_from(i128::from(t.tv_sec) * 1000 + i128::from(t.tv_nsec) / 1_000_000)
+        .map_err(|_| ReasonCode::TrustedTimeUncertain)
 }

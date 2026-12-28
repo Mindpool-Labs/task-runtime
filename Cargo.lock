@@ -1486,6 +1486,7 @@ dependencies = [
  "neuronedge-os-crypto-fips",
  "rand 0.10.2",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

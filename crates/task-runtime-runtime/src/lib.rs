@@ -26,6 +26,7 @@ pub mod inspect;
 pub mod lease;
 pub mod lifecycle;
 mod mcp;
+pub mod motion;
 mod org_policy;
 pub mod profiles;
 pub mod reconcile;

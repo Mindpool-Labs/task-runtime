@@ -230,11 +230,13 @@ impl Runtime {
             actor: subject,
             now,
         };
-        self.inner
+        let result = self
+            .inner
             .store
             .withdraw_profile(&request)
-            .map(|result| result.acceptance)
-            .map_err(from_store)
+            .map_err(from_store)?;
+        self.stop_profile(profile_id, profile_version);
+        Ok(result.acceptance)
     }
 
     /// Lists the execution profile of each configured workflow, with its current decision. Any

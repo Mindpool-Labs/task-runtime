@@ -61,6 +61,8 @@ fn the_schema_holds_every_table() {
     for table in [
         "acceptances",
         "actions",
+        "actuator_locks",
+        "edge_observations",
         "admission_evidence",
         "approval_requests",
         "approvals",
@@ -104,7 +106,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -114,7 +116,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 12)
+        .pragma_update(None, "user_version", 13)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -202,7 +204,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 11);
+    assert_eq!(store.schema_version().unwrap(), 12);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -220,7 +222,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -287,7 +289,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 11);
+    assert_eq!(store.schema_version().unwrap(), 12);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -300,7 +302,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
 
 fn undo_org_schema(db: &Connection) {
     db.execute_batch(
-        "DROP TABLE hardware_no_send_closures; DROP TABLE action_hardware_provenance;
+        "DROP TABLE actuator_locks; DROP TABLE edge_observations; DROP TABLE hardware_no_send_closures; DROP TABLE action_hardware_provenance;
 DROP TABLE neuron_epoch_base; DROP TABLE neuron_receipt_archive;
 DROP TABLE hardware_authorizations; DROP TABLE hardware_key_counters;
 DROP TABLE neuronedge_os_receipts; DROP TABLE neuron_live_state;
