@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use task_runtime_core::coordinator::{
     ApprovalRequestBody, AuthorityDecision, AuthorityQuery, DefenseTelemetryBatch,
     DefenseTelemetryReply, ExportHeadAnchorError, ExportHeadChallengeReply, FeedPage,
-    GrantRequestBody, ProjectionBatch, ProjectionReply, SubmitExportHeadAnchorReply,
+    GrantRequestBody, ProjectionBatch, ProjectionReply, RevocationDirectiveFeedPage,
+    RevocationPollError, SubmitExportHeadAnchorReply,
 };
 use task_runtime_core::digest::Digest;
 use task_runtime_core::ids::Id;
@@ -604,6 +605,14 @@ pub trait CoordinatorClient: Send + Sync {
     fn coordinator_id(&self) -> &str;
     /// Returns the capabilities of this client.
     fn capabilities(&self) -> Capabilities;
+    /// Discover and poll the optional relay directly.
+    async fn poll_revocation_directives(
+        &self,
+        _after_epoch: u64,
+        _limit: u32,
+    ) -> Result<RevocationDirectiveFeedPage, RevocationPollError> {
+        Err(RevocationPollError::UnsupportedByCoordinator)
+    }
     /// Reads the feed after a position, up to `limit` items.
     async fn poll(&self, after: u64, limit: u32) -> Result<FeedPage, ReasonCode>;
     /// Submits an approval request.

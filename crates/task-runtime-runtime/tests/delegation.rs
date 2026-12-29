@@ -566,3 +566,32 @@ async fn root_change_pauses_a_bounded_run_and_resumes_with_the_replacement() {
     assert_eq!(resumed.task.run_epoch, started.task.run_epoch + 1);
     assert_eq!(resumed.task.grant_ids, vec![next.grant_id]);
 }
+
+#[tokio::test]
+async fn scoped_revocation_covers_delegated_grants_missing_from_the_task_list() {
+    let (h, root, channel) = setup().await;
+    let (leaf, _) = h
+        .runtime
+        .spawn_child(&channel, &child(0, 1), "leaf")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.task(&root.task_id).unwrap().grant_ids,
+        vec![root.grant_id.clone()]
+    );
+    assert_eq!(
+        h.runtime
+            .revoke_active_grants_scoped(
+                ORG,
+                std::slice::from_ref(&root.task_id),
+                "incident",
+                "host"
+            )
+            .await
+            .unwrap(),
+        2
+    );
+    for id in [&root.grant_id, &leaf.grant_id] {
+        assert!(h.admin.read(|tx| tx.is_tombstoned(id)).unwrap());
+    }
+}

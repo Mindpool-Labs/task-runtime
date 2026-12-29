@@ -24,8 +24,30 @@ pub enum StrictMode {
 /// Reads JSON after rejecting ambiguous or disallowed lexical forms.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8], mode: StrictMode) -> Result<T, ReasonCode> {
     validate_number_ranges(bytes)?;
+    decode(
+        bytes,
+        StrictValueSeed {
+            mode,
+            check_integer_range: true,
+        },
+    )
+}
+
+/// Check object shapes and duplicate keys throughout a batch. The typed envelope
+/// and each individual item must enforce their own numeric ranges.
+pub(crate) fn from_batch_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ReasonCode> {
+    decode(
+        bytes,
+        StrictValueSeed {
+            mode: StrictMode::FloatsAllowed,
+            check_integer_range: false,
+        },
+    )
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8], seed: StrictValueSeed) -> Result<T, ReasonCode> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let value = StrictValueSeed { mode }
+    let value = seed
         .deserialize(&mut deserializer)
         .map_err(|_| ReasonCode::InputAmbiguous)?;
     deserializer.end().map_err(|_| ReasonCode::InputAmbiguous)?;
@@ -113,6 +135,7 @@ pub fn to_vec<T: Serialize>(value: &T) -> Vec<u8> {
 #[derive(Clone, Copy)]
 struct StrictValueSeed {
     mode: StrictMode,
+    check_integer_range: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for StrictValueSeed {
@@ -122,15 +145,11 @@ impl<'de> DeserializeSeed<'de> for StrictValueSeed {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(StrictValueVisitor { mode: self.mode })
+        deserializer.deserialize_any(self)
     }
 }
 
-struct StrictValueVisitor {
-    mode: StrictMode,
-}
-
-impl<'de> Visitor<'de> for StrictValueVisitor {
+impl<'de> Visitor<'de> for StrictValueSeed {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -142,7 +161,7 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        if value.unsigned_abs() <= MAX_INTEGER {
+        if !self.check_integer_range || value.unsigned_abs() <= MAX_INTEGER {
             Ok(Value::Number(Number::from(value)))
         } else {
             Err(E::custom(ReasonCode::InputAmbiguous))
@@ -150,7 +169,7 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     }
 
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        if value <= MAX_INTEGER {
+        if !self.check_integer_range || value <= MAX_INTEGER {
             Ok(Value::Number(Number::from(value)))
         } else {
             Err(E::custom(ReasonCode::InputAmbiguous))
@@ -189,7 +208,7 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     where
         D: Deserializer<'de>,
     {
-        StrictValueSeed { mode: self.mode }.deserialize(deserializer)
+        self.deserialize(deserializer)
     }
 
     fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
@@ -197,7 +216,7 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         A: SeqAccess<'de>,
     {
         let mut values = Vec::new();
-        while let Some(value) = sequence.next_element_seed(StrictValueSeed { mode: self.mode })? {
+        while let Some(value) = sequence.next_element_seed(self)? {
             values.push(value);
         }
         Ok(Value::Array(values))
@@ -213,7 +232,7 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
             if !keys.insert(key.clone()) {
                 return Err(serde::de::Error::custom("repeated object key"));
             }
-            let value = object.next_value_seed(StrictValueSeed { mode: self.mode })?;
+            let value = object.next_value_seed(self)?;
             values.insert(key, value);
         }
         Ok(Value::Object(values))

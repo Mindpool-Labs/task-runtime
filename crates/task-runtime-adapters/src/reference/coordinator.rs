@@ -18,9 +18,9 @@ use task_runtime_core::base64::url_encode;
 use task_runtime_core::coordinator::{
     read_anchor_reply, read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery,
     DefenseTelemetryBatch, DefenseTelemetryReply, ExportHeadAnchorError, ExportHeadChallengeReply,
-    FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply, SubmitExportHeadAnchorReply,
-    DEFENSE_TELEMETRY_CAPABILITY, EXPORT_HEAD_ANCHOR_CAPABILITY, GRANT_TTL_RANGE,
-    SINKHOLE_TELEMETRY_CAPABILITY,
+    FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply, RevocationDirectiveFeedPage,
+    RevocationPollError, SubmitExportHeadAnchorReply, DEFENSE_TELEMETRY_CAPABILITY,
+    EXPORT_HEAD_ANCHOR_CAPABILITY, GRANT_TTL_RANGE, SINKHOLE_TELEMETRY_CAPABILITY,
 };
 use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::reason::ReasonCode;
@@ -28,6 +28,7 @@ use task_runtime_core::rfc9421::{sign, RequestParts, SignatureParams};
 use task_runtime_core::strict_json;
 use task_runtime_core::workspace_coord::{PublishTakeoverDescriptorBody, WorkspaceFeedPage};
 
+const REVOCATIONS: &str = "/v1/coordination/revocation-directives";
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 const WINDOW_SECONDS: i64 = 60;
@@ -145,7 +146,11 @@ impl HttpCoordinatorClient {
             target,
             body,
             self.config.timeout_ms,
-            MAX_RESPONSE_BYTES,
+            if path == REVOCATIONS {
+                task_runtime_core::coordinator::MAX_REVOCATION_FEED_BYTES as u64
+            } else {
+                MAX_RESPONSE_BYTES
+            },
         )
         .with_header("Content-Digest", &fields.content_digest)?
         .with_header("Signature-Input", &fields.signature_input)?
@@ -203,6 +208,25 @@ impl CoordinatorClient for HttpCoordinatorClient {
         } else {
             Capabilities::none()
         }
+    }
+
+    async fn poll_revocation_directives(
+        &self,
+        after_epoch: u64,
+        limit: u32,
+    ) -> Result<RevocationDirectiveFeedPage, RevocationPollError> {
+        if !(1..=20).contains(&limit) {
+            return Err(RevocationPollError::Transport(ReasonCode::InputAmbiguous));
+        }
+        let query = format!("after_epoch={after_epoch}&limit={limit}");
+        let response = self
+            .exchange(HttpMethod::Get, REVOCATIONS, Some(&query), None)
+            .await
+            .map_err(RevocationPollError::Transport)?;
+        task_runtime_core::coordinator::parse_revocation_feed_response(
+            response.status,
+            &response.body,
+        )
     }
 
     async fn poll(&self, after: u64, limit: u32) -> Result<FeedPage, ReasonCode> {
@@ -449,6 +473,26 @@ mod tests {
             c.request_export_head_challenge().await.unwrap_err(),
             unavailable
         );
+    }
+
+    #[tokio::test]
+    async fn revocation_poll_discovers_the_route_directly() {
+        let (client, transport) = client(vec![ok(404, "")]);
+        for limit in [0, 21] {
+            assert!(client.poll_revocation_directives(42, limit).await.is_err());
+        }
+        assert_eq!(
+            client.poll_revocation_directives(42, 20).await,
+            Err(RevocationPollError::UnsupportedByCoordinator)
+        );
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].method, HttpMethod::Get);
+        assert_eq!(
+            sent[0].path,
+            "/v1/coordination/revocation-directives?after_epoch=42&limit=20"
+        );
+        assert!(!header(&sent[0].headers, "Signature").is_empty());
     }
 
     #[tokio::test]

@@ -787,13 +787,15 @@ impl ActiveMotionEnvelope {
     }
 }
 impl Runtime {
-    pub(crate) fn stop_tenant_motion(&self, tenant: &neuronedge_os_types::TenantId) {
-        let slots = lock(&self.inner.motion.slots).clone();
-        for (id, slot) in slots {
-            if lock(&slot).intent.org_id.as_str() == tenant.as_str() {
-                self.stop_if_present(&id, StopReason::Cancelled);
-            }
+    /// Stop live motion for this tenant without database access.
+    pub fn stop_tenant_motion(&self, org_id: &neuronedge_os_types::TenantId) {
+        let ids: Vec<_> = lock(&self.inner.motion.slots).keys().cloned().collect();
+        for id in ids {
+            self.stop_task_motion_for_org(&id, org_id.as_str(), StopReason::Cancelled);
         }
+    }
+    pub(crate) fn stop_task_motion_for_org(&self, id: &Id, org_id: &str, cause: StopReason) {
+        let _ = self.request_scoped_stop(id, cause, Some(org_id));
     }
     pub(crate) fn stop_coordinator_motion(&self, coordinator: &str, cause: StopReason) {
         let slots = lock(&self.inner.motion.slots).clone();
@@ -834,8 +836,19 @@ impl Runtime {
     }
     /// Close once. Every caller gets the same terminal bytes, even after a competing stop.
     pub fn request_stop_envelope(&self, id: &Id, cause: StopReason) -> Result<Command> {
+        self.request_scoped_stop(id, cause, None)
+    }
+    fn request_scoped_stop(
+        &self,
+        id: &Id,
+        cause: StopReason,
+        org_id: Option<&str>,
+    ) -> Result<Command> {
         let slot = self.inner.motion.slot(id)?;
         let mut e = lock(&slot);
+        if org_id.is_some_and(|org| org != e.intent.org_id.as_str()) {
+            return Err(from_reason(CLOSED));
+        }
         let (command, send) = e.close(cause, self.time().ok())?;
         drop(e);
         if send {

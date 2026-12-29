@@ -1206,8 +1206,12 @@ impl Tx<'_> {
         let epoch = self.database_epoch()?;
         insert(self, record)?;
         self.writable()?.execute(
-            "UPDATE tasks SET created_database_epoch=? WHERE task_id=?",
-            [&epoch, record.task_id.as_str()],
+            "UPDATE tasks SET created_database_epoch=?, created_at_ms=? WHERE task_id=?",
+            (
+                &epoch,
+                integer(record.created_at.unix_ms())?,
+                record.task_id.as_str(),
+            ),
         )?;
         Ok(())
     }

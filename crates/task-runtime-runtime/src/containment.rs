@@ -52,6 +52,105 @@ fn active(
 }
 
 impl Runtime {
+    /// Read the indexed creation time while admitting a session.
+    pub fn task_created_at_ms(&self, task: &Id) -> Result<Option<i64>, RuntimeError> {
+        self.read(|tx| tx.task_created_at_ms(task))
+    }
+
+    /// Check for a durable task-wide fence.
+    pub fn is_task_quarantined(&self, task: &Id) -> Result<bool, RuntimeError> {
+        self.read(|tx| tx.is_task_contained_or_quarantined(task))
+    }
+
+    /// Trusted host only. Fence one session without revoking task authority.
+    pub fn record_session_only_tombstone(
+        &self,
+        tenant: &TenantId,
+        task: &TaskId,
+        session: &SessionId,
+        reason: &str,
+        actor: &str,
+    ) -> Result<(), RuntimeError> {
+        self.refuse_while_restoring()?;
+        let now = self.session_time()?;
+        self.immediate(|tx| {
+            tx.record_session_only_tombstone(tenant, task, session, reason, actor, now)
+        })
+    }
+
+    /// Trusted host only. Revoke matching grant lineages and deliver their teardown work.
+    pub async fn revoke_active_grants_scoped(
+        &self,
+        org_id: &str,
+        task_ids: &[Id],
+        reason: &str,
+        actor: &str,
+    ) -> Result<usize, RuntimeError> {
+        self.refuse_while_restoring()?;
+        if [reason, actor]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 256)
+        {
+            return Err(from_reason(DENY));
+        }
+        // A slow teardown or an unreadable record must not delay another stop.
+        for id in task_ids {
+            self.stop_task_motion_for_org(id, org_id, StopReason::GrantRevoked);
+        }
+        let now = self.time()?.instant;
+        let mut failure = None;
+        let mut count = 0;
+        let mut pending = Vec::new();
+        for id in task_ids {
+            let result = self.immediate(|tx| {
+                if !tx
+                    .get_task(id)?
+                    .is_some_and(|t| t.org_id.as_str() == org_id)
+                {
+                    return Ok(None);
+                }
+                let mut grants = Vec::new();
+                for grant in tx.list_task_grants(id)? {
+                    if grant.org_id.as_str() == org_id
+                        && grant.task_id == *id
+                        && !tx.is_tombstoned(&grant.grant_id)?
+                    {
+                        tx.revoke_lineage(&grant.grant_id, actor, now)?;
+                        grants.push(grant.grant_id);
+                    }
+                }
+                Ok(Some(grants))
+            });
+            let grants = match result {
+                Ok(Some(grants)) => grants,
+                Ok(None) => continue,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            count += grants.len();
+            for grant in &grants {
+                self.inner.gateway.revoke(grant);
+            }
+            pending.push(id);
+        }
+        // Commit all local revocations before waiting for external delivery.
+        // A timed-out delivery stays queued for the next attempt.
+        for id in pending {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.drain_task_revocations(id),
+            )
+            .await
+            .unwrap_or_else(|_| Err(from_reason(ReasonCode::DependencyUnavailable)));
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(count), Err)
+    }
+
     /// The epoch that the trusted host must use for sessions on this runtime.
     pub fn boot_session_epoch(&self) -> &BootSessionEpoch {
         &self.inner.boot_session_epoch

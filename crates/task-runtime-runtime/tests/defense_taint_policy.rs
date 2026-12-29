@@ -1350,3 +1350,153 @@ mod motion_drift {
         }
     }
 }
+
+#[tokio::test]
+async fn revocation_receipts_commit_with_links_and_survive_checkpoint_outage() {
+    use neuronedge_os_types::{
+        DefenseSeverity, RevocationDirectiveV1, RevocationReasonCode, RevocationScopeV1,
+        Sha256Digest,
+    };
+    use task_runtime_store::BeginRevocationDirective;
+    let (h, _, _, _) = setup(false, None);
+    let rt = offline_runtime(&h, false);
+    let t = tenant();
+    let d = RevocationDirectiveV1 {
+        schema_version: 1,
+        directive_id: format!("rdir_{:032x}", 1),
+        tenant_id: t.clone(),
+        revocation_epoch: 42,
+        scope: RevocationScopeV1::TenantAllActiveSessions {},
+        target_installation_id: None,
+        issued_at_ms: 1700000000000,
+        expires_at_ms: 1700003600000,
+        reason_code: RevocationReasonCode::EmergencyFleetHalt,
+        authority_key_id: "ops".into(),
+        signature_hex: "00".repeat(64),
+    };
+    use sha2::{Digest, Sha256};
+    let digest_of = |directive: &RevocationDirectiveV1| {
+        Sha256Digest::from_bytes(Sha256::digest(directive.signing_payload().unwrap()).into())
+    };
+    let mut first = d.clone();
+    first.directive_id = format!("rdir_{:032x}", 2);
+    let digest = digest_of(&d);
+    for directive in [&first, &d] {
+        h.admin
+            .begin_revocation_directive_and_quarantine(BeginRevocationDirective {
+                directive,
+                directive_digest: digest_of(directive),
+                source: "coordinator_relay",
+                cutoff_at_ms: 0,
+                applied_at_ms: 1,
+                boot_session_epoch: rt.boot_session_epoch(),
+            })
+            .unwrap();
+    }
+    let metadata = Sha256Digest::from_bytes([3; 32]);
+    assert!(rt
+        .append_revocation_defense_receipt(
+            &t,
+            &digest_of(&first),
+            DefenseEventKind::RevocationEquivocation,
+            metadata
+        )
+        .await
+        .is_err());
+    let append = |kind| rt.append_revocation_defense_receipt(&t, &digest, kind, metadata);
+    let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_link BEFORE UPDATE OF receipt_seq ON applied_revocation_directives BEGIN SELECT RAISE(ABORT,'link failed'); END;").unwrap();
+    assert!(append(DefenseEventKind::FleetRevocationApplied)
+        .await
+        .is_err());
+    assert!(h.admin.read(|tx| tx.neuron_receipts()).unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER fail_link").unwrap();
+    for (kind, seq) in [
+        (DefenseEventKind::RevocationEquivocation, 1),
+        (DefenseEventKind::FleetRevocationApplied, 2),
+    ] {
+        assert_eq!(
+            rt.record_and_confirm_defense_event(
+                ReceiptSubject::Tenant {
+                    tenant_id: t.clone()
+                },
+                kind,
+                DefenseSeverity::Critical,
+                None,
+                digest,
+                metadata
+            )
+            .await
+            .unwrap_err()
+            .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        let subject = ReceiptSubject::Session {
+            task_id: task(1),
+            session_id: neuronedge_os_types::SessionId::parse(&format!("sess_{:032x}", 1)).unwrap(),
+        };
+        assert_eq!(
+            rt.record_and_confirm_defense_event(
+                subject,
+                kind,
+                DefenseSeverity::High,
+                None,
+                digest,
+                metadata
+            )
+            .await
+            .unwrap_err()
+            .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert_eq!(append(kind).await.unwrap(), seq);
+        assert!(rt.confirm_latest_checkpoint().await.unwrap().is_err());
+        assert_eq!(append(kind).await.unwrap(), seq);
+        assert_eq!(
+            h.admin.read(|tx| tx.neuron_receipts()).unwrap().len() as u64,
+            seq
+        );
+    }
+    let row = h
+        .admin
+        .get_applied_revocation_directive(&t, &digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.equivocation_receipt_seq, row.receipt_seq),
+        (Some(1), Some(2))
+    );
+    // A grant can reach the log while the sink is offline.
+    issue(&h, &h.runtime, 1, 1, None).await;
+    let cp = h
+        .runtime
+        .confirm_latest_checkpoint()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cp.confirmed_seq, 3);
+    let (log, _) = h.runtime.export_neuronedge_os_ledger().await.unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(
+        matches!(log.last(), Some(LedgerReceiptEntry::V2(event)) if event.kind==ReceiptKindV2::GrantIssued)
+    );
+    for entry in log.into_iter().take(2) {
+        let LedgerReceiptEntry::V2(event) = entry else {
+            panic!()
+        };
+        assert_eq!(
+            event.subject,
+            ReceiptSubject::Tenant {
+                tenant_id: t.clone()
+            }
+        );
+        assert!(matches!(
+            event.kind,
+            ReceiptKindV2::DefenseEvent {
+                severity: DefenseSeverity::Critical,
+                ..
+            }
+        ));
+        assert_eq!(event.payload_digest, digest);
+    }
+}

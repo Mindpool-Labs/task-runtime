@@ -27,6 +27,7 @@ pub fn from_reason(reason: ReasonCode) -> RuntimeError {
 /// unavailable dependency.
 pub fn from_store(failure: StoreError) -> RuntimeError {
     match failure {
+        StoreError::OwnershipMismatch => from_reason(ReasonCode::AuthorityDenied),
         StoreError::Reason(reason) => from_reason(reason),
         _ => error(
             ReasonCode::DependencyUnavailable,

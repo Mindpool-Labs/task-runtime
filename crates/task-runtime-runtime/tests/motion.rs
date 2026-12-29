@@ -1664,3 +1664,25 @@ async fn observed_tasks_cannot_open_a_ready_motion_envelope() {
         .is_empty());
     assert_eq!(h.attempt(&a.action_id).state, ActionState::Ready);
 }
+
+#[tokio::test]
+async fn tenant_stop_spares_foreign_motion_and_stops_owned_motion() {
+    use neuronedge_os_types::TenantId;
+    let (h, _) = harness();
+    let (a, receiver) = opened(&h, 1).await;
+    h.runtime
+        .stop_tenant_motion(&TenantId::parse(OTHER_ORG).unwrap());
+    assert!(receiver.stops.lock().unwrap().is_empty());
+    h.runtime
+        .evaluate_setpoint(
+            &a.task_id,
+            100,
+            0,
+            &SignedEnvelope::sign(pose(), &key()).unwrap(),
+        )
+        .unwrap();
+    h.runtime.stop_tenant_motion(&TenantId::parse(ORG).unwrap());
+    let stops = receiver.stops.lock().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].payload.stop_reason, Some(StopReason::Cancelled));
+}

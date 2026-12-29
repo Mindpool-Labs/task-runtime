@@ -34,6 +34,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0015_friction_and_inspection.sql"),
     ),
     (16, include_str!("../migrations/0016_session_sinkholes.sql")),
+    (
+        17,
+        include_str!("../migrations/0017_revocation_directives.sql"),
+    ),
 ];
 
 /// Applies every migration newer than the database's `user_version`.
@@ -51,6 +55,34 @@ pub(crate) fn apply(connection: &Connection) -> Result<(), StoreError> {
         if *version > current {
             connection.execute_batch(sql)?;
             connection.pragma_update(None, "user_version", version)?;
+        }
+    }
+    // Read only the timestamp. An unreadable record must remain inside every cutoff.
+    #[derive(serde::Deserialize)]
+    struct Creation {
+        created_at: String,
+    }
+    let mut rows = connection
+        .prepare("SELECT seq, record FROM tasks WHERE created_at_ms IS NULL ORDER BY seq")?;
+    let mut update = connection.prepare("UPDATE tasks SET created_at_ms=? WHERE seq=?")?;
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let bytes = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|_| ReasonCode::InputAmbiguous)?;
+        if let Ok(record) = task_runtime_core::strict_json::from_slice::<Creation>(
+            bytes,
+            task_runtime_core::strict_json::StrictMode::FloatsAllowed,
+        ) {
+            if let Ok(at) = time::OffsetDateTime::parse(
+                &record.created_at,
+                &time::format_description::well_known::Rfc3339,
+            ) {
+                let ms = i64::try_from(at.unix_timestamp_nanos().div_euclid(1_000_000))
+                    .map_err(|_| ReasonCode::InputAmbiguous)?;
+                update.execute((ms, row.get::<_, i64>(0)?))?;
+            }
         }
     }
     Ok(())

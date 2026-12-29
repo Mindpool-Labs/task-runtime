@@ -26,6 +26,22 @@ use task_runtime_core::{
 };
 use task_runtime_store::{LiveAuthorization, ReceiptRequest, StoreError, StoredReservation, Tx};
 use ReceiptKind::*;
+fn revocation_event(kind: DefenseEventKind) -> bool {
+    matches!(
+        kind,
+        DefenseEventKind::FleetRevocationApplied | DefenseEventKind::RevocationEquivocation
+    )
+}
+fn mandatory_checkpoint(kind: DefenseEventKind) -> bool {
+    revocation_event(kind)
+        || matches!(
+            kind,
+            DefenseEventKind::CanaryTripped
+                | DefenseEventKind::SessionContained
+                | DefenseEventKind::SinkholeEngaged
+                | DefenseEventKind::SinkholeClosed
+        )
+}
 const INVALID: ReasonCode = ReasonCode::AuthorityDenied;
 fn invalid<T>(_: T) -> StoreError {
     INVALID.into()
@@ -726,6 +742,85 @@ impl Runtime {
             .verify(&signer.public_key(), &FipsHasher, &FipsEd25519Verifier)
             .map_err(invalid)
     }
+    /// Trusted host only. Commit the signed tenant event and its claim link together.
+    pub async fn append_revocation_defense_receipt(
+        &self,
+        tenant_id: &TenantId,
+        directive_digest: &Sha256Digest,
+        kind: DefenseEventKind,
+        metadata_digest: Sha256Digest,
+    ) -> Result<u64, RuntimeError> {
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.inner.confirmation.lock(),
+        )
+        .await
+        .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?;
+        self.refuse_while_restoring()?;
+        self.immediate(|tx| {
+            let claim = tx
+                .get_applied_revocation_directive(tenant_id, directive_digest)?
+                .ok_or(INVALID)?;
+            let saved = match kind {
+                DefenseEventKind::FleetRevocationApplied => claim.receipt_seq,
+                DefenseEventKind::RevocationEquivocation if claim.equivocation_detected => {
+                    claim.equivocation_receipt_seq
+                }
+                _ => return Err(INVALID.into()),
+            };
+            if let Some(seq) = saved {
+                return Ok(seq);
+            }
+            let event = self.append_defense_event_in_tx(
+                tx,
+                ReceiptSubject::Tenant {
+                    tenant_id: tenant_id.clone(),
+                },
+                ReceiptKindV2::DefenseEvent {
+                    kind,
+                    severity: DefenseSeverity::Critical,
+                    ttp_id: None,
+                    metadata_digest,
+                },
+                *directive_digest,
+            )?;
+            tx.link_revocation_receipt(tenant_id, directive_digest, kind, event.seq)?;
+            Ok(event.seq)
+        })
+    }
+
+    /// Start a bounded checkpoint attempt after commit. Dropping the handle lets
+    /// containment finish immediately, even if the external sink is unavailable.
+    pub fn confirm_latest_checkpoint(
+        &self,
+    ) -> tokio::task::JoinHandle<Result<ExternalCheckpoint, RuntimeError>> {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _guard = runtime.inner.confirmation.lock().await;
+                let seq = runtime.read(|tx| {
+                    entries(tx)?
+                        .into_iter()
+                        .rev()
+                        .find_map(|entry| match entry {
+                            LedgerReceiptEntry::V2(event)
+                                if matches!(event.kind, ReceiptKindV2::DefenseEvent { .. }) =>
+                            {
+                                Some(event.seq)
+                            }
+                            _ => None,
+                        })
+                        .ok_or(INVALID.into())
+                })?;
+                runtime
+                    .confirm_existing_defense_event_locked(seq, None)
+                    .await
+            })
+            .await
+            .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?
+        })
+    }
+
     /// Trusted host only. Append a defense observation and authenticate mandatory checkpoints before returning.
     pub async fn record_and_confirm_defense_event(
         &self,
@@ -737,6 +832,7 @@ impl Runtime {
         metadata_digest: Sha256Digest,
     ) -> Result<(ReceiptEntryV2, Option<DefenseEventReceiptConfirmation>), RuntimeError> {
         if kind == DefenseEventKind::DefensePolicyChanged
+            || revocation_event(kind)
             || matches!(subject, ReceiptSubject::Tenant { .. })
         {
             return Err(denied());
@@ -757,13 +853,7 @@ impl Runtime {
             )
         })?;
 
-        if !matches!(
-            kind,
-            DefenseEventKind::CanaryTripped
-                | DefenseEventKind::SessionContained
-                | DefenseEventKind::SinkholeEngaged
-                | DefenseEventKind::SinkholeClosed
-        ) {
+        if !mandatory_checkpoint(kind) {
             return Ok((event, None));
         }
         let (proof, _) = self.confirm_stored_defense(&event).await?;
@@ -777,7 +867,15 @@ impl Runtime {
         kind: ReceiptKindV2,
         payload_digest: Sha256Digest,
     ) -> Result<ReceiptEntryV2, StoreError> {
-        if !matches!(kind, ReceiptKindV2::DefenseEvent { .. }) {
+        let ReceiptKindV2::DefenseEvent {
+            kind: event_kind, ..
+        } = &kind
+        else {
+            return Err(INVALID.into());
+        };
+        let tenant_only =
+            *event_kind == DefenseEventKind::DefensePolicyChanged || revocation_event(*event_kind);
+        if tenant_only != matches!(subject, ReceiptSubject::Tenant { .. }) {
             return Err(INVALID.into());
         }
         let signer = self
@@ -789,15 +887,6 @@ impl Runtime {
             TimestampMs::new(self.time().map_err(invalid)?.instant.unix_ms()).map_err(invalid)?;
         match &subject {
             ReceiptSubject::Tenant { tenant_id } => {
-                if !matches!(
-                    kind,
-                    ReceiptKindV2::DefenseEvent {
-                        kind: DefenseEventKind::DefensePolicyChanged,
-                        ..
-                    }
-                ) {
-                    return Err(INVALID.into());
-                }
                 TenantId::parse(tenant_id.as_str()).map_err(invalid)?;
             }
             ReceiptSubject::Session {

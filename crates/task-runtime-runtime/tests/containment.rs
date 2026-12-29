@@ -1152,3 +1152,191 @@ async fn recovery_skips_damaged_history_and_commits_healthy_tasks_independently(
         );
     }
 }
+
+#[tokio::test]
+async fn revocation_session_fence_allows_replacement_and_preserves_grants() {
+    let f = plain(1).await;
+    bind(&f.h);
+    let rt = &f.h.runtime;
+    let peer = principal(1010);
+    let t = tenant();
+    let id = task(1);
+    let boot = rt.boot_session_epoch();
+    let s = rt.open_session(&peer, &t, &id, boot).await.unwrap();
+    rt.record_session_only_tombstone(&t, &id, &s.session_id, "incident", "host")
+        .unwrap();
+    refused(
+        rt.validate_active_session(&peer, &t, &s.session_id, boot)
+            .await,
+        ReasonCode::AuthorityDenied,
+    );
+    assert!(rt.has_session_tombstone(&s.session_id).await.unwrap());
+    assert!(!rt.is_task_quarantined(&task_id(1)).unwrap());
+    let next = rt.open_session(&peer, &t, &id, boot).await.unwrap();
+    rt.record_session_only_tombstone(&t, &id, &s.session_id, "incident", "host")
+        .unwrap();
+    assert_eq!(
+        rt.validate_active_session(&peer, &t, &next.session_id, boot)
+            .await
+            .unwrap(),
+        next
+    );
+    let grant = &f.task().grant_ids[0];
+    assert!(!f.h.admin.read(|tx| tx.is_tombstoned(grant)).unwrap());
+    assert_eq!(
+        rt.task_created_at_ms(&task_id(1)).unwrap(),
+        Some(f.task().created_at.unix_ms() as i64)
+    );
+}
+
+#[tokio::test]
+async fn revocation_grants_require_both_task_and_tenant_and_are_idempotent() {
+    let f = plain(1).await;
+    let _second = started(&f.h, &f.lanes, 2).await;
+    let rt = &f.h.runtime;
+    let revoked = |n| {
+        let grant = f.h.task(&task_id(n)).unwrap().grant_ids[0].clone();
+        f.h.admin.read(|tx| tx.is_tombstoned(&grant)).unwrap()
+    };
+    assert_eq!(
+        rt.revoke_active_grants_scoped(OTHER_ORG, &[task_id(1)], "incident", "host")
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!revoked(1));
+    assert_eq!(
+        rt.revoke_active_grants_scoped(ORG, &[task_id(1)], "incident", "host")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(revoked(1));
+    assert!(!revoked(2));
+    assert_eq!(
+        rt.revoke_active_grants_scoped(ORG, &[task_id(1)], "incident", "host")
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn revocation_continues_after_an_undecodable_task() {
+    let f = plain(1).await;
+    let _second = started(&f.h, &f.lanes, 2).await;
+    let grant = f.h.task(&task_id(2)).unwrap().grant_ids[0].clone();
+    let db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE tasks SET record=x'00' WHERE task_id=?",
+            [task_id(1).as_str()]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(f
+        .h
+        .runtime
+        .revoke_active_grants_scoped(ORG, &[task_id(1), task_id(2)], "incident", "host")
+        .await
+        .is_err());
+    let actor: String = db
+        .query_row(
+            "SELECT revoked_by_subject FROM revoked_grant_ancestors WHERE grant_id=?",
+            [grant.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(actor, "host");
+    assert!(f.h.admin.read(|tx| tx.is_tombstoned(&grant)).unwrap());
+}
+
+#[tokio::test]
+async fn session_only_tombstone_rejects_other_owners_and_spares_replacement_on_restart() {
+    let f = plain(1).await;
+    bind(&f.h);
+    let rt = &f.h.runtime;
+    let peer = principal(1010);
+    let t = tenant();
+    let id = task(1);
+    let s = rt
+        .open_session(&peer, &t, &id, rt.boot_session_epoch())
+        .await
+        .unwrap();
+    for (owner, target) in [
+        (TenantId::parse(OTHER_ORG).unwrap(), id.clone()),
+        (t.clone(), task(2)),
+    ] {
+        assert!(rt
+            .record_session_only_tombstone(&owner, &target, &s.session_id, "incident", "host")
+            .is_err());
+        assert!(!rt.has_session_tombstone(&s.session_id).await.unwrap());
+    }
+    rt.record_session_only_tombstone(&t, &id, &s.session_id, "incident", "host")
+        .unwrap();
+    let restarted = f.h.restart();
+    let boot = restarted.boot_session_epoch();
+    let sibling = restarted.open_session(&peer, &t, &id, boot).await.unwrap();
+    assert!(f
+        .h
+        .admin
+        .read(|tx| tx.unresolved_session_tasks(boot))
+        .unwrap()
+        .is_empty());
+    restarted
+        .quarantine_unresolved_prior_boot_sessions(boot)
+        .await
+        .unwrap();
+    assert!(!restarted.is_task_quarantined(&task_id(1)).unwrap());
+    assert_eq!(
+        restarted
+            .validate_active_session(&peer, &t, &sibling.session_id, boot)
+            .await
+            .unwrap(),
+        sibling
+    );
+    let grant = f.task().grant_ids[0].clone();
+    assert!(!f.h.admin.read(|tx| tx.is_tombstoned(&grant)).unwrap());
+}
+
+#[tokio::test]
+async fn scoped_revocation_commits_every_grant_before_a_stalled_push() {
+    use task_runtime_adapters::{capabilities::Capabilities, traits::RevocationSource};
+    use task_runtime_core::ids::Id;
+    struct Stalled(Arc<dyn RevocationSource>, tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl RevocationSource for Stalled {
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+        async fn version(&self, id: &Id) -> Result<u64, ReasonCode> {
+            self.0.version(id).await
+        }
+        async fn is_revoked(&self, id: &Id) -> Result<bool, ReasonCode> {
+            self.0.is_revoked(id).await
+        }
+        async fn revoke(&self, _: &Id) -> Result<(), ReasonCode> {
+            self.1.notify_one();
+            std::future::pending().await
+        }
+    }
+    let f = plain(1).await;
+    let _second = started(&f.h, &f.lanes, 2).await;
+    let mut parts = f.h.parts.clone();
+    let stalled = Arc::new(Stalled(
+        parts.revocation.clone(),
+        tokio::sync::Notify::new(),
+    ));
+    parts.revocation = stalled.clone();
+    let rt = f.h.restart_on(parts, |_| {});
+    let ids = [task_id(1), task_id(2)];
+    tokio::select! {
+        result=rt.revoke_active_grants_scoped(ORG,&ids,"incident","host")=>panic!("unexpected completion: {result:?}"),
+        ()=stalled.1.notified()=>{}
+    }
+    for id in ids {
+        let grant = f.h.task(&id).unwrap().grant_ids[0].clone();
+        assert!(f.h.admin.read(|tx| tx.is_tombstoned(&grant)).unwrap());
+    }
+}

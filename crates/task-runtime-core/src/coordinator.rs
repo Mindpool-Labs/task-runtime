@@ -14,6 +14,108 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
+pub use neuronedge_os_types::MAX_REVOCATION_FEED_BYTES;
+/// Opt-in revocation feed capability.
+pub const REVOCATION_RELAY_CAPABILITY: &str = "revocation_relay_v1";
+
+/// One bounded page from the relay. The host authenticates each directive separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevocationDirectiveFeedPage {
+    /// Structurally valid tenant-wide directives, in delivery order.
+    pub directives: Vec<neuronedge_os_types::RevocationDirectiveV1>,
+    /// Highest in-range epoch, including rejected items. This is only a cursor.
+    pub max_page_epoch: Option<u64>,
+    /// Items rejected before authentication.
+    pub rejected_count: usize,
+    /// Another page is available.
+    pub has_more: bool,
+    /// Suggested delay before polling again.
+    pub poll_after_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevocationEnvelope {
+    ok: bool,
+    data: RawRevocationPage,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRevocationPage {
+    schema_version: u8,
+    directives: Vec<Value>,
+    has_more: bool,
+    poll_after_seconds: u64,
+}
+
+/// Distinguish discovery, backoff and authentication failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationPollError {
+    /// No relay route.
+    UnsupportedByCoordinator,
+    /// Retry after backoff.
+    RateLimited,
+    /// Authentication or authorization failed.
+    Forbidden,
+    /// Invalid page or failed exchange.
+    Transport(ReasonCode),
+}
+
+/// Bound the response before strict envelope decoding.
+pub fn parse_revocation_feed_response(
+    status: u16,
+    body: &[u8],
+) -> Result<RevocationDirectiveFeedPage, RevocationPollError> {
+    use RevocationPollError::*;
+    match status {
+        404 | 405 => return Err(UnsupportedByCoordinator),
+        429 => return Err(RateLimited),
+        401 | 403 => return Err(Forbidden),
+        _ => {}
+    }
+    if body.len() > MAX_REVOCATION_FEED_BYTES {
+        return Err(Transport(ReasonCode::InputAmbiguous));
+    }
+    let RevocationEnvelope { ok, data } = strict_json::from_batch_slice(body)
+        .map_err(|_| Transport(ReasonCode::CoordinatorUnavailable))?;
+    if status != 200
+        || !ok
+        || data.schema_version != 1
+        || data.directives.len() > 20
+        || !(1..=3600).contains(&data.poll_after_seconds)
+    {
+        return Err(Transport(ReasonCode::InputAmbiguous));
+    }
+    let count = data.directives.len();
+    let max_page_epoch = data
+        .directives
+        .iter()
+        .filter_map(|item| item.get("revocation_epoch")?.as_u64())
+        .filter(|epoch| (1..=neuronedge_os_types::MAX_SAFE_JS_INT).contains(epoch))
+        .max();
+    let directives: Vec<_> = data
+        .directives
+        .into_iter()
+        .filter_map(|item| {
+            strict_json::from_value::<neuronedge_os_types::RevocationDirectiveV1>(item).ok()
+        })
+        .filter(|d| {
+            matches!(
+                d.scope,
+                neuronedge_os_types::RevocationScopeV1::TenantAllActiveSessions {}
+            )
+        })
+        .collect();
+    Ok(RevocationDirectiveFeedPage {
+        rejected_count: count - directives.len(),
+        directives,
+        max_page_epoch,
+        has_more: data.has_more,
+        poll_after_seconds: data.poll_after_seconds,
+    })
+}
+
 /// The largest number of events that one projection batch carries.
 pub const MAX_PROJECTION_EVENTS: usize = 20;
 /// The shortest and longest governed grant lifetime that a grant request may ask for, in seconds.
@@ -629,6 +731,95 @@ pub fn statement_challenge<T: Serialize>(statement: &T) -> Result<String, Reason
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn revocation_feed_is_strict_bounded_and_tenant_wide() {
+        use RevocationPollError::*;
+        let directive = json!({"schema_version":1,"directive_id":format!("rdir_{}","01".repeat(16)),
+            "tenant_id":format!("ten_{}","02".repeat(16)),"revocation_epoch":7,
+            "scope":{"kind":"tenant_all_active_sessions"},"target_installation_id":null,
+            "issued_at_ms":1735500000000u64,"expires_at_ms":1735503600000u64,
+            "reason_code":"emergency_fleet_halt","authority_key_id":"rev_ciso_01","signature_hex":"00".repeat(64)});
+        let mut page = json!({"ok":true,"data":{"schema_version":1,"directives":[directive.clone()],"has_more":false,"poll_after_seconds":30}});
+        let parse =
+            |v: &Value| parse_revocation_feed_response(200, &serde_json::to_vec(v).unwrap());
+        assert_eq!(parse(&page).unwrap().directives[0].revocation_epoch, 7);
+        let mut bytes = serde_json::to_vec(&page).unwrap();
+        bytes.resize(MAX_REVOCATION_FEED_BYTES, b' ');
+        assert!(parse_revocation_feed_response(200, &bytes).is_ok());
+        bytes.push(b' ');
+        assert!(parse_revocation_feed_response(200, &bytes).is_err());
+        let duplicate = page
+            .to_string()
+            .replace(r#""ok":true"#, r#""ok":true,"ok":true"#);
+        assert!(parse_revocation_feed_response(200, duplicate.as_bytes()).is_err());
+        let nested = page.to_string().replace(
+            r#""revocation_epoch":7"#,
+            r#""revocation_epoch":7,"revocation_epoch":8"#,
+        );
+        assert!(parse_revocation_feed_response(200, nested.as_bytes()).is_err());
+        let mut oversized = directive.clone();
+        oversized["revocation_epoch"] = json!(neuronedge_os_types::MAX_SAFE_JS_INT + 1);
+        let mut mixed = page.clone();
+        mixed["data"]["directives"] = json!([oversized, directive]);
+        let parsed = parse(&mixed).unwrap();
+        assert_eq!(parsed.rejected_count, 1);
+        assert_eq!(parsed.max_page_epoch, Some(7));
+        assert_eq!(parsed.directives.len(), 1);
+        let mut missing = directive.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("target_installation_id");
+        let mut extra = directive.clone();
+        extra["scope"]["extra"] = json!(true);
+        for mut bad in [missing, extra] {
+            bad["revocation_epoch"] = json!(17);
+            let mut mixed = page.clone();
+            mixed["data"]["directives"] = json!([directive, bad, directive]);
+            let parsed = parse(&mixed).unwrap();
+            assert_eq!(parsed.rejected_count, 1);
+            assert_eq!(parsed.max_page_epoch, Some(17));
+            assert_eq!(parsed.directives.len(), 2);
+            assert!(parsed.directives.iter().all(|d| d.revocation_epoch == 7));
+        }
+        for (field, value) in [
+            ("poll_after_seconds", json!(0)),
+            ("poll_after_seconds", json!(3601)),
+            ("schema_version", json!(2)),
+            ("extra", json!(false)),
+            ("directives", json!(vec![directive; 21])),
+        ] {
+            let mut invalid = page.clone();
+            invalid["data"][field] = value;
+            assert!(parse(&invalid).is_err());
+        }
+        for scope in [
+            json!({"kind":"task","task_id":format!("task_{}","03".repeat(16))}),
+            json!({"kind":"session","task_id":format!("task_{}","03".repeat(16)),"session_id":format!("sess_{}","04".repeat(16))}),
+        ] {
+            page["data"]["directives"][0]["scope"] = scope;
+            assert!(
+                serde_json::from_value::<neuronedge_os_types::RevocationDirectiveV1>(
+                    page["data"]["directives"][0].clone()
+                )
+                .is_ok()
+            );
+            let rejected = parse(&page).unwrap();
+            assert!(rejected.directives.is_empty());
+            assert_eq!(rejected.rejected_count, 1);
+            assert_eq!(rejected.max_page_epoch, Some(7));
+        }
+        for (status, error) in [
+            (404, UnsupportedByCoordinator),
+            (405, UnsupportedByCoordinator),
+            (429, RateLimited),
+            (401, Forbidden),
+            (403, Forbidden),
+        ] {
+            assert_eq!(parse_revocation_feed_response(status, b""), Err(error));
+        }
+    }
 
     #[test]
     fn sinkhole_wire_enforces_field_and_encoded_size_limits() {

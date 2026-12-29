@@ -138,8 +138,7 @@ impl Tx<'_> {
     /// Check permanent fences independent of draining progress.
     pub fn is_task_contained_or_quarantined(&self, id: &Id) -> Result<bool, StoreError> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_quarantines WHERE task_id=?1) OR \
-                EXISTS(SELECT 1 FROM session_tombstones WHERE task_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM task_quarantines WHERE task_id=?1)",
             [id.as_str()],
             |r| r.get(0),
         )?)
@@ -152,7 +151,7 @@ impl Tx<'_> {
     ) -> Result<bool, StoreError> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE task_id=? AND boot_session_epoch<>? \
-                AND closed_cleanly_at_ms IS NULL)",
+                AND closed_cleanly_at_ms IS NULL AND contained_at_ms IS NULL)",
             [id.as_str(), boot.as_str()],
             |r| r.get(0),
         )?)
@@ -219,6 +218,53 @@ impl Tx<'_> {
         {
             return Err(DENY.into());
         }
+        Ok(())
+    }
+    /// Fence only the named connection. A replacement can still use the task.
+    pub fn record_session_only_tombstone(
+        &mut self,
+        tenant: &TenantId,
+        task: &TaskId,
+        session: &SessionId,
+        reason: &str,
+        actor: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        if [reason, actor]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 256)
+        {
+            return Err(DENY.into());
+        }
+        let Some(s) = self.get_session(session)? else {
+            return Ok(());
+        };
+        if &s.tenant_id != tenant || &s.task_id != task {
+            return Err(StoreError::OwnershipMismatch);
+        }
+        let db = self.writable()?;
+        db.execute(
+            "UPDATE sessions SET contained_at_ms=coalesce(contained_at_ms,?) WHERE session_id=?",
+            params![now, session.as_str()],
+        )?;
+        db.execute(
+            "INSERT INTO session_tombstones(
+                session_id,tenant_id,task_id,reason,disposition,contained_by,contained_at_ms,updated_at_ms
+             ) VALUES(?,?,?,?,'draining',?,?,?) ON CONFLICT(session_id) DO NOTHING",
+            params![session.as_str(), tenant.as_str(), task.as_str(), reason, actor,
+                s.contained_at_ms.unwrap_or(now), now],
+        )?;
+        db.execute(
+            "UPDATE session_sinkholes SET escalated_at_ms=?, close_reason=coalesce(close_reason,?)
+             WHERE session_id=? AND tenant_id=? AND task_id=? AND escalated_at_ms IS NULL",
+            params![
+                now,
+                SinkholeCloseReason::OperatorEscalated.wire(),
+                session.as_str(),
+                tenant.as_str(),
+                task.as_str()
+            ],
+        )?;
         Ok(())
     }
     /// Preserve the first cause and never reopen a completed fence.
@@ -671,6 +717,7 @@ impl Tx<'_> {
 // Check each owner directly, even when a foreign key also enforces ownership.
 const OWNER_COLUMNS: &[(&str, &str)] = &[
     ("tasks", "org_id"),
+    ("applied_revocation_directives", "tenant_id"),
     ("grants", "org_id"),
     ("approval_requests", "org_id"),
     ("approvals", "org_id"),

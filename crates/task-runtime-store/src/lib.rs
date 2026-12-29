@@ -28,6 +28,8 @@ mod org_budget;
 mod profile_decisions;
 mod quarantine;
 mod records;
+mod revocations;
+pub use revocations::*;
 mod rules;
 pub mod sessions;
 pub use sessions::{
@@ -67,6 +69,9 @@ use task_runtime_core::reason::ReasonCode;
 /// An error returned by the store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    /// The target belongs to another tenant or session owner.
+    #[error("revocation target ownership mismatch")]
+    OwnershipMismatch,
     /// The operation was refused with a stable reason code.
     #[error("{0}")]
     Reason(ReasonCode),

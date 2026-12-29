@@ -832,7 +832,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-crypto-fips"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=6ffc4e9675befa48e84c536b79944efe8809b42c#6ffc4e9675befa48e84c536b79944efe8809b42c"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=4fdb45319f19fb1d049c9beef18d4834ead98744#4fdb45319f19fb1d049c9beef18d4834ead98744"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-crypto-traits"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=6ffc4e9675befa48e84c536b79944efe8809b42c#6ffc4e9675befa48e84c536b79944efe8809b42c"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=4fdb45319f19fb1d049c9beef18d4834ead98744#4fdb45319f19fb1d049c9beef18d4834ead98744"
 dependencies = [
  "subtle",
  "zeroize",
@@ -861,7 +861,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-policy"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=6ffc4e9675befa48e84c536b79944efe8809b42c#6ffc4e9675befa48e84c536b79944efe8809b42c"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=4fdb45319f19fb1d049c9beef18d4834ead98744#4fdb45319f19fb1d049c9beef18d4834ead98744"
 dependencies = [
  "neuronedge-os-crypto-traits",
  "neuronedge-os-receipts",
@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-receipts"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=6ffc4e9675befa48e84c536b79944efe8809b42c#6ffc4e9675befa48e84c536b79944efe8809b42c"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=4fdb45319f19fb1d049c9beef18d4834ead98744#4fdb45319f19fb1d049c9beef18d4834ead98744"
 dependencies = [
  "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
@@ -880,7 +880,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-types"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=6ffc4e9675befa48e84c536b79944efe8809b42c#6ffc4e9675befa48e84c536b79944efe8809b42c"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=4fdb45319f19fb1d049c9beef18d4834ead98744#4fdb45319f19fb1d049c9beef18d4834ead98744"
 dependencies = [
  "serde",
  "serde_json",

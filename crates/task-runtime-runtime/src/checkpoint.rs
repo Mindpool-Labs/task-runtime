@@ -527,13 +527,15 @@ impl ExternalCheckpointSink for FileExternalCheckpointSink {
         &self,
         r: DefenseEventConfirmation<'_>,
     ) -> Result<ExternalCheckpoint, RuntimeError> {
-        if !matches!(
-            r.entries.last(),
-            Some(LedgerReceiptEntry::V2(ReceiptEntryV2 {
-                kind: ReceiptKindV2::DefenseEvent { .. },
-                ..
-            }))
-        ) {
+        if !r.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                LedgerReceiptEntry::V2(ReceiptEntryV2 {
+                    kind: ReceiptKindV2::DefenseEvent { .. },
+                    ..
+                })
+            )
+        }) {
             return Err(denied());
         }
         self.confirm(r, None).await
