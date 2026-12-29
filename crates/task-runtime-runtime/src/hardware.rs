@@ -247,6 +247,56 @@ pub fn approval_hardware_challenge(
         database_epoch,
     ))
 }
+/// Bind an approval to the exact inspected causal set.
+pub fn approval_hardware_challenge_with_taint(
+    digest: &Digest,
+    id: &Id,
+    nonce: &str,
+    expires_at: Instant,
+    ledger_id: &str,
+    database_epoch: &str,
+    taint_set_digest: &neuronedge_os_types::TaintSetDigest,
+) -> Result<[u8; 32], RuntimeError> {
+    challenge(&(
+        "task-runtime.approval.v3",
+        digest,
+        id,
+        nonce,
+        expires_at,
+        ledger_id,
+        database_epoch,
+        taint_set_digest,
+    ))
+}
+
+fn stored_challenge(
+    tx: &Tx<'_>,
+    a: &ActionIntent,
+    digest: &Digest,
+    id: &Id,
+    nonce: &str,
+    expiry: Instant,
+    identity: (&str, &str),
+) -> Result<[u8; 32], StoreError> {
+    let (binding, version) = tx.approval_defense_binding(id)?;
+    let (ledger, epoch) = identity;
+    match version {
+        3 => approval_hardware_challenge_with_taint(
+            digest,
+            id,
+            nonce,
+            expiry,
+            ledger,
+            epoch,
+            &binding.taint_set_digest,
+        ),
+        2 if tx.task_taint_classes(&a.task_id)?.0.is_empty() => {
+            approval_hardware_challenge(digest, id, nonce, expiry, ledger, epoch)
+        }
+        _ => return Err(DENY.into()),
+    }
+    .map_err(|_| DENY.into())
+}
 /// Bind the complete grant request and current policy to a single-use caller nonce.
 pub fn grant_hardware_challenge(
     request: &GrantRequest,
@@ -281,6 +331,38 @@ pub fn org_vote_hardware_challenge(
         ledger_id,
         database_epoch,
     ))
+}
+/// Bind a vote on a tainted attempt to the inspected class set.
+pub fn org_vote_hardware_challenge_with_taint(
+    attempt_id: &Id,
+    core_digest: &Digest,
+    ledger_id: &str,
+    database_epoch: &str,
+    taint: &neuronedge_os_types::TaintSetDigest,
+) -> Result<[u8; 32], RuntimeError> {
+    challenge(&(
+        "neuronedge-os.org-vote.v2",
+        attempt_id,
+        core_digest,
+        ledger_id,
+        database_epoch,
+        taint,
+    ))
+}
+pub(crate) fn vote_challenge(
+    tx: &Tx<'_>,
+    a: &ActionIntent,
+    core: &Digest,
+    ledger: &str,
+    epoch: &str,
+) -> Result<[u8; 32], StoreError> {
+    let (classes, digest) = tx.task_taint_classes(&a.task_id)?;
+    if classes.is_empty() {
+        org_vote_hardware_challenge(&a.attempt_id, core, ledger, epoch)
+    } else {
+        org_vote_hardware_challenge_with_taint(&a.attempt_id, core, ledger, epoch, &digest)
+    }
+    .map_err(|_| DENY.into())
 }
 impl From<&AuthorityGrant> for GrantRequest {
     fn from(g: &AuthorityGrant) -> Self {
@@ -404,15 +486,15 @@ impl Runtime {
             if v.binding.digest()? != r.digest {
                 return Err(DENY.into());
             }
-            let c = approval_hardware_challenge(
+            let c = stored_challenge(
+                tx,
+                a,
                 &v.binding.core().digest()?,
                 &r.id,
                 &v.nonce,
                 m.expires_at,
-                &ledger,
-                &epoch,
-            )
-            .map_err(|_| DENY)?;
+                (&ledger, &epoch),
+            )?;
             self.recheck(
                 &tx.hardware_proof(&r.digest)?,
                 Role::Approver,
@@ -434,8 +516,7 @@ impl Runtime {
         let task = tx.get_task(&a.task_id)?.ok_or(DENY)?;
         let (ledger, epoch) = self.signing_identity(tx)?;
         let core = tx.binding(a)?;
-        let vote =
-            org_vote_hardware_challenge(&a.attempt_id, &core, &ledger, &epoch).map_err(|_| DENY)?;
+        let vote = vote_challenge(tx, a, &core, &ledger, &epoch)?;
         let mut voters = BTreeSet::new();
         for (person, p) in tx.vote_proofs(a)? {
             let excluded = [task.initiator_subject.as_str(), a.subject.as_str()];
@@ -446,15 +527,15 @@ impl Runtime {
                 if let Some(r) = &a.approval_ref {
                     let v = tx.get_approval(&r.id)?.ok_or(DENY)?;
                     if let ApprovalMember::Required(m) = v.binding.approval {
-                        let c = approval_hardware_challenge(
+                        let c = stored_challenge(
+                            tx,
+                            a,
                             &core,
                             &r.id,
                             &v.nonce,
                             m.expires_at,
-                            &ledger,
-                            &epoch,
-                        )
-                        .map_err(|_| DENY)?;
+                            (&ledger, &epoch),
+                        )?;
                         valid = m.approver_subject == person
                             && self
                                 .recheck(&p, Role::Approver, &person, &excluded, c)

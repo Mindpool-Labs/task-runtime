@@ -291,6 +291,7 @@ fn parse_reason_code(value: &str) -> Option<ReasonCode> {
         "TRUSTED_TIME_UNCERTAIN" => TrustedTimeUncertain,
         "LIFECYCLE_DRAIN_REQUIRED" => LifecycleDrainRequired,
         "PRE_DISPATCH_CHECK_DENIED" => PreDispatchCheckDenied,
+        "STALE_INSPECTION" => StaleInspection,
         "PRE_DISPATCH_INTERRUPTED" => PreDispatchInterrupted,
         "TARGET_DENIED" => TargetDenied,
         "TARGET_CONFLICT" => TargetConflict,

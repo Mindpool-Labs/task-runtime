@@ -120,6 +120,7 @@ enum State {
 }
 /// State protected by one mutex per installation lock owner.
 pub struct ActiveMotionEnvelope {
+    intent: ActionIntent,
     state: State,
     profile: (Id, String),
     open: EnvelopeOpenV1,
@@ -401,6 +402,7 @@ impl Runtime {
         };
         let profile = &a.execution_profile_ref;
         let slot = Arc::new(Mutex::new(ActiveMotionEnvelope {
+            intent: a.clone(),
             profile: (profile.id.clone(), profile.version.clone()),
             state: State::Pending,
             open: open.clone(),
@@ -781,6 +783,14 @@ impl ActiveMotionEnvelope {
     }
 }
 impl Runtime {
+    pub(crate) fn stop_tenant_motion(&self, tenant: &neuronedge_os_types::TenantId) {
+        let slots = lock(&self.inner.motion.slots).clone();
+        for (id, slot) in slots {
+            if lock(&slot).intent.org_id.as_str() == tenant.as_str() {
+                self.stop_if_present(&id, StopReason::Cancelled);
+            }
+        }
+    }
     pub(crate) fn stop_coordinator_motion(&self, coordinator: &str, cause: StopReason) {
         let slots = lock(&self.inner.motion.slots).clone();
         for (id, slot) in slots {
@@ -851,10 +861,18 @@ impl Runtime {
     ) -> Result<Option<Command>> {
         let controller = &self.inner.motion;
         let slot = controller.slot(id)?;
-        if lock(&slot).state != State::Active {
-            return Err(from_reason(CLOSED));
+        let intent = {
+            let e = lock(&slot);
+            if e.state != State::Active {
+                return Err(from_reason(CLOSED));
+            }
+            e.intent.clone()
+        };
+        if let Err(err) = self.read(|tx| crate::defense::Inspection::check(self, tx, &intent, None))
+        {
+            self.stop_if_present(id, StopReason::Cancelled);
+            return Err(err);
         }
-
         let mut e = lock(&slot);
         if e.state != State::Active {
             return Err(from_reason(CLOSED));

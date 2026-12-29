@@ -675,70 +675,104 @@ impl Runtime {
         payload_digest: Sha256Digest,
         metadata_digest: Sha256Digest,
     ) -> Result<(ReceiptEntryV2, Option<DefenseEventReceiptConfirmation>), RuntimeError> {
+        if kind == DefenseEventKind::DefensePolicyChanged
+            || matches!(subject, ReceiptSubject::Tenant { .. })
+        {
+            return Err(denied());
+        }
         let _guard = self.inner.confirmation.lock().await;
         self.refuse_while_restoring()?;
-        let cfg = self
-            .strict()
-            .ok_or_else(|| from_reason(ReasonCode::DependencyUnavailable))?;
-        let signer = cfg.signer()?;
-        let timestamp_ms =
-            TimestampMs::new(self.time()?.instant.unix_ms()).map_err(|_| denied())?;
         let event = self.immediate(|tx| {
-            match &subject {
-                ReceiptSubject::Session {
-                    session_id,
-                    task_id,
-                } => {
-                    let session = tx.get_session(session_id)?.ok_or(INVALID)?;
-                    if &session.task_id != task_id {
-                        return Err(INVALID.into());
-                    }
-                }
-                ReceiptSubject::Action { action_id } => {
-                    let id =
-                        task_runtime_core::ids::Id::parse(action_id.as_str()).map_err(invalid)?;
-                    if tx.get_action(&id)?.is_none() {
-                        return Err(INVALID.into());
-                    }
-                }
-            }
-            let (ledger_id, database_epoch) = self.identity(tx)?;
-            let (seq, prev_hash, _) = tip(tx)?;
-            let entry = ReceiptEntryV2 {
-                schema_version: 2,
-                seq: seq.checked_add(1).ok_or(INVALID)?,
-                ledger_id,
-                database_epoch,
+            self.append_defense_event_in_tx(
+                tx,
                 subject,
-                kind: ReceiptKindV2::DefenseEvent {
+                ReceiptKindV2::DefenseEvent {
                     kind,
                     severity,
                     ttp_id,
                     metadata_digest,
                 },
-                timestamp_ms,
                 payload_digest,
-                consumed_nonce: None,
-                prev_hash,
-                entry_hash: Sha256Digest::from_bytes([0; 32]),
-                signer_key_id: String::new(),
-                signature: [0; 64],
-            }
-            .sign(&FipsHasher, &signer)
-            .map_err(invalid)?;
-            persist(tx, LedgerReceiptEntry::V2(entry.clone()))?;
-            Ok(entry)
+            )
         })?;
+
         if !matches!(
             kind,
-            DefenseEventKind::CanaryTripped
-                | DefenseEventKind::SessionContained
-                | DefenseEventKind::DefensePolicyChanged
+            DefenseEventKind::CanaryTripped | DefenseEventKind::SessionContained
         ) {
             return Ok((event, None));
         }
         let (proof, _) = self.confirm_stored_defense(&event).await?;
         Ok((event, Some(proof)))
+    }
+
+    pub(crate) fn append_defense_event_in_tx(
+        &self,
+        tx: &mut Tx<'_>,
+        subject: ReceiptSubject,
+        kind: ReceiptKindV2,
+        payload_digest: Sha256Digest,
+    ) -> Result<ReceiptEntryV2, StoreError> {
+        if !matches!(kind, ReceiptKindV2::DefenseEvent { .. }) {
+            return Err(INVALID.into());
+        }
+        let signer = self
+            .strict()
+            .ok_or(ReasonCode::DependencyUnavailable)?
+            .signer()
+            .map_err(invalid)?;
+        let timestamp_ms =
+            TimestampMs::new(self.time().map_err(invalid)?.instant.unix_ms()).map_err(invalid)?;
+        match &subject {
+            ReceiptSubject::Tenant { tenant_id } => {
+                if !matches!(
+                    kind,
+                    ReceiptKindV2::DefenseEvent {
+                        kind: DefenseEventKind::DefensePolicyChanged,
+                        ..
+                    }
+                ) {
+                    return Err(INVALID.into());
+                }
+                TenantId::parse(tenant_id.as_str()).map_err(invalid)?;
+            }
+            ReceiptSubject::Session {
+                session_id,
+                task_id,
+            } => {
+                let session = tx.get_session(session_id)?.ok_or(INVALID)?;
+                if &session.task_id != task_id {
+                    return Err(INVALID.into());
+                }
+            }
+            ReceiptSubject::Action { action_id } => {
+                let id = task_runtime_core::ids::Id::parse(action_id.as_str()).map_err(invalid)?;
+                if tx.get_action(&id)?.is_none() {
+                    return Err(INVALID.into());
+                }
+            }
+        }
+        let (ledger_id, database_epoch) = self.identity(tx)?;
+        let (seq, prev_hash, _) = tip(tx)?;
+        let entry = ReceiptEntryV2 {
+            schema_version: 2,
+            seq: seq.checked_add(1).ok_or(INVALID)?,
+            ledger_id,
+            database_epoch,
+            subject,
+            kind,
+            timestamp_ms,
+            payload_digest,
+            consumed_nonce: None,
+            prev_hash,
+            entry_hash: Sha256Digest::from_bytes([0; 32]),
+            signer_key_id: String::new(),
+            signature: [0; 64],
+        }
+        .sign(&FipsHasher, &signer)
+        .map_err(invalid)?;
+        persist(tx, LedgerReceiptEntry::V2(entry.clone()))?;
+        Ok(entry)
     }
 
     /// Trusted host only. Return the verified checkpoint covering a stored observation.
@@ -749,6 +783,14 @@ impl Runtime {
         event_seq: u64,
     ) -> Result<ExternalCheckpoint, RuntimeError> {
         let _guard = self.inner.confirmation.lock().await;
+        self.confirm_existing_defense_event_locked(event_seq, None)
+            .await
+    }
+    pub(crate) async fn confirm_existing_defense_event_locked(
+        &self,
+        event_seq: u64,
+        policy: Option<&crate::DefensePolicyState>,
+    ) -> Result<ExternalCheckpoint, RuntimeError> {
         self.refuse_while_restoring()?;
         let cfg = self.strict().ok_or_else(denied)?;
         let ((ledger, epoch), log, base) =
@@ -760,6 +802,22 @@ impl Runtime {
         let Some(LedgerReceiptEntry::V2(event)) = log.get(pos) else {
             return Err(denied());
         };
+        if let Some(p) = policy {
+            if event.database_epoch != epoch
+                || event.ledger_id != ledger
+                || event.payload_digest != *p.effective_policy_digest.as_digest()
+                || !matches!(&event.subject,ReceiptSubject::Tenant{tenant_id} if tenant_id==&p.tenant_id)
+                || !matches!(
+                    event.kind,
+                    ReceiptKindV2::DefenseEvent {
+                        kind: DefenseEventKind::DefensePolicyChanged,
+                        ..
+                    }
+                )
+            {
+                return Err(denied());
+            }
+        }
         if event.seq != event_seq || !matches!(event.kind, ReceiptKindV2::DefenseEvent { .. }) {
             return Err(denied());
         }
@@ -772,7 +830,9 @@ impl Runtime {
             return Err(denied());
         }
         if cp.database_epoch != epoch || cp.confirmed_seq < event_seq {
-            if event_seq != log.len() as u64 {
+            // A fresh checkpoint covers the entire log. The verifier checks
+            // the requested event at its own sequence within that prefix.
+            if event.database_epoch != epoch || event.ledger_id != ledger {
                 return Err(denied());
             }
             return self.confirm_stored_defense(event).await.map(|(_, cp)| cp);
@@ -810,7 +870,7 @@ impl Runtime {
         Ok(cp)
     }
 
-    async fn confirm_stored_defense(
+    pub(crate) async fn confirm_stored_defense(
         &self,
         event: &ReceiptEntryV2,
     ) -> Result<(DefenseEventReceiptConfirmation, ExternalCheckpoint), RuntimeError> {

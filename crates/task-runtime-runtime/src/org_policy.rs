@@ -114,16 +114,20 @@ impl Runtime {
         self.check_scope(principal.uid, &a)?;
         let now = self.time()?.instant;
         self.immediate(|tx| {
+            let pending = (a.state
+                == task_runtime_core::records::action_intent::ActionState::ApprovalPending)
+                .then(|| crate::actions::approval_id_for(&a.attempt_id));
+            crate::defense::Inspection::check(self, tx, &a, pending.as_ref())?;
             tx.approve_org_action(&a, &person, &q.binding_core_digest, now)?;
             if let Some(s) = submission {
                 let (ledger, epoch) = self.signing_identity(tx)?;
-                let c = crate::org_vote_hardware_challenge(
-                    &a.attempt_id,
+                let c = crate::hardware::vote_challenge(
+                    tx,
+                    &a,
                     &q.binding_core_digest,
                     &ledger,
                     &epoch,
-                )
-                .map_err(|_| R::AuthorityDenied)?;
+                )?;
                 let task = tx.get_task(&a.task_id)?.ok_or(R::AuthorityDenied)?;
                 let p = self.verify_hardware(
                     tx,

@@ -41,6 +41,7 @@ pub(crate) const ACTION_UNIT: &str = "operations";
 
 /// The result of evaluating one proposed action against the authority of its task.
 pub struct Evaluation {
+    pub(crate) inspection: crate::defense::Inspection,
     /// The action as its adapter resolved it.
     pub resolved: ResolvedAction,
     /// The grant that covers the action.
@@ -238,7 +239,13 @@ impl Runtime {
         let classification = policy
             .classify(adapter_id, &resolved.method, &resolved.normalized_target)
             .ok_or_else(|| from_reason(ReasonCode::GrantMissing))?;
-        let rule = classification.rule().clone();
+        let mut rule = classification.rule().clone();
+        let inspection = self.read(|tx| {
+            crate::defense::Inspection::load(tx, &task.task_id, &task.org_id, adapter_id)
+        })?;
+        if inspection.step_up && !self.read_only_mcp(adapter_id, raw) {
+            rule.approval = ApprovalClass::Required;
+        }
         let policy_rule_ref = classification.policy_rule_ref().to_owned();
         let revocation_version = self
             .inner
@@ -304,6 +311,7 @@ impl Runtime {
             ApprovalClass::Required => None,
         };
         Ok(Evaluation {
+            inspection,
             resolved,
             grant,
             policy,
@@ -444,7 +452,14 @@ impl Runtime {
         let grant = self
             .read(|tx| tx.current_grant(&attempt.grant_ref.id))?
             .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the grant is not stored"))?;
-        let not_required = match classification.rule().approval {
+        let mut rule = classification.rule().clone();
+        if attempt.approval_ref.is_some()
+            || attempt.state
+                == task_runtime_core::records::action_intent::ActionState::ApprovalPending
+        {
+            rule.approval = ApprovalClass::Required;
+        }
+        let not_required = match rule.approval {
             ApprovalClass::NotRequired => Some(
                 NotRequiredApproval::from_classification(&classification).map_err(from_reason)?,
             ),
@@ -460,7 +475,7 @@ impl Runtime {
         Ok(Rebuilt {
             core,
             not_required,
-            rule: classification.rule().clone(),
+            rule,
         })
     }
 

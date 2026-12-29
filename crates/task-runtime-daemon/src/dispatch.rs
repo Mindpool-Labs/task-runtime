@@ -289,6 +289,7 @@ pub async fn handle(
             let mut response = json!({
                 "approval_id": view.approval_id,
                 "nonce": view.nonce,
+                "stale_inspection": view.stale_inspection,
                 "core": to_json(&view.core)?,
                 "core_digest": view.core_digest.to_string(),
             });

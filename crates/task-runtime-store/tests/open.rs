@@ -103,13 +103,22 @@ fn the_schema_holds_every_table() {
         "sessions",
         "session_tombstones",
         "task_quarantines",
+        "task_taint_marks",
+        "workspace_provenance",
+        "workspace_taint_marks",
+        "workspace_attachments",
+        "action_defense_bindings",
+        "approval_defense_bindings",
+        "defense_policy_state",
+        "pending_defense_policy_changes",
+        "defense_relaxation_challenges",
     ] {
         assert!(tables.iter().any(|name| name == table), "missing {table}");
     }
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
 }
 
 #[test]
@@ -119,7 +128,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 14)
+        .pragma_update(None, "user_version", 15)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -207,7 +216,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 13);
+    assert_eq!(store.schema_version().unwrap(), 14);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -225,7 +234,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
 }
 
 #[test]
@@ -292,7 +301,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 13);
+    assert_eq!(store.schema_version().unwrap(), 14);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -389,7 +398,7 @@ fn migration_stamps_existing_and_new_tasks_and_limits_active_sessions() {
     db.execute_batch(UNDO_SESSIONS).unwrap();
     db.pragma_update(None, "user_version", 12).unwrap();
     let upgraded = open_at(&path);
-    assert_eq!(upgraded.schema_version().unwrap(), 13);
+    assert_eq!(upgraded.schema_version().unwrap(), 14);
     assert_eq!(stamp(), epoch);
     let insert = |id: &str| {
         db.execute("INSERT INTO sessions SELECT ?,org_id,task_id,1,created_database_epoch,'boot_00000000000000000000000000000001',1,NULL,NULL FROM tasks",[id])
@@ -408,7 +417,11 @@ fn migration_stamps_existing_and_new_tasks_and_limits_active_sessions() {
     insert("second").unwrap();
 }
 
-const UNDO_SESSIONS:&str="DROP TABLE sessions; DROP TABLE session_tombstones; DROP TABLE task_quarantines; ALTER TABLE tasks DROP COLUMN created_database_epoch;";
+const UNDO_SESSIONS:&str="DROP TABLE task_taint_marks; DROP TABLE workspace_provenance;
+DROP TABLE workspace_taint_marks; DROP TABLE workspace_attachments;
+DROP TABLE action_defense_bindings; DROP TABLE approval_defense_bindings;
+DROP TABLE pending_defense_policy_changes; DROP TABLE defense_policy_state; DROP TABLE defense_relaxation_challenges;
+DROP TABLE sessions; DROP TABLE session_tombstones; DROP TABLE task_quarantines; ALTER TABLE tasks DROP COLUMN created_database_epoch;";
 
 #[test]
 fn migration_preserves_uncertainty_for_nonterminal_tasks_after_restore() {

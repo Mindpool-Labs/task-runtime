@@ -742,6 +742,12 @@ impl Harness {
         }
         if let Some(root) = &config.evidence_export_dir {
             fs::create_dir_all(root).expect("the export directory");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+                    .expect("the export directory mode");
+            }
         }
         let lock = StateDirLock::acquire(&state_dir).expect("the state directory lock is taken");
         let runtime = Runtime::new(

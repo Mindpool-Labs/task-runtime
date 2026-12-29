@@ -1,89 +1,22 @@
 //! Live hardware authorization, dispatch and restore tests.
+#[path = "support/hardware.rs"]
+mod strict_support;
 mod support;
-use aws_lc_rs::{
-    rand::SystemRandom,
-    signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
-};
 use neuronedge_os_crypto_fips::{FipsEd25519Verifier, FipsHasher};
 use neuronedge_os_crypto_traits::{Hasher, SecretBytes};
 use neuronedge_os_receipts::*;
 use serde_json::json;
 use std::{fs, path::Path, sync::Arc};
+use strict_support::*;
 use support::*;
 use task_runtime_adapters::fakes::target::Script;
 use task_runtime_core::{
-    base64::url_encode,
     ed25519::{Signer, SigningKey},
     reason::ReasonCode,
     records::{action_intent::ActionIntent, action_receipt::OutcomeState},
-    roles::Role,
 };
 use task_runtime_runtime::*;
-const SECOND: u32 = 2011;
 const N: u32 = 401;
-fn public(n: u8) -> [u8; 32] {
-    SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()
-}
-enum Key {
-    Ed(u8),
-    Ec(EcdsaKeyPair),
-}
-impl Key {
-    fn new(ec: bool, n: u8) -> Self {
-        if ec {
-            Self::Ec(EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap())
-        } else {
-            Self::Ed(n)
-        }
-    }
-    fn enrollment(&self, name: &str, owner: &str, role: Role) -> (String, EnrolledHardwareKey) {
-        let (algorithm, public_key) = match self {
-            Self::Ed(n) => (HardwareKeyAlgorithm::Ed25519, public(*n).to_vec()),
-            Self::Ec(k) => (
-                HardwareKeyAlgorithm::Es256,
-                k.public_key().as_ref().to_vec(),
-            ),
-        };
-        (
-            name.into(),
-            EnrolledHardwareKey {
-                credential_id: name.into(),
-                owner_subject: owner.into(),
-                algorithm,
-                public_key,
-                allowed_roles: [role].into(),
-            },
-        )
-    }
-    fn assertion(&self, id: &str, c: [u8; 32], count: u32) -> HardwareKeySubmission {
-        let client_data_json=serde_json::to_vec(&json!({"type":"webauthn.get","origin":"https://runtime.example","challenge":url_encode(&c)})).unwrap();
-        let mut authenticator_data = FipsHasher.sha256(b"runtime.example").to_vec();
-        authenticator_data.push(5);
-        authenticator_data.extend(count.to_be_bytes());
-        let signed = [
-            authenticator_data.as_slice(),
-            &FipsHasher.sha256(&client_data_json),
-        ]
-        .concat();
-        let signature = match self {
-            Self::Ed(n) => SigningKey::from_bytes(&[*n; 32])
-                .sign(&signed)
-                .to_bytes()
-                .to_vec(),
-            Self::Ec(k) => k
-                .sign(&SystemRandom::new(), &signed)
-                .unwrap()
-                .as_ref()
-                .to_vec(),
-        };
-        HardwareKeySubmission {
-            credential_id: id.into(),
-            authenticator_data,
-            client_data_json,
-            signature,
-        }
-    }
-}
 fn open(
     path: &Path,
     state: &Path,
@@ -94,60 +27,6 @@ fn open(
         "checkpoint".into(),
         SecretBytes::new(vec![31; 32]),
     )
-}
-fn setup(
-    ec: bool,
-    adapter: Option<Arc<ShiftingAdapter>>,
-) -> (Harness, Arc<LaneWorkspace>, Key, Key) {
-    setup_with_hook(ec, adapter, None)
-}
-fn setup_with_hook(
-    ec: bool,
-    adapter: Option<Arc<ShiftingAdapter>>,
-    hook: Option<Arc<Hook>>,
-) -> (Harness, Arc<LaneWorkspace>, Key, Key) {
-    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
-    let mut setup = lane_setup(&lanes);
-    setup.lifecycle_hook = hook;
-    if let Some(adapter) = adapter {
-        setup.action_adapter = Some(adapter)
-    }
-    let mut h = Harness::build(setup);
-    let roles = fs::read_to_string(fixture("config/role-map.toml")).unwrap();
-    let roles = roles.replace("local:operator-5", "local:operator-1");
-    h.write_role_map(&format!("{roles}\n[[entries]]\nuid = {SECOND}\nroles = [\"issuer\"]\nperson_subject = \"local:issuer\"\norg_ids = [\"{ORG}\"]\n"));
-    let (ledger, epoch) = h.runtime.hardware_identity().unwrap();
-    let sink = FileExternalCheckpointSink::provision_new(
-        h.dir.path().join("checkpoint"),
-        &h.state_dir,
-        "checkpoint".into(),
-        SecretBytes::new(vec![31; 32]),
-        &ledger,
-        &epoch,
-    )
-    .unwrap();
-    let issuer = Key::new(ec, 8);
-    let approver = Key::new(!ec, 9);
-    let mut own = Key::Ed(10).enrollment("self", "local:operator-1", Role::Issuer);
-    own.1.allowed_roles.insert(Role::Approver);
-    let cfg = NeuronEdgeOsStrictConfig::new(
-        "runtime.example".into(),
-        "https://runtime.example".into(),
-        [
-            issuer.enrollment("issue", "local:issuer", Role::Issuer),
-            approver.enrollment("approve", "local:operator-4", Role::Approver),
-            own,
-        ]
-        .into(),
-        Arc::new(sink),
-        "writer".into(),
-        SecretBytes::new(vec![30; 32]),
-        "checkpoint".into(),
-        public(31),
-    );
-    h.config.authority_hardening = AuthorityHardening::NeuronEdgeOsStrict(cfg);
-    h.runtime = h.restart();
-    (h, lanes, issuer, approver)
 }
 async fn ready(ec: bool, adapter: Option<Arc<ShiftingAdapter>>) -> (Fixture, ActionIntent) {
     let (h, lanes, issuer, approver) = setup(ec, adapter);
@@ -504,45 +383,6 @@ async fn missing_checkpoint_refuses_restart_and_dispatch() {
 use runtime::Runtime;
 use task_runtime_core::local_api::OrgVote;
 
-async fn issue(h: &Harness, rt: &Runtime, n: u32, count: u32, unit: Option<&str>) {
-    rt.create_task(&principal(ISSUER), create_request(n))
-        .await
-        .unwrap();
-    let mut request = grant_request(n, n);
-    request.org_unit_id = unit.map(str::to_owned);
-    let (ledger, epoch) = rt.hardware_identity().unwrap();
-    let policy = h.parts.policy.current(&request.org_id).await.unwrap();
-    let nonce = format!("grant-{n}");
-    let c =
-        grant_hardware_challenge(&request, &policy.policy_digest, &ledger, &epoch, &nonce).unwrap();
-    rt.issue_grant_with_hardware_key(
-        &principal(SECOND),
-        request,
-        &nonce,
-        &Key::Ed(8).assertion("issue", c, count),
-    )
-    .await
-    .unwrap();
-}
-async fn propose(rt: &Runtime, lanes: &LaneWorkspace, n: u32) -> (Run, Lane, ActionIntent) {
-    let run = rt
-        .start_task(&principal(ISSUER), &task_id(n))
-        .await
-        .unwrap()
-        .run;
-    let lane = lanes.take_lane();
-    let a = rt
-        .propose_action(
-            &task_id(n),
-            1,
-            merge_action(42),
-            "merge_change",
-            &format!("proposal-{n}"),
-        )
-        .await
-        .unwrap();
-    (run, lane, a)
-}
 async fn approve(rt: &Runtime, key: &Key, a: &ActionIntent, count: u32) {
     let who = principal(APPROVER);
     let id = actions::approval_id_for(&a.attempt_id);
@@ -712,7 +552,12 @@ async fn strict_org_votes_require_current_hardware() {
     use task_runtime_core::org_policy::*;
     use task_runtime_store::{OpenOptions, Store};
     const UNIT: &str = "ou_00000000000000000000000000000001";
-    for revoked in [false, true] {
+    for (revoked, tainted, drift) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let (h, lanes, _, approver) = setup(false, None);
         h.write_policy(not_required);
         issue(&h, &h.runtime, N, 1, Some(UNIT)).await;
@@ -762,14 +607,30 @@ async fn strict_org_votes_require_current_hardware() {
             .unwrap();
 
         let rt = without(&h, if revoked { "approve" } else { "control" });
+        let tenant = neuronedge_os_types::TenantId::parse(ORG).unwrap();
+        let task = neuronedge_os_types::TaskId::parse(task_id(N).as_str()).unwrap();
+        let mark = || {
+            rt.record_task_taint(
+                &tenant,
+                &task,
+                neuronedge_os_types::TaintClass::UntrustedWeb,
+                "source",
+            )
+        };
+        if tainted {
+            mark().await.unwrap();
+        }
         let (_run, _lane, a) = propose(&rt, &lanes, N).await;
-        let core = rt
-            .rebuild_binding(&a.task_id, &a.action_id)
-            .await
-            .unwrap()
-            .core()
-            .digest()
-            .unwrap();
+        let core = if tainted {
+            a.approval_binding_digest.clone()
+        } else {
+            rt.rebuild_binding(&a.task_id, &a.action_id)
+                .await
+                .unwrap()
+                .core()
+                .digest()
+                .unwrap()
+        };
         let vote = || OrgVote {
             action_id: a.action_id.clone(),
             attempt_id: a.attempt_id.clone(),
@@ -786,6 +647,53 @@ async fn strict_org_votes_require_current_hardware() {
         );
         let (ledger, epoch) = rt.hardware_identity().unwrap();
         let c = org_vote_hardware_challenge(&a.attempt_id, &core, &ledger, &epoch).unwrap();
+        if drift {
+            mark().await.unwrap();
+        }
+        if tainted || drift {
+            let err = h
+                .runtime
+                .org_approve_with_hardware_key(&who, vote(), &approver.assertion("approve", c, 1))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.reason_code,
+                if drift {
+                    ReasonCode::StaleInspection
+                } else {
+                    ReasonCode::AuthorityDenied
+                }
+            );
+            assert_eq!(
+                h.admin.read(|tx| tx.get_hw_sign_count("approve")).unwrap(),
+                0
+            );
+            if drift {
+                continue;
+            }
+            let digest = rt.task_taint_classes(&a.task_id).unwrap().1;
+            let bound = org_vote_hardware_challenge_with_taint(
+                &a.attempt_id,
+                &core,
+                &ledger,
+                &epoch,
+                &digest,
+            )
+            .unwrap();
+            h.runtime
+                .org_approve_with_hardware_key(
+                    &who,
+                    vote(),
+                    &approver.assertion("approve", bound, 1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                h.admin.read(|tx| tx.get_hw_sign_count("approve")).unwrap(),
+                1
+            );
+            continue;
+        }
         h.runtime
             .org_approve_with_hardware_key(&who, vote(), &approver.assertion("approve", c, 1))
             .await
@@ -1159,7 +1067,29 @@ async fn mixed_receipts_survive_reopen_and_export_pins_the_unconfirmed_tail() {
         f.dispatch(&a).await.unwrap().outcome_state,
         OutcomeState::Succeeded
     );
-    assert!(defense(rt, DefensePolicyChanged).await.unwrap().1.is_some());
+    assert_eq!(
+        defense(rt, DefensePolicyChanged)
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    let tenant = neuronedge_os_types::TenantId::parse(ORG).unwrap();
+    let policy = neuronedge_os_types::DefensePolicyV1 {
+        friction_freeze_threshold: 15,
+        ..neuronedge_os_types::DefensePolicyV1::strict_default()
+    };
+    rt.tighten_defense_policy(&principal(RUNTIME_ADMIN), &tenant, policy)
+        .await
+        .unwrap();
+    let seq = f.h.admin.read(|tx| tx.neuron_receipts()).unwrap().len() as u64;
+    assert_eq!(
+        rt.confirm_existing_defense_event(seq)
+            .await
+            .unwrap()
+            .confirmed_seq,
+        seq
+    );
     for kind in [TaintEscalated, FrictionFreeze] {
         assert!(defense(rt, kind).await.unwrap().1.is_none());
     }

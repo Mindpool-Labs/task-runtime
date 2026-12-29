@@ -832,7 +832,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-crypto-fips"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e54e595419e8f4c8f90349b85346c67126511995#e54e595419e8f4c8f90349b85346c67126511995"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=c939cfd0682dcf78f3ffa316dd311a7dddcc8696#c939cfd0682dcf78f3ffa316dd311a7dddcc8696"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-crypto-traits"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e54e595419e8f4c8f90349b85346c67126511995#e54e595419e8f4c8f90349b85346c67126511995"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=c939cfd0682dcf78f3ffa316dd311a7dddcc8696#c939cfd0682dcf78f3ffa316dd311a7dddcc8696"
 dependencies = [
  "subtle",
  "zeroize",
@@ -861,7 +861,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-policy"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e54e595419e8f4c8f90349b85346c67126511995#e54e595419e8f4c8f90349b85346c67126511995"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=c939cfd0682dcf78f3ffa316dd311a7dddcc8696#c939cfd0682dcf78f3ffa316dd311a7dddcc8696"
 dependencies = [
  "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
@@ -870,7 +870,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-receipts"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e54e595419e8f4c8f90349b85346c67126511995#e54e595419e8f4c8f90349b85346c67126511995"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=c939cfd0682dcf78f3ffa316dd311a7dddcc8696#c939cfd0682dcf78f3ffa316dd311a7dddcc8696"
 dependencies = [
  "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
@@ -879,7 +879,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-types"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e54e595419e8f4c8f90349b85346c67126511995#e54e595419e8f4c8f90349b85346c67126511995"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=c939cfd0682dcf78f3ffa316dd311a7dddcc8696#c939cfd0682dcf78f3ffa316dd311a7dddcc8696"
 dependencies = [
  "serde",
  "subtle",
@@ -1643,6 +1643,8 @@ name = "task-runtime-store"
 version = "0.0.0"
 dependencies = [
  "hex",
+ "neuronedge-os-crypto-fips",
+ "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
  "proptest",
  "rusqlite",

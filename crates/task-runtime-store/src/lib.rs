@@ -12,6 +12,8 @@ mod approval_requests;
 mod backup;
 mod budget;
 mod coordinator;
+pub mod defense;
+pub use defense::*;
 mod dispatch;
 mod evidence;
 mod fault;

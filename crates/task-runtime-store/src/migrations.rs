@@ -25,6 +25,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         13,
         include_str!("../migrations/0013_session_containment.sql"),
     ),
+    (
+        14,
+        include_str!("../migrations/0014_causal_taint_and_policy.sql"),
+    ),
 ];
 
 /// Applies every migration newer than the database's `user_version`.

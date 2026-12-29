@@ -343,6 +343,7 @@ impl Runtime {
         }
         let recorded = match self.inner.store.immediate(|tx| {
             tx.require_task_execution(task_id)?;
+            crate::defense::Inspection::check(self, tx, &attempt, None)?;
             self.restrict_votes(tx, &attempt)?;
             self.inner.motion.audit.check(tx, 1)?;
             tx.record_verified_intent(&intent)
@@ -540,6 +541,9 @@ impl Runtime {
         self.immediate(|tx| {
             insert_policy_if_absent(tx, &evaluation.policy, RUNTIME_ACTOR, now)?;
             tx.insert_action(&next)?;
+            evaluation
+                .inspection
+                .pin(tx, &next, pending.then_some(&request.approval_id))?;
             if let Some(binding) = &evaluation.not_required {
                 tx.pin_org_binding(&next, binding)?;
             }
@@ -599,6 +603,17 @@ impl Runtime {
         };
         if self.strict().is_some() || !evaluation.rule.retry_reuses_approval {
             return Ok(None);
+        }
+        let bound = self.read(|tx| {
+            Ok(tx.action_defense_binding(&old.action_id, &old.attempt_id)?
+                == evaluation.inspection.binding
+                && tx.approval_defense_binding(&reference.id)?.0 == evaluation.inspection.binding)
+        });
+        match bound {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) if e.reason_code == ReasonCode::StaleInspection => return Ok(None),
+            Err(e) => return Err(e),
         }
         let Some(approval) = self.read(|tx| tx.get_approval(&reference.id))? else {
             return Ok(None);
@@ -856,6 +871,7 @@ impl Runtime {
         let lock = self.ledger_lock().await;
         match self.inner.store.immediate(|tx| {
             tx.require_task_execution(&committed.task_id)?;
+            crate::defense::Inspection::check(self, tx, committed, None)?;
             self.restrict_votes(tx, committed)?;
             if committed.adapter_id == task_runtime_core::motion::EDGE_MOTION_ADAPTER {
                 let action: task_runtime_core::motion::MotionEnvelopeActionV1 =
@@ -1381,12 +1397,33 @@ impl Runtime {
                 }
                 self.commit_motion_receipt(marked, request, motion.and_then(|m| m.cause))?
             }
+            task_runtime_core::mcp::ADAPTER if answer.response_digest.is_some() => {
+                let digest = answer
+                    .response_digest
+                    .as_ref()
+                    .ok_or_else(|| from_reason(ReasonCode::OutcomeUnknown))?;
+                let exposure = self.immediate(|tx| {
+                    let exposure = self.record_mcp_output(tx, marked, digest)?;
+                    self.commit_signed_outcome(tx, &request)?;
+                    Ok(exposure)
+                })?;
+                self.stop_tainted_motion(&marked.task_id, &exposure)?;
+            }
             EDGE_OBSERVE_ADAPTER if answer.next_state == ActionState::Succeeded => {
                 let a: EdgeObserveActionV1 =
                     crate::motion::decode(marked.canonical_parameters.as_value())?;
                 let input: EdgeObserveInputV1 =
                     self.edge_input(&self.load_task(&marked.task_id)?)?;
                 let result = self.immediate(|tx| {
+                    let exposure = tx.record_task_taint(
+                        &neuronedge_os_types::TenantId::parse(marked.org_id.as_str())
+                            .map_err(|_| ReasonCode::AuthorityDenied)?,
+                        &neuronedge_os_types::TaskId::parse(marked.task_id.as_str())
+                            .map_err(|_| ReasonCode::AuthorityDenied)?,
+                        neuronedge_os_types::TaintClass::UntrustedExternalFeed,
+                        &a.reading_digest.to_string(),
+                        i64::try_from(now.unix_ms()).map_err(|_| ReasonCode::AuthorityDenied)?,
+                    )?;
                     tx.record_edge_observation(
                         &marked.task_id,
                         marked.run_epoch,
@@ -1397,13 +1434,14 @@ impl Runtime {
                         input.max_records_per_epoch,
                         now,
                     )?;
-                    self.commit_signed_outcome(tx, &request).map(drop)
+                    self.commit_signed_outcome(tx, &request).map(|_| exposure)
                 });
-                if let Err(e) = result {
-                    if e.reason_code == ReasonCode::TargetConflict {
-                        return self.record_answer(marked, &Answer::not_sent(e.reason_code));
+                match result {
+                    Ok(exposure) => self.stop_tainted_motion(&marked.task_id, &exposure)?,
+                    Err(e) if e.reason_code == ReasonCode::TargetConflict => {
+                        return self.record_answer(marked, &Answer::not_sent(e.reason_code))
                     }
-                    return Err(e);
+                    Err(e) => return Err(e),
                 }
             }
             _ => {

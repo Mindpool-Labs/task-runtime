@@ -26,6 +26,14 @@ use task_runtime_store::{
 
 /// The view of a pending approval request that an approver reads before deciding.
 pub struct ApprovalView {
+    /// The current taint or policy no longer matches the pending request.
+    pub stale_inspection: bool,
+    /// Classes inspected by the approver.
+    pub taint_classes: Vec<neuronedge_os_types::TaintClass>,
+    /// Canonical digest bound to version three assertions.
+    pub taint_set_digest: neuronedge_os_types::TaintSetDigest,
+    /// Current tenant policy digest.
+    pub defense_policy_digest: neuronedge_os_types::DefensePolicyDigest,
     /// The approval identifier.
     pub approval_id: Id,
     /// The nonce that the approver must echo.
@@ -103,7 +111,23 @@ impl Runtime {
         let rebuilt = self.rebuild_core(&task, &attempt).await?;
         let core_bytes = canonical::bytes(&rebuilt.core).map_err(from_reason)?;
         let core_digest = rebuilt.core.digest().map_err(from_reason)?;
+        let (inspected, stale_inspection) = self.read(|tx| {
+            let live = crate::defense::Inspection::load(
+                tx,
+                &attempt.task_id,
+                &attempt.org_id,
+                &attempt.adapter_id,
+            )?;
+            let stale = live.binding != tx.approval_defense_binding(approval_id)?.0
+                || live.binding
+                    != tx.action_defense_binding(&attempt.action_id, &attempt.attempt_id)?;
+            Ok((live, stale))
+        })?;
         Ok(ApprovalView {
+            stale_inspection,
+            taint_classes: inspected.classes,
+            taint_set_digest: inspected.binding.taint_set_digest,
+            defense_policy_digest: inspected.binding.defense_policy_digest,
             mcp: self.approval_mcp(&attempt)?,
             approval_id: approval_id.clone(),
             nonce: request.nonce,
@@ -130,6 +154,13 @@ impl Runtime {
         request_idempotency_key: &str,
     ) -> Result<Approval, RuntimeError> {
         if self.strict().is_some() {
+            if self
+                .get_approval_request(principal, approval_id)
+                .await
+                .is_ok_and(|v| v.stale_inspection)
+            {
+                return Err(from_reason(ReasonCode::StaleInspection));
+            }
             return Err(from_reason(ReasonCode::AuthorityDenied));
         }
         self.submit_decision(
@@ -267,26 +298,50 @@ impl Runtime {
         })?;
         let actor = principal_actor(principal);
         self.immediate(|tx| {
+            let inspected =
+                crate::defense::Inspection::check(self, tx, &attempt, Some(approval_id))?;
             let mut stored = None;
             if let Some((proof, expiry)) = submission {
                 let (ledger, epoch) = self.signing_identity(tx)?;
-                let challenge = crate::approval_hardware_challenge(
+                let v3 = crate::approval_hardware_challenge_with_taint(
                     &attempt.approval_binding_digest,
                     approval_id,
                     nonce_echo,
                     expiry,
                     &ledger,
                     &epoch,
+                    &inspected.binding.taint_set_digest,
                 )
                 .map_err(|e| StoreError::Reason(e.reason_code))?;
-                let p = self.verify_hardware(
-                    tx,
-                    proof,
-                    Role::Approver,
-                    &person,
-                    &[&task.initiator_subject, &attempt.subject],
-                    challenge,
-                )?;
+                let mut verify = |challenge| {
+                    self.verify_hardware(
+                        tx,
+                        proof,
+                        Role::Approver,
+                        &person,
+                        &[&task.initiator_subject, &attempt.subject],
+                        challenge,
+                    )
+                };
+                let (p, version) = match verify(v3) {
+                    Ok(p) => (p, 3),
+                    Err(StoreError::Reason(ReasonCode::AuthorityDenied))
+                        if inspected.classes.is_empty() =>
+                    {
+                        let v2 = crate::approval_hardware_challenge(
+                            &attempt.approval_binding_digest,
+                            approval_id,
+                            nonce_echo,
+                            expiry,
+                            &ledger,
+                            &epoch,
+                        )
+                        .map_err(|e| StoreError::Reason(e.reason_code))?;
+                        (verify(v2)?, 2)
+                    }
+                    Err(e) => return Err(e),
+                };
+                tx.set_challenge_version(approval_id, version)?;
                 tx.bind_hardware_authority(&approval.binding_digest, &p)?;
                 stored = Some(p);
             }

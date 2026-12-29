@@ -153,6 +153,37 @@ impl Call {
     }
 }
 impl Runtime {
+    // Only the signed catalog can exempt a tool from side-effect approval.
+    pub(crate) fn read_only_mcp(&self, adapter: &str, params: &Value) -> bool {
+        if adapter != ADAPTER {
+            return false;
+        }
+        let (Some(service), Some(tool)) = (params["service"].as_str(), params["tool"].as_str())
+        else {
+            return false;
+        };
+        self.catalog()
+            .ok()
+            .and_then(|c| c.server(service).ok())
+            .and_then(|s| s.allowed_tools.get(tool))
+            .is_some_and(|p| p.kind == McpOperationKind::ReadOnly)
+    }
+
+    pub(crate) fn record_mcp_output(
+        &self,
+        tx: &mut task_runtime_store::Tx<'_>,
+        a: &ActionIntent,
+        digest: &Digest,
+    ) -> std::result::Result<crate::TaintMutationOutcome, task_runtime_store::StoreError> {
+        tx.record_task_taint(
+            &neuronedge_os_types::TenantId::parse(a.org_id.as_str())
+                .map_err(|_| AuthorityDenied)?,
+            &neuronedge_os_types::TaskId::parse(a.task_id.as_str()).map_err(|_| AuthorityDenied)?,
+            neuronedge_os_types::TaintClass::UntrustedToolOutput,
+            &digest.to_string(),
+            self.defense_time()?,
+        )
+    }
     fn catalog(&self) -> Result<&McpToolAction> {
         self.inner
             .adapters
@@ -622,6 +653,7 @@ impl Runtime {
                 if *c.channel.cancel.borrow() {
                     return Err(GrantRevoked.into());
                 }
+                crate::defense::Inspection::check(self, tx, a, None)?;
                 tx.check_org_handoff(a, now)?;
                 permit.as_ref().ok_or(AuthorityDenied)?.check(a, now)?;
                 match Pin::new(&mut *stream).poll_write(cx, head.bytes()) {

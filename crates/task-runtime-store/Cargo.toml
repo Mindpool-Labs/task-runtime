@@ -8,6 +8,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+neuronedge-os-crypto-fips.workspace = true
+neuronedge-os-crypto-traits.workspace = true
 neuronedge-os-types.workspace = true
 tracing = { workspace = true }
 task-runtime-core = { path = "../task-runtime-core" }

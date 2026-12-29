@@ -134,20 +134,64 @@ mod link {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(
-    remote = "ReceiptSubject",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum ReceiptSubjectDef {
-    Action {
-        action_id: ActionId,
-    },
-    Session {
-        session_id: SessionId,
-        task_id: TaskId,
-    },
+// Preserve the original action and session encoding in existing ledgers.
+mod subject {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Legacy {
+        Action {
+            action_id: ActionId,
+        },
+        Session {
+            session_id: SessionId,
+            task_id: TaskId,
+        },
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    enum Scoped {
+        Tenant { tenant_id: TenantId },
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Legacy(Legacy),
+        Scoped(Scoped),
+    }
+    pub fn serialize<S: Serializer>(v: &ReceiptSubject, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            ReceiptSubject::Action { action_id } => Legacy::Action {
+                action_id: action_id.clone(),
+            }
+            .serialize(s),
+            ReceiptSubject::Session {
+                session_id,
+                task_id,
+            } => Legacy::Session {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+            }
+            .serialize(s),
+            ReceiptSubject::Tenant { tenant_id } => Scoped::Tenant {
+                tenant_id: tenant_id.clone(),
+            }
+            .serialize(s),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ReceiptSubject, D::Error> {
+        Ok(match Wire::deserialize(d)? {
+            Wire::Legacy(Legacy::Action { action_id }) => ReceiptSubject::Action { action_id },
+            Wire::Legacy(Legacy::Session {
+                session_id,
+                task_id,
+            }) => ReceiptSubject::Session {
+                session_id,
+                task_id,
+            },
+            Wire::Scoped(Scoped::Tenant { tenant_id }) => ReceiptSubject::Tenant { tenant_id },
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -187,7 +231,7 @@ struct ReceiptEntryV2Def {
     seq: u64,
     ledger_id: LedgerId,
     database_epoch: DatabaseEpoch,
-    #[serde(with = "ReceiptSubjectDef")]
+    #[serde(with = "subject")]
     subject: ReceiptSubject,
     #[serde(with = "ReceiptKindV2Def")]
     kind: ReceiptKindV2,

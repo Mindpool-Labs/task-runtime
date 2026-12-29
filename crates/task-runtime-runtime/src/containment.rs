@@ -281,4 +281,61 @@ impl Runtime {
         self.drain_revocations().await?;
         result
     }
+
+    /// Trusted host only. Durably quarantine a task, revoke grants, and stop live motion/MCP
+    /// even when no harness session row is open for the task.
+    pub async fn quarantine_task_for_defense(
+        &self,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        reason: &str,
+        actor: &str,
+    ) -> Result<(), RuntimeError> {
+        self.refuse_while_restoring()?;
+        if [reason, actor]
+            .iter()
+            .any(|v| v.trim().is_empty() || v.len() > 256)
+        {
+            return Err(from_reason(DENY));
+        }
+        let id = local(task_id.as_str())?;
+        let task = self
+            .read(|tx| tx.get_task(&id))?
+            .ok_or_else(|| from_reason(DENY))?;
+        if task.org_id.as_str() != tenant_id.as_str() {
+            return Err(from_reason(DENY));
+        }
+        self.stop_if_present(&id, StopReason::Cancelled);
+        self.inner.gateway.revoke_task(&id);
+        let guard = self.handoff(&id).lock_owned().await;
+        let now = self.time_or(task.updated_at);
+        let now_ms = i64::try_from(now.unix_ms()).map_err(|_| from_reason(DENY))?;
+        let grants = self.immediate(|tx| {
+            let live_task = tx.get_task(&id)?.ok_or(DENY)?;
+            if live_task.org_id.as_str() != tenant_id.as_str() {
+                return Err(DENY.into());
+            }
+            tx.quarantine_task(
+                task_id,
+                tenant_id,
+                reason,
+                actor,
+                self.boot_session_epoch(),
+                now_ms,
+            )?;
+            let grants = tx.list_task_grants(&id)?;
+            for grant in &grants {
+                tx.revoke_lineage(&grant.grant_id, actor, now)?;
+            }
+            Ok(grants)
+        })?;
+        for grant in grants {
+            self.inner.gateway.revoke(&grant.grant_id);
+        }
+        self.stop_if_present(&id, StopReason::Cancelled);
+        self.inner.gateway.revoke_task(&id);
+        drop(guard);
+        self.drain_revocations().await?;
+        Ok(())
+    }
 }

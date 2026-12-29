@@ -100,6 +100,9 @@ pub enum ReasonCode {
     /// A state version is no longer current.
     #[error("STALE_STATE_VERSION")]
     StaleStateVersion,
+    /// The inspected taint set or defense policy changed.
+    #[error("STALE_INSPECTION")]
+    StaleInspection,
     /// Required grant authority is absent.
     #[error("GRANT_MISSING")]
     GrantMissing,
@@ -293,6 +296,7 @@ impl ReasonCode {
             | Self::OrgUnitFrozen
             | Self::PolicyChanged
             | Self::PreDispatchCheckDenied
+            | Self::StaleInspection
             | Self::PreDispatchInterrupted => Retry::AfterFreshAuthority,
             Self::OrgThresholdUnsatisfied
             | Self::ApprovalRequired
@@ -348,7 +352,7 @@ impl ReasonCode {
             Self::OrgPolicyConflict | Self::OrgPolicyOpenReservations | Self::IdempotencyConflict | Self::StaleStateVersion => {
                 "Conflict; caller must read current state. Never retry a changed payload under the same key."
             }
-            Self::GrantMissing | Self::GrantExpired | Self::GrantRevoked | Self::OrgPolicyExpired | Self::OrgUnitUnknown | Self::OrgUnitFrozen | Self::PolicyChanged => {
+            Self::StaleInspection | Self::GrantMissing | Self::GrantExpired | Self::GrantRevoked | Self::OrgPolicyExpired | Self::OrgUnitUnknown | Self::OrgUnitFrozen | Self::PolicyChanged => {
                 "Retry only after accepted fresh authority; no automatic grant substitution."
             }
             Self::OrgThresholdUnsatisfied | Self::ApprovalRequired
@@ -606,6 +610,11 @@ mod tests {
                 Retry::AfterFreshAuthority,
             ),
             (
+                ReasonCode::StaleInspection,
+                "STALE_INSPECTION",
+                Retry::AfterFreshAuthority,
+            ),
+            (
                 ReasonCode::PreDispatchInterrupted,
                 "PRE_DISPATCH_INTERRUPTED",
                 Retry::AfterFreshAuthority,
@@ -722,7 +731,7 @@ mod tests {
         ];
         // This count guards row drift, not variant coverage: it counts `rows`, not the enum, so a
         // variant added without a row here is still untested. Add the row when adding a variant.
-        assert_eq!(rows.len(), 60);
+        assert_eq!(rows.len(), 61);
         for (reason, spelling, retry) in rows {
             assert_eq!(reason.to_string(), spelling);
             assert_eq!(
