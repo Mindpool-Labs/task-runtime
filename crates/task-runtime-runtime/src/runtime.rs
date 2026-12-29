@@ -102,7 +102,9 @@ pub(crate) struct Inner {
     pub(crate) claims: Mutex<()>,
     /// Holds the lock of the state directory until the last clone of the runtime drops.
     pub(crate) _lock: StateDirLock,
-    /// The optional external coordinator client. It is set once, before the runtime serves.
+    /// Immutable host consent and the last verified capability deadline.
+    pub(crate) defense_telemetry_opt_in: std::sync::OnceLock<Option<neuronedge_os_types::TenantId>>,
+    pub(crate) defense_telemetry_until: std::sync::atomic::AtomicU64,
     pub(crate) coordinator:
         std::sync::OnceLock<Arc<dyn task_runtime_adapters::traits::CoordinatorClient>>,
 }
@@ -291,6 +293,8 @@ impl Runtime {
                 _lock: lock,
                 handoffs: Mutex::default(),
                 lineage_ready: tokio::sync::OnceCell::new(),
+                defense_telemetry_opt_in: std::sync::OnceLock::new(),
+                defense_telemetry_until: std::sync::atomic::AtomicU64::new(0),
                 coordinator: std::sync::OnceLock::new(),
             }),
         })
@@ -302,6 +306,7 @@ impl Runtime {
         &self,
         client: Arc<dyn task_runtime_adapters::traits::CoordinatorClient>,
     ) -> Result<(), RuntimeError> {
+        self.inner.defense_telemetry_opt_in.get_or_init(|| None);
         self.inner.coordinator.set(client).map_err(|_| {
             error(
                 ReasonCode::InputAmbiguous,

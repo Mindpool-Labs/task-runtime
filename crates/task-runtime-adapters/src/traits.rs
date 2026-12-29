@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 use std::fmt;
 use std::path::PathBuf;
 use task_runtime_core::coordinator::{
-    ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage, GrantRequestBody,
-    ProjectionBatch, ProjectionReply,
+    ApprovalRequestBody, AuthorityDecision, AuthorityQuery, DefenseTelemetryBatch,
+    DefenseTelemetryReply, FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply,
 };
 use task_runtime_core::digest::Digest;
 use task_runtime_core::ids::Id;
@@ -477,6 +477,15 @@ pub trait InferenceAdapter: Send + Sync {
 /// Resolves raw action input and dispatches the resolved action to its target.
 #[async_trait]
 pub trait ActionAdapter: Send + Sync {
+    /// Certify that all decision fields fit the Class M/S cloud display schema.
+    /// Other actions require local approval.
+    fn cloud_approval_display_safe(
+        &self,
+        _action: &task_runtime_core::records::action_intent::ActionIntent,
+    ) -> bool {
+        false
+    }
+
     /// Signed MCP catalog, available only to the host broker.
     fn mcp(&self) -> Option<&crate::reference::target_mcp::McpToolAction> {
         None
@@ -605,6 +614,13 @@ pub trait CoordinatorClient: Send + Sync {
         &self,
         batch: &ProjectionBatch,
     ) -> Result<ProjectionReply, ReasonCode>;
+    /// Send an opt-in batch only after capability negotiation.
+    async fn submit_defense_telemetry(
+        &self,
+        _batch: &DefenseTelemetryBatch,
+    ) -> Result<DefenseTelemetryReply, ReasonCode> {
+        Err(ReasonCode::CoordinatorUnavailable)
+    }
     /// Asks the coordinator whether the named authority stands now.
     async fn current_authority(
         &self,

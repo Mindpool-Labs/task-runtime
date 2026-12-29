@@ -665,6 +665,47 @@ impl Runtime {
             requirements,
         })
     }
+    pub(crate) fn verify_finding(
+        &self,
+        tx: &Tx<'_>,
+        finding: &DefenseFindingV1,
+        task: &task_runtime_core::records::task_run::TaskRun,
+    ) -> Result<(), StoreError> {
+        let bytes = tx.neuron_receipt(finding.receipt_seq)?.ok_or(INVALID)?;
+        let LedgerEntry(entry) = serde_json::from_slice(&bytes).map_err(invalid)?;
+        let LedgerReceiptEntry::V2(event) = &entry else {
+            return Err(INVALID.into());
+        };
+        let (ledger, epoch) = self.identity(tx)?;
+        let signer = self.strict().ok_or(INVALID)?.signer().map_err(invalid)?;
+        if event.seq != finding.receipt_seq
+            || event.entry_hash != finding.receipt_hash
+            || event.ledger_id != ledger
+            || event.database_epoch != epoch
+            || event.signer_key_id != signer.key_id()
+            || !matches!(event.kind,ReceiptKindV2::DefenseEvent{kind,..} if kind==finding.kind)
+        {
+            return Err(INVALID.into());
+        }
+        let owned = match &event.subject {
+            ReceiptSubject::Session {
+                session_id,
+                task_id,
+            } => {
+                session_id == &finding.local_session_id && task_id.as_str() == task.task_id.as_str()
+            }
+            ReceiptSubject::Tenant { tenant_id } => tenant_id.as_str() == task.org_id.as_str(),
+            ReceiptSubject::Action { action_id } => tx
+                .get_action(&task_runtime_core::ids::Id::parse(action_id.as_str())?)?
+                .is_some_and(|a| a.task_id == task.task_id && a.org_id == task.org_id),
+        };
+        if !owned {
+            return Err(INVALID.into());
+        }
+        entry
+            .verify(&signer.public_key(), &FipsHasher, &FipsEd25519Verifier)
+            .map_err(invalid)
+    }
     /// Trusted host only. Append a defense observation and authenticate mandatory checkpoints before returning.
     pub async fn record_and_confirm_defense_event(
         &self,

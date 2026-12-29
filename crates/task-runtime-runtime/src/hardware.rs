@@ -269,6 +269,33 @@ pub fn approval_hardware_challenge_with_taint(
     ))
 }
 
+/// Bind the approval to the inspected core and causal set.
+#[allow(clippy::too_many_arguments)]
+pub fn approval_hardware_challenge_with_inspection(
+    digest: &Digest,
+    id: &Id,
+    nonce: &str,
+    expires_at: Instant,
+    ledger_id: &str,
+    database_epoch: &str,
+    taint_set_digest: &neuronedge_os_types::TaintSetDigest,
+    inspection_digest: &neuronedge_os_types::InspectionDigestV1,
+    inspector_version: u32,
+) -> Result<[u8; 32], RuntimeError> {
+    challenge(&(
+        "task-runtime.approval.v4",
+        digest,
+        id,
+        nonce,
+        expires_at,
+        ledger_id,
+        database_epoch,
+        taint_set_digest,
+        inspection_digest,
+        inspector_version,
+    ))
+}
+
 fn stored_challenge(
     tx: &Tx<'_>,
     a: &ActionIntent,
@@ -280,8 +307,25 @@ fn stored_challenge(
 ) -> Result<[u8; 32], StoreError> {
     let (binding, version) = tx.approval_defense_binding(id)?;
     let (ledger, epoch) = identity;
+    let report = tx
+        .approval_inspection_binding(id)?
+        .ok_or(ReasonCode::StaleInspection)?;
+    if report.payload_truncated {
+        return Err(ReasonCode::StaleInspection.into());
+    }
     match version {
-        3 => approval_hardware_challenge_with_taint(
+        4 => approval_hardware_challenge_with_inspection(
+            digest,
+            id,
+            nonce,
+            expiry,
+            ledger,
+            epoch,
+            &binding.taint_set_digest,
+            &report.inspection_digest,
+            report.inspector_version,
+        ),
+        3 if report.warnings.is_empty() => approval_hardware_challenge_with_taint(
             digest,
             id,
             nonce,
@@ -290,7 +334,7 @@ fn stored_challenge(
             epoch,
             &binding.taint_set_digest,
         ),
-        2 if tx.task_taint_classes(&a.task_id)?.0.is_empty() => {
+        2 if report.warnings.is_empty() && tx.task_taint_classes(&a.task_id)?.0.is_empty() => {
             approval_hardware_challenge(digest, id, nonce, expiry, ledger, epoch)
         }
         _ => return Err(DENY.into()),
@@ -349,6 +393,27 @@ pub fn org_vote_hardware_challenge_with_taint(
         taint,
     ))
 }
+/// Bind an organization vote to the inspected action and its causal set.
+pub fn org_vote_hardware_challenge_with_inspection(
+    attempt_id: &Id,
+    core_digest: &Digest,
+    ledger_id: &str,
+    database_epoch: &str,
+    taint: &neuronedge_os_types::TaintSetDigest,
+    inspection_digest: &neuronedge_os_types::InspectionDigestV1,
+    inspector_version: u32,
+) -> Result<[u8; 32], RuntimeError> {
+    challenge(&(
+        "neuronedge-os.org-vote.v3",
+        attempt_id,
+        core_digest,
+        ledger_id,
+        database_epoch,
+        taint,
+        inspection_digest,
+        inspector_version,
+    ))
+}
 pub(crate) fn vote_challenge(
     tx: &Tx<'_>,
     a: &ActionIntent,
@@ -357,7 +422,20 @@ pub(crate) fn vote_challenge(
     epoch: &str,
 ) -> Result<[u8; 32], StoreError> {
     let (classes, digest) = tx.task_taint_classes(&a.task_id)?;
-    if classes.is_empty() {
+    let report = tx
+        .action_inspection_binding(&a.action_id, &a.attempt_id)?
+        .ok_or(ReasonCode::StaleInspection)?;
+    if !report.warnings.is_empty() {
+        org_vote_hardware_challenge_with_inspection(
+            &a.attempt_id,
+            core,
+            ledger,
+            epoch,
+            &digest,
+            &report.inspection_digest,
+            report.inspector_version,
+        )
+    } else if classes.is_empty() {
         org_vote_hardware_challenge(&a.attempt_id, core, ledger, epoch)
     } else {
         org_vote_hardware_challenge_with_taint(&a.attempt_id, core, ledger, epoch, &digest)
@@ -510,7 +588,18 @@ impl Runtime {
         tx: &mut Tx<'_>,
         a: &ActionIntent,
     ) -> Result<(), StoreError> {
-        if self.strict().is_none() || !tx.org_governed(&a.org_id)? {
+        if !tx.org_governed(&a.org_id)? {
+            return Ok(());
+        }
+        let warned = !tx
+            .action_inspection_binding(&a.action_id, &a.attempt_id)?
+            .ok_or(ReasonCode::StaleInspection)?
+            .warnings
+            .is_empty();
+        if self.strict().is_none() {
+            if warned {
+                tx.restrict_voters(BTreeSet::new());
+            }
             return Ok(());
         }
         let task = tx.get_task(&a.task_id)?.ok_or(DENY)?;
@@ -523,7 +612,7 @@ impl Runtime {
             let mut valid = self
                 .recheck(&p, Role::Approver, &person, &excluded, vote)
                 .is_ok();
-            if !valid {
+            if !valid && !warned {
                 if let Some(r) = &a.approval_ref {
                     let v = tx.get_approval(&r.id)?.ok_or(DENY)?;
                     if let ApprovalMember::Required(m) = v.binding.approval {

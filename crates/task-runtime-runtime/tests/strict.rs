@@ -552,13 +552,19 @@ async fn strict_org_votes_require_current_hardware() {
     use task_runtime_core::org_policy::*;
     use task_runtime_store::{OpenOptions, Store};
     const UNIT: &str = "ou_00000000000000000000000000000001";
-    for (revoked, tainted, drift) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (revoked, tainted, drift, warned) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
     ] {
-        let (h, lanes, _, approver) = setup(false, None);
+        let adapter = warned.then(|| {
+            let a = ShiftingAdapter::new();
+            a.shift(Shift::Warning);
+            a
+        });
+        let (h, lanes, _, approver) = setup(false, adapter);
         h.write_policy(not_required);
         issue(&h, &h.runtime, N, 1, Some(UNIT)).await;
         let key = SigningKey::from_bytes(&[42; 32]);
@@ -647,6 +653,67 @@ async fn strict_org_votes_require_current_hardware() {
         );
         let (ledger, epoch) = rt.hardware_identity().unwrap();
         let c = org_vote_hardware_challenge(&a.attempt_id, &core, &ledger, &epoch).unwrap();
+        if warned {
+            let standard =
+                h.restart_with(|cfg| cfg.authority_hardening = AuthorityHardening::Standard);
+            assert_eq!(
+                standard
+                    .org_approve(&who, vote())
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::AuthorityDenied
+            );
+            let report = h
+                .admin
+                .read(|tx| tx.action_inspection_binding(&a.action_id, &a.attempt_id))
+                .unwrap()
+                .unwrap();
+            assert!(!report.warnings.is_empty());
+            let digest = rt.task_taint_classes(&a.task_id).unwrap().1;
+            let v2 = org_vote_hardware_challenge_with_taint(
+                &a.attempt_id,
+                &core,
+                &ledger,
+                &epoch,
+                &digest,
+            )
+            .unwrap();
+            for old in [c, v2] {
+                assert_eq!(
+                    rt.org_approve_with_hardware_key(
+                        &who,
+                        vote(),
+                        &approver.assertion("approve", old, 1)
+                    )
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                    ReasonCode::AuthorityDenied
+                );
+            }
+            let v3 = org_vote_hardware_challenge_with_inspection(
+                &a.attempt_id,
+                &core,
+                &ledger,
+                &epoch,
+                &digest,
+                &report.inspection_digest,
+                report.inspector_version,
+            )
+            .unwrap();
+            rt.org_approve_with_hardware_key(&who, vote(), &approver.assertion("approve", v3, 1))
+                .await
+                .unwrap();
+            assert_eq!(
+                rt.dispatch(&a.task_id, &a.action_id)
+                    .await
+                    .unwrap()
+                    .outcome_state,
+                OutcomeState::Succeeded
+            );
+            continue;
+        }
         if drift {
             mark().await.unwrap();
         }

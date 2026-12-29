@@ -76,6 +76,9 @@ pub enum Decision {
 /// The answer of the coordinator to one preflight authority check.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AuthorityDecision {
+    /// Features advertised by the coordinator. Older coordinators omit this field.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     /// The verdict.
     pub decision: Decision,
     /// Whether a later check may succeed without a change in the request.
@@ -84,6 +87,40 @@ pub struct AuthorityDecision {
     pub reason_code: String,
     /// The Unix time until which the verdict holds, when the coordinator gives one.
     pub valid_until: Option<u64>,
+}
+
+/// Capability required before sending any defense finding.
+pub const DEFENSE_TELEMETRY_CAPABILITY: &str = "defense_telemetry_v1";
+
+/// Bounded, opt-in defense findings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefenseTelemetryBatch {
+    /// Wire format version, currently one.
+    pub schema_version: u8,
+    /// One to sixteen validated findings.
+    pub findings: Vec<neuronedge_os_types::DefenseFindingV1>,
+}
+impl DefenseTelemetryBatch {
+    /// Reject malformed or oversized submissions before transport.
+    pub fn validate(&self) -> Result<(), ReasonCode> {
+        if self.schema_version != 1 || !(1..=16).contains(&self.findings.len()) {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        self.findings
+            .iter()
+            .try_for_each(|finding| finding.validate().map_err(|_| ReasonCode::InputAmbiguous))
+    }
+}
+
+/// Coordinator acknowledgement of an optional submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefenseTelemetryReply {
+    /// Newly accepted findings.
+    pub accepted: u64,
+    /// Findings previously received.
+    pub deduplicated: u64,
 }
 
 /// The error object of a failed response.

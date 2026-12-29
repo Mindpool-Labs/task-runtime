@@ -238,6 +238,18 @@ impl Tx<'_> {
         }
         Ok(())
     }
+    /// Read a single signed receipt without loading the whole ledger.
+    pub fn neuron_receipt(&self, seq: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        let seq = i64::try_from(seq).map_err(|_| ReasonCode::AuthorityDenied)?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT entry FROM neuronedge_os_receipts WHERE seq=?",
+                [seq],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
     /// Read only the last event when extending the ledger.
     pub fn last_neuron_receipt(&self) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self

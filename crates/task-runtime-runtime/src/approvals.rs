@@ -26,6 +26,18 @@ use task_runtime_store::{
 
 /// The view of a pending approval request that an approver reads before deciding.
 pub struct ApprovalView {
+    /// Digest of the canonical inspection.
+    pub inspection_digest: Option<neuronedge_os_types::InspectionDigestV1>,
+    /// Inspector algorithm.
+    pub inspector_version: Option<u32>,
+    /// Some bytes were outside the scan limit.
+    pub payload_truncated: bool,
+    /// Warnings in deterministic order.
+    pub inspection_warnings: Vec<neuronedge_os_types::InspectionWarning>,
+    /// Entropy of scanned bytes.
+    pub entropy_milli_bits: Option<u32>,
+    /// All decision fields can be approved through the coordinator.
+    pub cloud_approval_eligible: bool,
     /// The current taint or policy no longer matches the pending request.
     pub stale_inspection: bool,
     /// Classes inspected by the approver.
@@ -111,19 +123,37 @@ impl Runtime {
         let rebuilt = self.rebuild_core(&task, &attempt).await?;
         let core_bytes = canonical::bytes(&rebuilt.core).map_err(from_reason)?;
         let core_digest = rebuilt.core.digest().map_err(from_reason)?;
-        let (inspected, stale_inspection) = self.read(|tx| {
+        let report = crate::defense::report(&core_bytes).map_err(crate::error::from_store)?;
+        let (inspected, stale_inspection, cloud_approval_eligible) = self.read(|tx| {
             let live = crate::defense::Inspection::load(
                 tx,
                 &attempt.task_id,
                 &attempt.org_id,
                 &attempt.adapter_id,
             )?;
-            let stale = live.binding != tx.approval_defense_binding(approval_id)?.0
+            let pinned = tx.approval_inspection_binding(approval_id)?;
+            let stale = !pinned.as_ref().is_some_and(|p| p.matches(&report))
+                || pinned
+                    != tx.action_inspection_binding(&attempt.action_id, &attempt.attempt_id)?
+                || core_digest != attempt.approval_binding_digest
+                || live.binding != tx.approval_defense_binding(approval_id)?.0
                 || live.binding
                     != tx.action_defense_binding(&attempt.action_id, &attempt.attempt_id)?;
-            Ok((live, stale))
+            let eligible = !stale
+                && live.classes.is_empty()
+                && !report.payload_truncated
+                && report.warnings.is_empty()
+                && pinned.is_some_and(|p| p.cloud_display_safe)
+                && self.display_safe(&attempt);
+            Ok((live, stale, eligible))
         })?;
         Ok(ApprovalView {
+            inspection_digest: Some(report.inspection_digest),
+            inspector_version: Some(report.inspector_version),
+            inspection_warnings: report.warnings.into_iter().collect(),
+            payload_truncated: report.payload_truncated,
+            entropy_milli_bits: Some(report.entropy_milli_bits),
+            cloud_approval_eligible,
             stale_inspection,
             taint_classes: inspected.classes,
             taint_set_digest: inspected.binding.taint_set_digest,
@@ -300,9 +330,27 @@ impl Runtime {
         self.immediate(|tx| {
             let inspected =
                 crate::defense::Inspection::check(self, tx, &attempt, Some(approval_id))?;
+            let report = tx
+                .approval_inspection_binding(approval_id)?
+                .ok_or(ReasonCode::StaleInspection)?;
+            if !report.warnings.is_empty() && submission.is_none() {
+                return Err(ReasonCode::AuthorityDenied.into());
+            }
             let mut stored = None;
             if let Some((proof, expiry)) = submission {
                 let (ledger, epoch) = self.signing_identity(tx)?;
+                let v4 = crate::approval_hardware_challenge_with_inspection(
+                    &attempt.approval_binding_digest,
+                    approval_id,
+                    nonce_echo,
+                    expiry,
+                    &ledger,
+                    &epoch,
+                    &inspected.binding.taint_set_digest,
+                    &report.inspection_digest,
+                    report.inspector_version,
+                )
+                .map_err(|e| StoreError::Reason(e.reason_code))?;
                 let v3 = crate::approval_hardware_challenge_with_taint(
                     &attempt.approval_binding_digest,
                     approval_id,
@@ -323,21 +371,29 @@ impl Runtime {
                         challenge,
                     )
                 };
-                let (p, version) = match verify(v3) {
-                    Ok(p) => (p, 3),
+                let (p, version) = match verify(v4) {
+                    Ok(p) => (p, 4),
                     Err(StoreError::Reason(ReasonCode::AuthorityDenied))
-                        if inspected.classes.is_empty() =>
+                        if report.warnings.is_empty() =>
                     {
-                        let v2 = crate::approval_hardware_challenge(
-                            &attempt.approval_binding_digest,
-                            approval_id,
-                            nonce_echo,
-                            expiry,
-                            &ledger,
-                            &epoch,
-                        )
-                        .map_err(|e| StoreError::Reason(e.reason_code))?;
-                        (verify(v2)?, 2)
+                        match verify(v3) {
+                            Ok(p) => (p, 3),
+                            Err(StoreError::Reason(ReasonCode::AuthorityDenied))
+                                if inspected.classes.is_empty() =>
+                            {
+                                let v2 = crate::approval_hardware_challenge(
+                                    &attempt.approval_binding_digest,
+                                    approval_id,
+                                    nonce_echo,
+                                    expiry,
+                                    &ledger,
+                                    &epoch,
+                                )
+                                .map_err(|e| StoreError::Reason(e.reason_code))?;
+                                (verify(v2)?, 2)
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     Err(e) => return Err(e),
                 };
@@ -345,7 +401,7 @@ impl Runtime {
                 tx.bind_hardware_authority(&approval.binding_digest, &p)?;
                 stored = Some(p);
             }
-            if tx.org_governed(&attempt.org_id)? {
+            if report.warnings.is_empty() && tx.org_governed(&attempt.org_id)? {
                 tx.count_org_approval(&attempt, &person, now)?;
                 if let Some(p) = stored {
                     tx.bind_vote(&attempt, &person, &p)?;

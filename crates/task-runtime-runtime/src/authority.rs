@@ -22,7 +22,7 @@ use task_runtime_core::records::grant::{AuthorityGrant, BudgetValue, BudgetValue
 use task_runtime_core::records::policy::{ApprovalClass, BudgetMode, PolicyRecord, PolicyRule};
 use task_runtime_core::records::task_run::{TaskRun, VersionedDigestRef};
 use task_runtime_core::records::{context_ref::TaskContextRef, BoundedValue};
-use task_runtime_store::StoreError;
+use task_runtime_store::{StoreError, Tx};
 
 /// The members that a proposal may not name. Each one is part of the authority the runtime
 /// reads from its own records.
@@ -274,8 +274,9 @@ impl Runtime {
             adapter_id,
             raw,
         )?;
-        let execution_profile = self.execution_profile(task, false)?;
-        let context = self.context_of(task)?;
+        let execution_profile =
+            Self::execution_profile(task, None).map_err(crate::error::from_store)?;
+        let context = self.read(|tx| Self::context_of(tx, task))?;
         let core = ApprovalBindingCore::new(
             ApprovalScope {
                 org_id: task.org_id.clone(),
@@ -465,13 +466,17 @@ impl Runtime {
             ),
             ApprovalClass::Required => None,
         };
-        let core = self.binding_core(
-            task,
-            attempt,
-            grant_ref(&grant),
-            policy_ref(&policy),
-            ApprovalBudget::from_authority(&classification, &grant),
-        )?;
+        let core = self.read(|tx| {
+            Self::binding_core(
+                tx,
+                Self::execution_profile(task, Some(tx))?,
+                task,
+                attempt,
+                grant_ref(&grant),
+                policy_ref(&policy),
+                ApprovalBudget::from_authority(&classification, &grant),
+            )
+        })?;
         Ok(Rebuilt {
             core,
             not_required,
@@ -482,13 +487,14 @@ impl Runtime {
     /// Builds the binding fields of an attempt from its stored members, the grant, the policy, and
     /// the budget given, and the profile and the context as they are now.
     fn binding_core(
-        &self,
+        tx: &Tx<'_>,
+        profile: ApprovalExecutionProfile,
         task: &TaskRun,
         attempt: &ActionIntent,
         grant: ApprovalRecordRef,
         policy: ApprovalRecordRef,
         budget: ApprovalBudget,
-    ) -> Result<ApprovalBindingCore, RuntimeError> {
+    ) -> Result<ApprovalBindingCore, StoreError> {
         Ok(ApprovalBindingCore::new(
             ApprovalScope {
                 org_id: attempt.org_id.clone(),
@@ -497,12 +503,12 @@ impl Runtime {
                 action_id: attempt.action_id.clone(),
                 operation_id: attempt.operation_id.clone(),
             },
-            self.execution_profile(task, true)?,
+            profile,
             ApprovalActor {
                 effective_subject: attempt.subject.clone(),
                 audience: attempt.audience.clone(),
             },
-            self.context_of(task)?,
+            Self::context_of(tx, task)?,
             ApprovalAdapter {
                 id: attempt.adapter_id.clone(),
                 version: attempt.adapter_version.clone(),
@@ -528,17 +534,27 @@ impl Runtime {
         task: &TaskRun,
         attempt: &ActionIntent,
     ) -> Result<ApprovalBindingCore, RuntimeError> {
-        let grant = self
-            .read(|tx| tx.get_grant(&attempt.grant_ref.id, attempt.grant_ref.version))?
-            .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the grant is not stored"))?;
+        self.read(|tx| Self::inspection_core(tx, task, attempt))
+    }
+
+    pub(crate) fn inspection_core(
+        tx: &Tx<'_>,
+        task: &TaskRun,
+        attempt: &ActionIntent,
+    ) -> Result<ApprovalBindingCore, StoreError> {
+        let grant = tx
+            .get_grant(&attempt.grant_ref.id, attempt.grant_ref.version)?
+            .ok_or(ReasonCode::InputAmbiguous)?;
         if grant.grant_digest != attempt.grant_ref.digest {
-            return Err(from_reason(ReasonCode::ApprovalDigestMismatch));
+            return Err(ReasonCode::ApprovalDigestMismatch.into());
         }
         let budget = ApprovalBudget {
             mode: attempt.budget_mode,
             values: grant.budget_limits.clone(),
         };
-        self.binding_core(
+        Self::binding_core(
+            tx,
+            Self::execution_profile(task, None)?,
             task,
             attempt,
             grant_ref(&grant),
@@ -706,29 +722,27 @@ impl Runtime {
     /// Returns the execution profile reference of the task. The acceptance is the one the task
     /// was admitted under, or, when `current` is set, the acceptance that is current now.
     fn execution_profile(
-        &self,
         task: &TaskRun,
-        current: bool,
-    ) -> Result<ApprovalExecutionProfile, RuntimeError> {
+        current: Option<&Tx<'_>>,
+    ) -> Result<ApprovalExecutionProfile, StoreError> {
         let profile = task
             .execution_profile_ref
             .as_ref()
-            .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the task has no profile"))?;
-        let acceptance_ref = if current {
-            let acceptance = self
-                .read(|tx| tx.current_acceptance(&profile.id, &profile.version))?
-                .ok_or_else(|| from_reason(ReasonCode::ProfileUntrusted))?;
+            .ok_or(ReasonCode::InputAmbiguous)?;
+        let acceptance_ref = if let Some(tx) = current {
+            let acceptance = tx
+                .current_acceptance(&profile.id, &profile.version)?
+                .ok_or(ReasonCode::ProfileUntrusted)?;
             VersionedDigestRef::for_record(
                 &acceptance.acceptance_id,
                 acceptance.acceptance_version,
                 &acceptance,
-            )
-            .map_err(from_reason)?
+            )?
             .to_ref_string()
         } else {
             task.execution_profile_acceptance_ref
                 .as_ref()
-                .ok_or_else(|| error(ReasonCode::InputAmbiguous, "the task has no acceptance"))?
+                .ok_or(ReasonCode::InputAmbiguous)?
                 .to_ref_string()
         };
         Ok(ApprovalExecutionProfile {
@@ -760,17 +774,16 @@ impl Runtime {
         Ok(())
     }
     /// Returns the approval context of the task: the current version of each context reference.
-    fn context_of(&self, task: &TaskRun) -> Result<ApprovalContext, RuntimeError> {
-        let refs: Vec<TaskContextRef> = self.read(|tx| {
-            task.context_refs
-                .iter()
-                .map(|id| {
-                    tx.current_context_ref(id)?
-                        .ok_or(StoreError::Reason(ReasonCode::InputAmbiguous))
-                })
-                .collect::<Result<Vec<_>, StoreError>>()
-        })?;
-        approval_context(&refs).map_err(from_reason)
+    fn context_of(tx: &Tx<'_>, task: &TaskRun) -> Result<ApprovalContext, StoreError> {
+        let refs: Vec<TaskContextRef> = task
+            .context_refs
+            .iter()
+            .map(|id| {
+                tx.current_context_ref(id)?
+                    .ok_or(StoreError::Reason(ReasonCode::InputAmbiguous))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(approval_context(&refs)?)
     }
 }
 

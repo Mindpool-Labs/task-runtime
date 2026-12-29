@@ -20,7 +20,7 @@
 
 use crate::error::{error, from_reason};
 use crate::runtime::{principal_actor, Principal, Runtime};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use task_runtime_adapters::capabilities::Capability;
 use task_runtime_adapters::traits::CoordinatorClient;
 use task_runtime_core::base64::url_decode;
@@ -29,6 +29,9 @@ use task_runtime_core::coordinator::{
     statement_challenge, ApprovalRequestBody, ApprovalStatementV1, AuthorityQuery,
     CoordinatorFeedItem, Decision, FeedItemType, GrantDecisionStatementV1, GrantRequestBody,
     ProjectionBatch, ProjectionEvent, StatementDecision,
+};
+use task_runtime_core::coordinator::{
+    AuthorityDecision, DefenseTelemetryBatch, DEFENSE_TELEMETRY_CAPABILITY,
 };
 use task_runtime_core::digest::Digest;
 use task_runtime_core::error::RuntimeError;
@@ -215,9 +218,16 @@ fn same_identity(stored: &ImportedItem, item: &CoordinatorFeedItem, digest: &str
         && stored.payload_digest == digest
 }
 
-/// Returns true when a preflight verdict that carries `valid_until` has run out at `now`.
-fn expired(valid_until: u64, now: i64) -> bool {
-    i64::try_from(valid_until).is_ok_and(|until| until <= now)
+/// Compare a normalized deadline and the local clock in the same units.
+fn expired(deadline: u64, now: u64) -> bool {
+    deadline <= now
+}
+fn valid_until_ms(value: u64) -> u64 {
+    if value >= 1_000_000_000_000 {
+        value
+    } else {
+        value.saturating_mul(1000)
+    }
 }
 
 impl CoordinatorService {
@@ -441,13 +451,31 @@ impl CoordinatorService {
         if query.unit_id != task_id.as_str() {
             return Err(from_reason(ReasonCode::InputAmbiguous));
         }
-        let answer = self.client.current_authority(query).await;
-        let now = self.runtime.time()?.instant.unix_seconds();
+        let mut query = query.clone();
+        if let Some(id) = &query.approval_id {
+            if !self
+                .runtime
+                .read(|tx| tx.approval_submitted(&self.coordinator_id, id, &query.unit_id))?
+            {
+                query.approval_id = None;
+            }
+        }
+        let answer = self.client.current_authority(&query).await;
+        let now = self.runtime.time()?.instant.unix_ms();
+        if self
+            .runtime
+            .inner
+            .coordinator
+            .get()
+            .is_some_and(|c| Arc::ptr_eq(c, &self.client))
+        {
+            self.runtime.note_capability(answer.as_ref().ok(), now);
+        }
         match answer {
             Ok(decision) if decision.decision == Decision::Allow => {
                 if decision
                     .valid_until
-                    .is_some_and(|until| expired(until, now))
+                    .is_some_and(|until| expired(valid_until_ms(until), now))
                 {
                     self.pause(&task, ReasonCode::CoordinatorUnavailable)?;
                     return Ok(Preflight::Paused(ReasonCode::CoordinatorUnavailable));
@@ -610,10 +638,70 @@ impl CoordinatorService {
             .map_peer(principal, Role::CoordinatorAdapter)
             .await?;
         self.require_coordinated_unit(&body.unit_id)?;
+        let mut verified = body.clone();
+        verified.action_summary = self.runtime.read(|tx| {
+            let a = self.check_cloud_approval(
+                tx,
+                &body.unit_id,
+                &body.approval_id,
+                &body.core_digest,
+                None,
+                StatementDecision::Approve,
+            )?;
+            // Derive the display from the certified fields. Never forward caller-supplied text.
+            let summary = Runtime::cloud_summary(&a)?;
+            String::from_utf8(summary).map_err(|_| ReasonCode::AuthorityDenied.into())
+        })?;
         self.client
-            .submit_approval_request(body)
+            .submit_approval_request(&verified)
             .await
-            .map_err(from_reason)
+            .map_err(from_reason)?;
+        self.runtime.immediate(|tx| {
+            tx.record_approval_submission(&self.coordinator_id, &verified.approval_id)
+        })
+    }
+
+    fn check_cloud_approval(
+        &self,
+        tx: &Tx<'_>,
+        unit: &str,
+        id: &str,
+        digest: &str,
+        tenant: Option<&str>,
+        decision: StatementDecision,
+    ) -> Result<task_runtime_core::records::action_intent::ActionIntent, StoreError> {
+        let deny = ReasonCode::AuthorityDenied;
+        let id = Id::parse(id).map_err(|_| deny)?;
+        let request = tx.get_approval_request(&id)?.ok_or(deny)?;
+        let (a, _) = tx.get_action_versioned(&request.action_id)?.ok_or(deny)?;
+        use task_runtime_core::records::action_intent::ActionState;
+        if request.task_id.as_str() != unit
+            || a.task_id != request.task_id
+            || a.org_id != request.org_id
+            || tenant.is_some_and(|owner| owner != a.org_id.as_str())
+            || a.attempt_id != request.attempt_id
+            || !(a.state == ActionState::ApprovalPending
+                || (a.state == ActionState::Ready
+                    && a.approval_ref.as_ref().is_some_and(|r| r.id == id)))
+            || tx.binding(&a)?.to_string() != digest
+        {
+            return Err(deny.into());
+        }
+        // A signed refusal grants no authority. Keep its provenance even if the display is unsafe.
+        if decision == StatementDecision::Reject {
+            return Ok(a);
+        }
+        let live = crate::defense::Inspection::check(&self.runtime, tx, &a, Some(&id))?;
+        let pinned = tx.approval_inspection_binding(&id)?.ok_or(deny)?;
+        if !live.classes.is_empty()
+            || !pinned.cloud_display_safe
+            || !pinned.warnings.is_empty()
+            || pinned.payload_truncated
+            || !self.runtime.display_safe(&a)
+        {
+            return Err(deny.into());
+        }
+        Ok(a)
     }
 
     /// Import a signed grant decision with local issuer approval.
@@ -860,6 +948,24 @@ impl CoordinatorService {
                 };
                 if !names_coordinator(&task, &self.coordinator_id) {
                     return Ok(refused(ReasonCode::CoordinatorDenied));
+                }
+                if item.item_type == FeedItemType::ApprovalDecision {
+                    let Some(decision) = decision_of(&item.payload) else {
+                        return Ok(refused(ReasonCode::StatementInvalid));
+                    };
+                    if let Err(e) = self.check_cloud_approval(
+                        tx,
+                        &item.unit_id,
+                        decision_id,
+                        text(&item.payload, "expected_core_digest").unwrap_or_default(),
+                        text(&item.payload, "tenant_id"),
+                        decision,
+                    ) {
+                        return match e {
+                            StoreError::Reason(reason) => Ok(refused(reason)),
+                            other => Err(other),
+                        };
+                    }
                 }
                 let settled = tx.consume_decision(
                     &self.coordinator_id,
@@ -1119,6 +1225,136 @@ fn statement_for(item: &CoordinatorFeedItem) -> Option<Result<String, ReasonCode
     }
 }
 
+/// Outcome of an explicit best-effort telemetry submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenseTelemetryDelivery {
+    /// The host did not opt in.
+    Disabled,
+    /// No authenticated coordinator advertised the capability.
+    UnsupportedByCoordinator,
+    /// The coordinator acknowledged the submission.
+    Delivered {
+        /// New findings.
+        accepted: u64,
+        /// Previously received findings.
+        deduplicated: u64,
+    },
+}
+impl Runtime {
+    /// Trusted host startup setting. It is fixed once set or a client is attached.
+    pub fn set_defense_telemetry_opt_in(&self, tenant: Option<&str>) -> Result<(), RuntimeError> {
+        if self.inner.coordinator.get().is_some() {
+            return Err(from_reason(ReasonCode::AuthorityDenied));
+        }
+        self.inner
+            .defense_telemetry_opt_in
+            .set(
+                tenant
+                    .map(neuronedge_os_types::TenantId::parse)
+                    .transpose()
+                    .map_err(|_| from_reason(ReasonCode::InputAmbiguous))?,
+            )
+            .map_err(|_| from_reason(ReasonCode::AuthorityDenied))
+    }
+    /// Whether the host explicitly enabled defense telemetry.
+    pub fn defense_telemetry_opt_in(&self) -> bool {
+        self.inner
+            .defense_telemetry_opt_in
+            .get()
+            .is_some_and(Option::is_some)
+    }
+    fn note_capability(&self, decision: Option<&AuthorityDecision>, now: u64) {
+        let supported = self
+            .inner
+            .coordinator
+            .get()
+            .is_some_and(|c| c.authenticated_exchanges())
+            && decision.is_some_and(|d| {
+                d.decision == Decision::Allow
+                    && !d
+                        .valid_until
+                        .is_some_and(|end| expired(valid_until_ms(end), now))
+                    && d.capabilities
+                        .iter()
+                        .any(|v| v == DEFENSE_TELEMETRY_CAPABILITY)
+            });
+        let deadline = if supported {
+            decision
+                .and_then(|d| d.valid_until)
+                .map_or(u64::MAX, valid_until_ms)
+                .min(now.saturating_add(60_000))
+        } else {
+            0
+        };
+        self.inner
+            .defense_telemetry_until
+            .store(deadline, Ordering::Release);
+    }
+    /// Submit explicitly supplied findings outside all local authority transactions.
+    pub async fn emit_defense_telemetry(
+        &self,
+        findings: Vec<neuronedge_os_types::DefenseFindingV1>,
+    ) -> Result<DefenseTelemetryDelivery, RuntimeError> {
+        use DefenseTelemetryDelivery::*;
+        let Some(Some(tenant)) = self.inner.defense_telemetry_opt_in.get() else {
+            return Ok(Disabled);
+        };
+        let Some(client) = self.inner.coordinator.get() else {
+            return Ok(UnsupportedByCoordinator);
+        };
+        let deadline = self.inner.defense_telemetry_until.load(Ordering::Acquire);
+        if deadline == 0 || expired(deadline, self.time()?.instant.unix_ms()) {
+            return Ok(UnsupportedByCoordinator);
+        }
+        let mut batch = DefenseTelemetryBatch {
+            schema_version: 1,
+            findings,
+        };
+        batch.validate().map_err(from_reason)?;
+        self.read(|tx| {
+            for finding in &mut batch.findings {
+                // Only the durable local session can establish a coordinator unit.
+                finding.coordinator_unit_id = None;
+                let deny = ReasonCode::AuthorityDenied;
+                let session = tx.get_session(&finding.local_session_id)?.ok_or(deny)?;
+                if &session.tenant_id != tenant
+                    || session.database_epoch.as_str() != tx.database_epoch()?
+                {
+                    return Err(deny.into());
+                }
+                let task = tx
+                    .get_task(&Id::parse(session.task_id.as_str())?)?
+                    .ok_or(deny)?;
+                if tx.task_created_database_epoch(&task.task_id)?.as_deref()
+                    != Some(session.database_epoch.as_str())
+                    || task.org_id.as_str() != tenant.as_str()
+                {
+                    return Err(deny.into());
+                }
+                self.verify_finding(tx, finding, &task)?;
+                if names_coordinator(&task, client.coordinator_id())
+                    && task.external_refs.iter().any(|r| {
+                        r.kind == "coordination"
+                            && r.coordinator_id.as_deref() == Some(client.coordinator_id())
+                    })
+                {
+                    finding.coordinator_unit_id = Some(task.task_id.to_string());
+                }
+            }
+            Ok(())
+        })?;
+        batch.validate().map_err(from_reason)?;
+        let reply = client
+            .submit_defense_telemetry(&batch)
+            .await
+            .map_err(from_reason)?;
+        Ok(Delivered {
+            accepted: reply.accepted,
+            deduplicated: reply.deduplicated,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AuthorityWindow {
     pub wall: (u64, u64),
@@ -1172,7 +1408,20 @@ impl Runtime {
         let query = AuthorityQuery {
             unit_id: task.task_id.to_string(),
             grant_request_id: origin.map(|(_, request)| request),
-            approval_id: a.approval_ref.as_ref().map(|r| r.id.to_string()),
+            approval_id: match &a.approval_ref {
+                Some(r)
+                    if self.read(|tx| {
+                        tx.approval_submitted(
+                            client.coordinator_id(),
+                            r.id.as_str(),
+                            task.task_id.as_str(),
+                        )
+                    })? =>
+                {
+                    Some(r.id.to_string())
+                }
+                _ => None,
+            },
             core_digest: Some(if let Some(r) = &a.approval_ref {
                 self.read(|tx| tx.get_approval(&r.id))?
                     .ok_or_else(|| from_reason(ReasonCode::AuthorityDenied))?
@@ -1209,6 +1458,7 @@ impl Runtime {
         };
         let received = self.time()?;
         let now = received.instant.unix_ms();
+        self.note_capability(Some(&decision), now);
         if motion && decision.decision != Decision::Allow {
             return Err(from_reason(if decision.retryable {
                 ReasonCode::CoordinatorUnavailable
@@ -1227,7 +1477,7 @@ impl Runtime {
         }
         let end = decision
             .valid_until
-            .map_or(u64::MAX, |v| v.saturating_mul(1000))
+            .map_or(u64::MAX, valid_until_ms)
             .min(start.saturating_add(30_000));
         if decision.decision != Decision::Allow || now < start || now >= end {
             return Err(from_reason(ReasonCode::AuthorityDenied));

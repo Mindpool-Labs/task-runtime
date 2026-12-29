@@ -16,8 +16,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use task_runtime_core::base64::url_encode;
 use task_runtime_core::coordinator::{
-    read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery, FeedPage,
-    GrantRequestBody, ProjectionBatch, ProjectionReply, GRANT_TTL_RANGE,
+    read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery, DefenseTelemetryBatch,
+    DefenseTelemetryReply, FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply,
+    GRANT_TTL_RANGE,
 };
 use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::reason::ReasonCode;
@@ -147,6 +148,12 @@ impl HttpCoordinatorClient {
         .with_header("Content-Digest", &fields.content_digest)?
         .with_header("Signature-Input", &fields.signature_input)?
         .with_header("Signature", &fields.signature)?;
+        if path == "/v1/coordination/current-authority" {
+            request = request.with_header(
+                "X-NeuronEdge-Client-Capabilities",
+                task_runtime_core::coordinator::DEFENSE_TELEMETRY_CAPABILITY,
+            )?;
+        }
         if method == HttpMethod::Post {
             request = request.with_header("Content-Type", "application/json")?;
         }
@@ -236,6 +243,22 @@ impl CoordinatorClient for HttpCoordinatorClient {
             )
             .await?;
         task_runtime_core::coordinator::read_projection_reply(response.status, &response.body)
+    }
+
+    async fn submit_defense_telemetry(
+        &self,
+        batch: &DefenseTelemetryBatch,
+    ) -> Result<DefenseTelemetryReply, ReasonCode> {
+        batch.validate()?;
+        let response = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/defense-telemetry",
+                None,
+                Some(strict_json::to_vec(batch)),
+            )
+            .await?;
+        read_envelope(response.status, &response.body)
     }
 
     async fn current_authority(

@@ -541,9 +541,13 @@ impl Runtime {
         self.immediate(|tx| {
             insert_policy_if_absent(tx, &evaluation.policy, RUNTIME_ACTOR, now)?;
             tx.insert_action(&next)?;
-            evaluation
-                .inspection
-                .pin(tx, &next, pending.then_some(&request.approval_id))?;
+            evaluation.inspection.pin(
+                self,
+                &evaluation.core,
+                tx,
+                &next,
+                pending.then_some(&request.approval_id),
+            )?;
             if let Some(binding) = &evaluation.not_required {
                 tx.pin_org_binding(&next, binding)?;
             }
@@ -605,6 +609,21 @@ impl Runtime {
             return Ok(None);
         }
         let bound = self.read(|tx| {
+            let report =
+                crate::defense::report(&task_runtime_core::canonical::bytes(&evaluation.core)?)?;
+            let Some(pinned) = tx.approval_inspection_binding(&reference.id)? else {
+                return Ok(false);
+            };
+            if report.payload_truncated
+                || !pinned.matches(&report)
+                || tx
+                    .action_inspection_binding(&old.action_id, &old.attempt_id)?
+                    .as_ref()
+                    != Some(&pinned)
+                || pinned.cloud_display_safe != self.display_safe(old)
+            {
+                return Ok(false);
+            }
             Ok(tx.action_defense_binding(&old.action_id, &old.attempt_id)?
                 == evaluation.inspection.binding
                 && tx.approval_defense_binding(&reference.id)?.0 == evaluation.inspection.binding)

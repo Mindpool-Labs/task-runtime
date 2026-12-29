@@ -246,6 +246,34 @@ fn from_i64(value: i64) -> Result<u64, StoreError> {
 }
 
 impl Tx<'_> {
+    /// Record an acknowledged approval submission for this coordinator.
+    pub fn record_approval_submission(
+        &mut self,
+        coordinator: &str,
+        approval: &str,
+    ) -> Result<(), StoreError> {
+        self.writable()?.execute(
+            "INSERT INTO coordinator_approval_submissions VALUES (?,?) ON CONFLICT DO NOTHING",
+            params![coordinator, approval],
+        )?;
+        Ok(())
+    }
+    /// Only acknowledged requests can be queried by approval ID.
+    pub fn approval_submitted(
+        &self,
+        coordinator: &str,
+        approval: &str,
+        unit: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_approval_submissions
+             JOIN approval_requests USING (approval_id)
+             WHERE coordinator_id=? AND approval_id=? AND task_id=?)",
+            params![coordinator, approval, unit],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Returns the feed position that the runtime has read from one coordinator. It is zero before
     /// the first read.
     pub fn coordinator_cursor(&self, coordinator_id: &str) -> Result<u64, StoreError> {

@@ -2,6 +2,8 @@
 //! runtime. The coordinator is a transport that verifies each request signature with the core
 //! verifier, so the tests exercise the same signing path that a deployment uses.
 
+#[path = "support/hardware.rs"]
+mod hardware;
 mod support;
 
 use async_trait::async_trait;
@@ -45,6 +47,10 @@ const COORDINATOR_ADAPTER: u32 = 1010;
 /// An in-process coordinator. It verifies the signature of each request, and it answers from the
 /// feed, the authority script, and the projection switch that a test sets.
 struct FakeCoordinator {
+    approvals: Mutex<Vec<Value>>,
+    queries: Mutex<Vec<Value>>,
+    requests: std::sync::atomic::AtomicUsize,
+    telemetry: Mutex<Vec<Value>>,
     key: VerifyingKey,
     feed: Mutex<Vec<CoordinatorFeedItem>>,
     authority: Mutex<VecDeque<Result<Value, (u16, String)>>>,
@@ -59,6 +65,10 @@ struct FakeCoordinator {
 impl FakeCoordinator {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            approvals: Default::default(),
+            queries: Default::default(),
+            requests: Default::default(),
+            telemetry: Default::default(),
             key: SigningKey::from_bytes(&SEED).verifying_key(),
             feed: Mutex::new(Vec::new()),
             authority: Mutex::new(VecDeque::new()),
@@ -110,6 +120,8 @@ fn query_value(query: &str, name: &str) -> Option<String> {
 #[async_trait]
 impl HttpTransport for FakeCoordinator {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let target = request.path().to_owned();
         let (path, query) = match target.split_once('?') {
             Some((path, query)) => (path.to_owned(), Some(query.to_owned())),
@@ -162,9 +174,33 @@ impl HttpTransport for FakeCoordinator {
                     json!({"ok": true, "data": {"items": items, "last_seq": last_seq, "poll_after_seconds": 5}, "meta": {}}),
                 )
             }
+            ("POST", "/v1/coordination/defense-telemetry") => {
+                if *self.offline.lock().unwrap() {
+                    return Err(TransportError::Timeout);
+                }
+                let batch: Value = serde_json::from_slice(body).unwrap();
+                let count = batch["findings"].as_array().unwrap().len();
+                self.telemetry.lock().unwrap().push(batch);
+                envelope(
+                    200,
+                    json!({"ok":true,"data":{"accepted":count,"deduplicated":0},"meta":{}}),
+                )
+            }
             ("POST", "/v1/coordination/current-authority") => {
                 if *self.offline.lock().unwrap() {
                     return Err(TransportError::Timeout);
+                }
+                let query: Value = serde_json::from_slice(body).unwrap();
+                self.queries.lock().unwrap().push(query.clone());
+                if query["approval_id"].is_string()
+                    && !self.approvals.lock().unwrap().iter().any(|a| {
+                        a["approval_id"] == query["approval_id"] && a["unit_id"] == query["unit_id"]
+                    })
+                {
+                    return envelope(
+                        200,
+                        json!({"ok":true,"data":{"decision":"deny","reason_code":"APPROVAL_NOT_ACTIVE","retryable":false},"meta":{}}),
+                    );
                 }
                 let answer = self
                     .authority
@@ -173,7 +209,14 @@ impl HttpTransport for FakeCoordinator {
                     .pop_front()
                     .unwrap_or_else(|| Ok(json!({"decision": "allow", "retryable": false, "reason_code": "OK", "valid_until": null})));
                 match answer {
-                    Ok(data) => envelope(200, json!({"ok": true, "data": data, "meta": {}})),
+                    Ok(mut data) => {
+                        if header(&request, "X-NeuronEdge-Client-Capabilities")
+                            != "defense_telemetry_v1"
+                        {
+                            data.as_object_mut().unwrap().remove("capabilities");
+                        }
+                        envelope(200, json!({"ok": true, "data": data, "meta": {}}))
+                    }
                     Err((status, code)) => envelope(
                         status,
                         json!({"ok": false, "error": {"code": code, "retryable": false}, "meta": {}}),
@@ -226,6 +269,15 @@ impl HttpTransport for FakeCoordinator {
                 )
             }
             ("POST", _) => {
+                if path == "/v1/coordination/approval-requests" {
+                    let request: Value = serde_json::from_slice(body).unwrap();
+                    let summary: Value =
+                        serde_json::from_str(request["action_summary"].as_str().unwrap()).unwrap();
+                    assert_eq!(summary["parameters"], support::merge_action(42));
+                    assert_eq!(summary["target"], support::TARGET);
+                    assert_eq!(summary["method"], "merge");
+                    self.approvals.lock().unwrap().push(request);
+                }
                 self.writes.lock().unwrap().push(path.clone());
                 envelope(200, json!({"ok": true, "data": {}, "meta": {}}))
             }
@@ -257,6 +309,9 @@ fn item(
 /// Attaches a coordinator client that talks to the fake, and extends the role map with the
 /// coordinator and credential administrator roles.
 fn attach(fx: &Fixture, fake: &Arc<FakeCoordinator>) {
+    attach_host(&fx.h, fake);
+}
+fn attach_client(rt: &task_runtime_runtime::runtime::Runtime, fake: &Arc<FakeCoordinator>) {
     let config = CoordinatorConfig {
         coordinator_id: "coordinator-1".to_owned(),
         origin: Origin::parse("https://coordinator.example").unwrap(),
@@ -267,14 +322,17 @@ fn attach(fx: &Fixture, fake: &Arc<FakeCoordinator>) {
     let client = HttpCoordinatorClient::new(config, &SEED, Some(transport))
         .unwrap()
         .with_clock(Arc::new(|| NOW));
-    fx.h.runtime.attach_coordinator(Arc::new(client)).unwrap();
+    rt.attach_coordinator(Arc::new(client)).unwrap();
+}
+fn attach_host(h: &support::Harness, fake: &Arc<FakeCoordinator>) {
+    attach_client(&h.runtime, fake);
     let base = std::fs::read_to_string(fixture("config/role-map.toml")).unwrap();
     let extra = format!(
         "\n[[entries]]\nuid = {CONSOLE}\nroles = [\"credential_administrator\"]\nperson_subject = \"local:operator-8\"\norg_ids = [\"{TENANT}\"]\n\
          \n[[entries]]\nuid = {ACCEPTOR}\nroles = [\"credential_administrator\"]\nperson_subject = \"local:operator-9\"\norg_ids = [\"{TENANT}\"]\n\
          \n[[entries]]\nuid = {COORDINATOR_ADAPTER}\nroles = [\"coordinator_adapter\"]\nperson_subject = \"local:operator-10\"\norg_ids = [\"{TENANT}\"]\n"
     );
-    fx.h.write_role_map(&format!("{base}{extra}"));
+    h.write_role_map(&format!("{base}{extra}"));
 }
 
 /// Builds an approval item whose assertion is signed by the test credential.
@@ -311,6 +369,58 @@ fn signed_approval(
     )
 }
 
+fn signed_core(unit: &str, approval: &str, digest: &str, count: u32) -> CoordinatorFeedItem {
+    let mut item = signed_approval(1, unit, approval, count, false);
+    let challenge = statement_challenge(&ApprovalStatementV1 {
+        statement_kind: "ApprovalStatementV1",
+        tenant_id: TENANT.into(),
+        unit_id: unit.into(),
+        approval_id: approval.into(),
+        decision: StatementDecision::Approve,
+        expected_core_digest: digest.into(),
+    })
+    .unwrap();
+    item.payload["expected_core_digest"] = json!(digest);
+    item.payload["assertion"] = signed_assertion(&challenge, count, false);
+    item
+}
+async fn signed_local_approval(fx: &Fixture, count: u32) -> CoordinatorFeedItem {
+    let attempt = fx.approved().await;
+    let id = &attempt.approval_ref.as_ref().unwrap().id;
+    let digest =
+        fx.h.admin
+            .read(|tx| tx.get_approval(id))
+            .unwrap()
+            .unwrap()
+            .binding
+            .core()
+            .digest()
+            .unwrap();
+    signed_core(
+        attempt.task_id.as_str(),
+        id.as_str(),
+        &digest.to_string(),
+        count,
+    )
+}
+async fn pending_view(fx: &Fixture) -> task_runtime_runtime::approvals::ApprovalView {
+    let attempt =
+        fx.h.runtime
+            .propose_action(
+                &fx.task().task_id,
+                1,
+                support::merge_action(42),
+                "merge_change",
+                "pending",
+            )
+            .await
+            .unwrap();
+    let id = task_runtime_runtime::actions::approval_id_for(&attempt.attempt_id);
+    fx.h.runtime
+        .get_approval_request(&principal(support::APPROVER), &id)
+        .await
+        .unwrap()
+}
 fn credential_key() -> Vec<u8> {
     SigningKey::from_bytes(&[CREDENTIAL_SEED; 32])
         .verifying_key()
@@ -430,17 +540,16 @@ async fn a_cancel_request_cancels_the_running_task_it_names() {
 
 #[tokio::test]
 async fn an_asserted_item_verifies_and_a_forged_one_is_recorded_as_rejected() {
-    let fx = plain(304).await;
+    let fx = coordinated(404, "coordinator-1").await;
     let fake = FakeCoordinator::new();
     attach(&fx, &fake);
-    created_task(&fx, 404, vec![coordinator_ref("coordinator-1")]).await;
     let unit = task_id(404);
     let service = fx.h.runtime.coordinator().unwrap();
     service
         .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
         .await
         .unwrap();
-    fake.push_item(signed_approval(1, unit.as_str(), "appr-1", 1, false));
+    fake.push_item(signed_local_approval(&fx, 1).await);
     fake.push_item(signed_approval(2, unit.as_str(), "appr-2", 2, true));
     let report = service
         .poll_once(&principal(COORDINATOR_ADAPTER))
@@ -463,7 +572,7 @@ async fn a_withdrawn_credential_cancels_the_task_whose_authority_it_backed() {
         .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
         .await
         .unwrap();
-    fake.push_item(signed_approval(1, task_id(n).as_str(), "appr-1", 1, false));
+    fake.push_item(signed_local_approval(&fx, 1).await);
     service
         .poll_once(&principal(COORDINATOR_ADAPTER))
         .await
@@ -799,7 +908,7 @@ async fn a_withdrawal_that_crashed_before_its_cancel_is_drained_by_the_next_poll
         .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
         .await
         .unwrap();
-    fake.push_item(signed_approval(1, task_id(n).as_str(), "appr-1", 1, false));
+    fake.push_item(signed_local_approval(&fx, 1).await);
     service
         .poll_once(&principal(COORDINATOR_ADAPTER))
         .await
@@ -860,17 +969,15 @@ async fn a_withdrawn_credential_takes_no_zero_counter_statement() {
 
 #[tokio::test]
 async fn a_zero_counter_statement_cannot_be_replayed_under_a_fresh_item() {
-    let fx = plain(324).await;
+    let fx = coordinated(424, "coordinator-1").await;
     let fake = FakeCoordinator::new();
     attach(&fx, &fake);
-    created_task(&fx, 424, vec![coordinator_ref("coordinator-1")]).await;
-    let unit = task_id(424);
     let service = fx.h.runtime.coordinator().unwrap();
     service
         .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
         .await
         .unwrap();
-    let first = signed_approval(1, unit.as_str(), "appr-1", 0, false);
+    let first = signed_local_approval(&fx, 0).await;
     let replay = CoordinatorFeedItem {
         feed_seq: 2,
         item_id: "item-replay".to_owned(),
@@ -988,13 +1095,14 @@ async fn requests_are_submitted_only_for_a_task_of_this_coordinator() {
     let fake = FakeCoordinator::new();
     attach(&fx, &fake);
     let service = fx.h.runtime.coordinator().unwrap();
+    let view = pending_view(&fx).await;
     service
         .submit_approval_request(
             &principal(COORDINATOR_ADAPTER),
             &ApprovalRequestBody {
-                approval_id: "appr-9".to_owned(),
+                approval_id: view.approval_id.to_string(),
                 unit_id: task_id(n).as_str().to_owned(),
-                core_digest: "sha-256:digest".to_owned(),
+                core_digest: view.core_digest.to_string(),
                 action_summary: "merge one change".to_owned(),
                 idempotency_key: "key-9".to_owned(),
             },
@@ -1515,4 +1623,540 @@ async fn imported_signed_approval_cannot_dispatch_when_the_coordinator_goes_offl
     );
     assert_eq!(fx.h.target.sent(), 0);
     assert!(fx.h.secrets.calls_for(support::CREDENTIAL).is_empty());
+}
+
+#[tokio::test]
+async fn coordinator_checks_local_eligibility_on_submission_and_unsolicited_feed() {
+    use neuronedge_os_types::{TaintClass, TaskId, TenantId};
+    use support::{Shift, ShiftingAdapter};
+    for (shift, tainted) in [
+        (None, false),
+        (Some(Shift::None), false),
+        (None, true),
+        (Some(Shift::Warning), false),
+        (Some(Shift::LongDisplay), false),
+        (Some(Shift::Truncated), false),
+    ] {
+        let mut setup = support::Setup::default();
+        if let Some(mode) = shift {
+            let adapter = ShiftingAdapter::new();
+            adapter.shift(mode);
+            setup.action_adapter = Some(adapter);
+        }
+        let fx =
+            support::world_with(1, setup, None, None, vec![coordinator_ref("coordinator-1")]).await;
+        let fake = FakeCoordinator::new();
+        attach(&fx, &fake);
+        let rt = &fx.h.runtime;
+        let service = rt.coordinator().unwrap();
+        service
+            .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-4"))
+            .await
+            .unwrap();
+        let unit = task_id(1).to_string();
+        if tainted {
+            rt.record_task_taint(
+                &TenantId::parse(TENANT).unwrap(),
+                &TaskId::parse(&unit).unwrap(),
+                TaintClass::UntrustedWeb,
+                "web",
+            )
+            .await
+            .unwrap();
+        }
+        let view = pending_view(&fx).await;
+        if shift == Some(Shift::LongDisplay) {
+            assert!(view.inspection_warnings.is_empty());
+            assert!(!view.payload_truncated);
+        }
+        let eligible = shift.is_none() && !tainted;
+        assert_eq!(view.cloud_approval_eligible, eligible);
+        let body = ApprovalRequestBody {
+            unit_id: unit.clone(),
+            approval_id: view.approval_id.to_string(),
+            core_digest: view.core_digest.to_string(),
+            action_summary: "unverified".into(),
+            idempotency_key: "one".into(),
+        };
+        let peer = principal(COORDINATOR_ADAPTER);
+        let query = AuthorityQuery {
+            unit_id: unit.clone(),
+            approval_id: Some(body.approval_id.clone()),
+            grant_request_id: None,
+            core_digest: Some(body.core_digest.clone()),
+        };
+        assert_eq!(
+            service
+                .preflight_authority(&peer, &task_id(1), &query)
+                .await
+                .unwrap(),
+            Preflight::Allowed
+        );
+        assert!(fake.queries.lock().unwrap()[0].get("approval_id").is_none());
+        let result = service.submit_approval_request(&peer, &body).await;
+        assert_eq!(result.is_ok(), eligible);
+        let expected = if shift == Some(Shift::Truncated) {
+            ReasonCode::StaleInspection
+        } else {
+            ReasonCode::AuthorityDenied
+        };
+        if !eligible {
+            assert_eq!(result.unwrap_err().reason_code, expected);
+        }
+        assert_eq!(fake.writes.lock().unwrap().len(), usize::from(eligible));
+        fake.push_item(signed_core(&unit, &body.approval_id, &body.core_digest, 1));
+        let report = service.poll_once(&peer).await.unwrap();
+        if eligible {
+            assert_eq!(
+                service
+                    .preflight_authority(&peer, &task_id(1), &query)
+                    .await
+                    .unwrap(),
+                Preflight::Allowed
+            );
+            assert_eq!(
+                fake.queries.lock().unwrap()[1]["approval_id"],
+                body.approval_id
+            );
+            assert_eq!((report.applied, report.rejected), (1, 0));
+        } else {
+            assert_eq!((report.applied, report.rejected), (0, 1));
+            let record =
+                fx.h.admin
+                    .read(|tx| tx.find_imported_item("coordinator-1", "item-1"))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                record.reason_code.as_deref(),
+                Some(expected.to_string().as_str())
+            );
+            assert!(rt
+                .get_approval_request(&principal(support::APPROVER), &view.approval_id)
+                .await
+                .is_ok());
+            assert!(!fx
+                .h
+                .admin
+                .read(|tx| tx.decision_consumed(
+                    "coordinator-1",
+                    "ApprovalStatementV1",
+                    &body.approval_id
+                ))
+                .unwrap());
+            let mut rejection = signed_approval(2, &unit, &body.approval_id, 2, false);
+            let challenge = statement_challenge(&ApprovalStatementV1 {
+                statement_kind: "ApprovalStatementV1",
+                tenant_id: TENANT.into(),
+                unit_id: unit.clone(),
+                approval_id: body.approval_id.clone(),
+                decision: StatementDecision::Reject,
+                expected_core_digest: body.core_digest.clone(),
+            })
+            .unwrap();
+            rejection.payload["decision"] = json!("reject");
+            rejection.payload["expected_core_digest"] = json!(body.core_digest);
+            rejection.payload["assertion"] = signed_assertion(&challenge, 2, false);
+            fake.push_item(rejection);
+            let report = service.poll_once(&peer).await.unwrap();
+            assert_eq!((report.applied, report.rejected), (1, 0));
+            assert!(fx
+                .h
+                .admin
+                .read(|tx| tx.decision_consumed(
+                    "coordinator-1",
+                    "ApprovalStatementV1",
+                    &body.approval_id
+                ))
+                .unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn telemetry_needs_local_consent_and_verified_capability_and_uses_session_ownership() {
+    use neuronedge_os_types::{
+        DefenseEventId, DefenseEventKind, DefenseFindingV1, Sha256Digest, TaskId, TenantId,
+        TimestampMs, ATLAS_CATALOG_VERSION,
+    };
+    use task_runtime_runtime::DefenseTelemetryDelivery::*;
+    for enabled in [false, true] {
+        let mut fx = coordinated(41, "coordinator-1").await;
+        let standard = fx.h.runtime.clone();
+        hardware::enable_strict(&mut fx.h, false);
+        let rt = &fx.h.runtime;
+        assert!(!rt.defense_telemetry_opt_in());
+        if enabled {
+            rt.set_defense_telemetry_opt_in(Some(TENANT)).unwrap();
+        }
+        let fake = FakeCoordinator::new();
+        attach(&fx, &fake);
+        assert!(rt.set_defense_telemetry_opt_in(Some(TENANT)).is_err());
+        let svc = rt.coordinator().unwrap();
+        let peer = principal(COORDINATOR_ADAPTER);
+        let unit = task_id(41);
+        let query = AuthorityQuery {
+            unit_id: unit.to_string(),
+            approval_id: None,
+            grant_request_id: None,
+            core_digest: None,
+        };
+        let requests = || fake.requests.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            svc.preflight_authority(&peer, &unit, &query).await.unwrap(),
+            Preflight::Allowed
+        );
+        let before = requests();
+        assert_eq!(
+            rt.emit_defense_telemetry(vec![]).await.unwrap(),
+            if enabled {
+                UnsupportedByCoordinator
+            } else {
+                Disabled
+            }
+        );
+        assert_eq!(requests(), before);
+        fake.answer_authority(Ok(json!({"decision":"allow","retryable":false,"reason_code":"OK","capabilities":["defense_telemetry_v1"]})));
+        assert_eq!(
+            svc.preflight_authority(&peer, &unit, &query).await.unwrap(),
+            Preflight::Allowed
+        );
+        let before = requests();
+        if !enabled {
+            assert_eq!(rt.emit_defense_telemetry(vec![]).await.unwrap(), Disabled);
+            assert_eq!(requests(), before);
+            continue;
+        }
+        let base = std::fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+        let base=format!("{base}\n[[entries]]\nuid = {COORDINATOR_ADAPTER}\nroles = [\"coordinator_adapter\"]\nperson_subject = \"local:operator-10\"\norg_ids = [\"{TENANT}\"]\n");
+        fx.h.write_role_map(&format!(
+            r#"{base}
+[[entries]]
+uid = 1012
+roles = ["harness_bridge"]
+person_subject = "local:operator-1"
+org_ids = ["{TENANT}"]
+"#
+        ));
+        created_task(&fx, 42, Vec::new()).await;
+        let tenant = TenantId::parse(TENANT).unwrap();
+        let mut findings = Vec::new();
+        for n in [41, 42] {
+            let task = TaskId::parse(task_id(n).as_str()).unwrap();
+            let session = rt
+                .open_session(&principal(1012), &tenant, &task, rt.boot_session_epoch())
+                .await
+                .unwrap();
+            let (event, _) = rt
+                .record_and_confirm_defense_event(
+                    neuronedge_os_receipts::ReceiptSubject::Session {
+                        session_id: session.session_id.clone(),
+                        task_id: task,
+                    },
+                    DefenseEventKind::FrictionFreeze,
+                    neuronedge_os_types::DefenseSeverity::High,
+                    None,
+                    Sha256Digest::from_bytes([3; 32]),
+                    Sha256Digest::from_bytes([4; 32]),
+                )
+                .await
+                .unwrap();
+            findings.push(DefenseFindingV1 {
+                schema_version: 1,
+                event_id: DefenseEventId::parse(&format!("dfe_{n:032x}")).unwrap(),
+                receipt_seq: event.seq,
+                receipt_hash: event.entry_hash,
+                occurred_at_ms: TimestampMs::new(1234).unwrap(),
+                local_session_id: session.session_id,
+                coordinator_unit_id: Some("forged".into()),
+                ocsf_class_uid: 2004,
+                severity_id: 4,
+                kind: DefenseEventKind::FrictionFreeze,
+                atlas_version: ATLAS_CATALOG_VERSION.into(),
+                atlas_ttp_id: DefenseEventKind::FrictionFreeze.default_atlas_ttp(),
+                friction_score: 0,
+                taint_classes: Default::default(),
+                containment_disposition: None,
+            });
+        }
+        let original = &findings[0];
+        let mut forged = original.clone();
+        forged.receipt_seq += 100;
+        let mut wrong_hash = original.clone();
+        wrong_hash.receipt_hash = Sha256Digest::from_bytes([0; 32]);
+        let mut unknown = original.clone();
+        unknown.local_session_id =
+            neuronedge_os_types::SessionId::parse("sess_00000000000000000000000000000011").unwrap();
+        let mut unrelated = original.clone();
+        unrelated.local_session_id = findings[1].local_session_id.clone();
+        let mut wrong_kind = original.clone();
+        wrong_kind.kind = DefenseEventKind::DefensePolicyChanged;
+        wrong_kind.atlas_ttp_id = None;
+        for bad in [forged, wrong_hash, unknown, unrelated, wrong_kind] {
+            assert_eq!(
+                rt.emit_defense_telemetry(vec![findings[1].clone(), bad])
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::AuthorityDenied
+            );
+        }
+        let db = rusqlite::Connection::open(fx.h.dir.path().join("store.db")).unwrap();
+        {
+            let (field, other) = ("database_epoch", "db_00000000000000000000000000000099");
+            let id = original.local_session_id.as_str();
+            let old: String = db
+                .query_row(
+                    &format!("SELECT {field} FROM sessions WHERE session_id=?"),
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let sql = format!("UPDATE sessions SET {field}=? WHERE session_id=?");
+            db.execute(&sql, [other, id]).unwrap();
+            assert_eq!(
+                rt.emit_defense_telemetry(findings.clone())
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::AuthorityDenied
+            );
+            db.execute(&sql, [old.as_str(), id]).unwrap();
+        }
+        let other = fx.h.restart();
+        other
+            .set_defense_telemetry_opt_in(Some("org_00000000000000000000000000000099"))
+            .unwrap();
+        let foreign = FakeCoordinator::new();
+        attach_client(&other, &foreign);
+        foreign.answer_authority(Ok(json!({"decision":"allow","retryable":false,"reason_code":"OK","capabilities":["defense_telemetry_v1"]})));
+        other
+            .coordinator()
+            .unwrap()
+            .preflight_authority(&peer, &unit, &query)
+            .await
+            .unwrap();
+        assert_eq!(
+            other
+                .emit_defense_telemetry(findings.clone())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert!(foreign.telemetry.lock().unwrap().is_empty());
+        let mut invalid = findings[0].clone();
+        invalid.receipt_seq = 0;
+        for batch in [vec![], vec![invalid], vec![findings[0].clone(); 17]] {
+            assert!(rt.emit_defense_telemetry(batch).await.is_err());
+        }
+        assert_eq!(requests(), before);
+        assert_eq!(
+            rt.emit_defense_telemetry(findings.clone()).await.unwrap(),
+            Delivered {
+                accepted: 2,
+                deduplicated: 0
+            }
+        );
+        assert_eq!(requests(), before + 1);
+        let batch = fake.telemetry.lock().unwrap()[0].clone();
+        assert_eq!(batch["schema_version"], 1);
+        let rows = &batch["findings"];
+        assert_eq!(rows[0]["coordinator_unit_id"], unit.as_str());
+        assert!(rows[1].get("coordinator_unit_id").is_none());
+        assert!(rows[0]["receipt_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha-256:"));
+        assert!(rows[0]["event_id"].as_str().unwrap().starts_with("dfe_"));
+        *fake.offline.lock().unwrap() = true;
+        assert!(rt.emit_defense_telemetry(findings).await.is_err());
+        fx.h.runtime = standard;
+        let rt = &fx.h.runtime;
+        rt.contain_task_as_admin(&principal(support::RUNTIME_ADMIN), &tenant, &task_id(42))
+            .await
+            .unwrap();
+        let (_lane, _run) = support::started(&fx.h, &fx.lanes, 43).await;
+        let action = support::approved_attempt(&fx.h, 43, 42).await;
+        rt.dispatch(&action.task_id, &action.action_id)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_capability_never_causes_an_http_request() {
+    for (ms, ttl) in [(false, 1), (true, 1), (true, 3600)] {
+        let fx = coordinated(90, "coordinator-1").await;
+        let rt = &fx.h.runtime;
+        rt.set_defense_telemetry_opt_in(Some(TENANT)).unwrap();
+        let fake = FakeCoordinator::new();
+        attach(&fx, &fake);
+        let now = at(support::NOW);
+        let unit = task_id(90);
+        let query = AuthorityQuery {
+            unit_id: unit.to_string(),
+            approval_id: None,
+            grant_request_id: None,
+            core_digest: None,
+        };
+        fake.answer_authority(Ok(json!({"decision":"allow","retryable":false,"reason_code":"OK","capabilities":["defense_telemetry_v1"],"valid_until":(now.unix_seconds()+ttl)*if ms{1000}else{1}})));
+        assert_eq!(
+            rt.coordinator()
+                .unwrap()
+                .preflight_authority(&principal(COORDINATOR_ADAPTER), &unit, &query)
+                .await
+                .unwrap(),
+            Preflight::Allowed
+        );
+        assert_eq!(
+            rt.emit_defense_telemetry(vec![])
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::InputAmbiguous
+        );
+        fx.h.clock.set(
+            now.plus_seconds(ttl.min(60) as u64),
+            ttl.min(60) as u64 * 1000,
+            1,
+        );
+        assert_eq!(
+            rt.emit_defense_telemetry(vec![]).await.unwrap(),
+            task_runtime_runtime::DefenseTelemetryDelivery::UnsupportedByCoordinator
+        );
+        assert_eq!(fake.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn local_warned_approval_requires_live_unit_authority_without_cloud_approval_id() {
+    use task_runtime_runtime::{
+        actions::approval_id_for, approval_hardware_challenge_with_inspection,
+    };
+    let adapter = support::ShiftingAdapter::new();
+    adapter.shift(support::Shift::Warning);
+    let (h, lanes, _, key) = hardware::setup(false, Some(adapter.clone()));
+    let rt = &h.runtime;
+    let mut request = create_request(1);
+    request.external_refs = vec![coordinator_ref("coordinator-1")];
+    rt.create_task(&principal(ISSUER), request).await.unwrap();
+    hardware::issue_request(&h, rt, 1, 1, support::grant_request(1, 1)).await;
+    let fake = FakeCoordinator::new();
+    attach_host(&h, &fake);
+    rt.record_task_taint(
+        &neuronedge_os_types::TenantId::parse(TENANT).unwrap(),
+        &neuronedge_os_types::TaskId::parse(task_id(1).as_str()).unwrap(),
+        neuronedge_os_types::TaintClass::UntrustedWeb,
+        "web",
+    )
+    .await
+    .unwrap();
+    let (_run, _lane, a) = hardware::propose(rt, &lanes, 1).await;
+    let id = approval_id_for(&a.attempt_id);
+    let who = principal(support::APPROVER);
+    let v = rt.get_approval_request(&who, &id).await.unwrap();
+    assert!(!v.cloud_approval_eligible);
+    assert!(!v.inspection_warnings.is_empty());
+    let (ledger, epoch) = rt.hardware_identity().unwrap();
+    let expiry = at(support::NOW).plus_seconds(60);
+    let challenge = approval_hardware_challenge_with_inspection(
+        &v.core_digest,
+        &id,
+        &v.nonce,
+        expiry,
+        &ledger,
+        &epoch,
+        &v.taint_set_digest,
+        &v.inspection_digest.unwrap(),
+        v.inspector_version.unwrap(),
+    )
+    .unwrap();
+    rt.submit_approval_with_hardware_key(
+        &who,
+        &id,
+        &v.nonce,
+        "local",
+        expiry,
+        &key.assertion("approve", challenge, 1),
+    )
+    .await
+    .unwrap();
+    let receipt = rt.dispatch(&a.task_id, &a.action_id).await.unwrap();
+    assert_eq!(
+        receipt.outcome_state,
+        task_runtime_core::records::action_receipt::OutcomeState::Succeeded
+    );
+    let queries = fake.queries.lock().unwrap();
+    assert!(!queries.is_empty());
+    assert!(queries
+        .iter()
+        .all(|q| q["unit_id"] == a.task_id.as_str() && q.get("approval_id").is_none()));
+    assert_eq!(adapter.sends(), 1);
+}
+
+#[tokio::test]
+async fn taint_after_submission_or_signed_decision_blocks_dispatch() {
+    use neuronedge_os_types::{TaintClass, TaskId, TenantId};
+    for before_decision in [true, false] {
+        let fx = coordinated(1, "coordinator-1").await;
+        let fake = FakeCoordinator::new();
+        attach(&fx, &fake);
+        let rt = &fx.h.runtime;
+        let service = rt.coordinator().unwrap();
+        service
+            .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-4"))
+            .await
+            .unwrap();
+        let peer = principal(COORDINATOR_ADAPTER);
+        let a = fx.approved().await;
+        let id = &a.approval_ref.as_ref().unwrap().id;
+        let digest =
+            fx.h.admin
+                .read(|tx| tx.get_approval(id))
+                .unwrap()
+                .unwrap()
+                .binding
+                .core()
+                .digest()
+                .unwrap()
+                .to_string();
+        let body = ApprovalRequestBody {
+            unit_id: a.task_id.to_string(),
+            approval_id: id.to_string(),
+            core_digest: digest,
+            action_summary: "ignored".into(),
+            idempotency_key: "submit".into(),
+        };
+        service.submit_approval_request(&peer, &body).await.unwrap();
+        let tenant = TenantId::parse(TENANT).unwrap();
+        let task = TaskId::parse(&body.unit_id).unwrap();
+        let mark = || rt.record_task_taint(&tenant, &task, TaintClass::UntrustedWeb, "web");
+        if before_decision {
+            mark().await.unwrap();
+        }
+        fake.push_item(signed_core(
+            &body.unit_id,
+            &body.approval_id,
+            &body.core_digest,
+            1,
+        ));
+        let report = service.poll_once(&peer).await.unwrap();
+        if before_decision {
+            assert_eq!((report.applied, report.rejected), (0, 1));
+            let item =
+                fx.h.admin
+                    .read(|tx| tx.find_imported_item("coordinator-1", "item-1"))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                item.reason_code,
+                Some(ReasonCode::StaleInspection.to_string())
+            );
+        } else {
+            assert_eq!((report.applied, report.rejected), (1, 0));
+            mark().await.unwrap();
+        }
+        support::expect_refusal(fx.dispatch(&a).await, ReasonCode::StaleInspection);
+        assert_eq!(fx.h.target.sent(), 0);
+    }
 }

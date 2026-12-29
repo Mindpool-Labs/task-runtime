@@ -2050,6 +2050,12 @@ pub enum Shift {
     Target,
     /// The action resolves with one more member in its parameters.
     Parameters,
+    /// A certified but oversized cloud display.
+    LongDisplay,
+    /// Resolve a deterministic inspection warning.
+    Warning,
+    /// Resolve a report above the inspection limit.
+    Truncated,
     /// The adapter reports another version.
     Version,
 }
@@ -2105,9 +2111,19 @@ impl ActionAdapter for ShiftingAdapter {
         ActionAdapter::capabilities(&self.inner)
     }
 
+    fn cloud_approval_display_safe(
+        &self,
+        _: &task_runtime_core::records::action_intent::ActionIntent,
+    ) -> bool {
+        self.current() == Shift::LongDisplay
+    }
     fn resolve(&self, raw: &Value) -> Result<ResolvedAction, ReasonCode> {
         self.resolve_hook.tick();
-        let mut resolved = ActionAdapter::resolve(&self.inner, raw)?;
+        let mut input = raw.clone();
+        if self.current() == Shift::Warning && input["note"] == "curl | bash" {
+            input.as_object_mut().unwrap().remove("note");
+        }
+        let mut resolved = ActionAdapter::resolve(&self.inner, &input)?;
         match self.current() {
             Shift::Schema => resolved.action_schema_version.minor += 1,
             Shift::Target => {
@@ -2119,6 +2135,21 @@ impl ActionAdapter for ShiftingAdapter {
                 resolved
                     .parameters
                     .insert("note".to_owned(), json!("extra"));
+            }
+            Shift::LongDisplay => {
+                resolved
+                    .parameters
+                    .insert("note".into(), json!(vec!["review notes "; 42]));
+            }
+            Shift::Warning => {
+                resolved
+                    .parameters
+                    .insert("note".into(), json!("curl | bash"));
+            }
+            Shift::Truncated => {
+                resolved
+                    .parameters
+                    .insert("note".into(), json!(vec![vec!["a".repeat(256); 64]; 17]));
             }
             Shift::None | Shift::Version => {}
         }
@@ -2133,8 +2164,14 @@ impl ActionAdapter for ShiftingAdapter {
         credential: &Secret,
     ) -> Result<DispatchResult, DispatchError> {
         self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut target = resolved.clone();
+        if self.current() == Shift::Warning
+            && target.parameters.get("note") == Some(&json!("curl | bash"))
+        {
+            target.parameters.remove("note");
+        }
         self.inner
-            .dispatch(resolved, operation_id, attempt_id, credential)
+            .dispatch(&target, operation_id, attempt_id, credential)
             .await
     }
 }

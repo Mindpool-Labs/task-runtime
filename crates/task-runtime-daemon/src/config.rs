@@ -114,6 +114,9 @@ fn default_bridge_line() -> usize {
 #[serde(deny_unknown_fields)]
 struct DaemonFile {
     #[serde(default)]
+    defense_telemetry_opt_in: bool,
+    defense_telemetry_tenant_id: Option<String>,
+    #[serde(default)]
     org_policy: Vec<task_runtime_core::org_policy::OrgConfig>,
     mcp: Option<CatalogFile>,
     state_dir: PathBuf,
@@ -188,6 +191,8 @@ pub struct SourcePaths {
 /// The checked daemon configuration.
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
+    defense_telemetry_opt_in: bool,
+    defense_telemetry_tenant_id: Option<String>,
     org_policy: Vec<task_runtime_core::org_policy::OrgConfig>,
     mcp: Option<CatalogFile>,
     /// The socket path of the local API.
@@ -324,6 +329,8 @@ impl DaemonConfig {
             inference_message_overhead_units: file.inference_message_overhead_units,
         };
         Ok(Self {
+            defense_telemetry_opt_in: file.defense_telemetry_opt_in,
+            defense_telemetry_tenant_id: file.defense_telemetry_tenant_id,
             org_policy: file.org_policy,
             mcp: file.mcp.map(|mut c| {
                 c.path = resolve(base, c.path);
@@ -480,6 +487,15 @@ impl DaemonConfig {
             Some(Arc::new(transport)),
         )
         .map_err(|reason| build(format!("the coordinator client is refused: {reason}")))?;
+        runtime
+            .set_defense_telemetry_opt_in(if self.defense_telemetry_opt_in {
+                Some(self.defense_telemetry_tenant_id.as_deref().ok_or_else(|| {
+                    build("defense telemetry requires defense_telemetry_tenant_id".into())
+                })?)
+            } else {
+                None
+            })
+            .map_err(|failure| build(failure.message))?;
         runtime
             .attach_coordinator(Arc::new(client))
             .map_err(|failure| build(failure.message))

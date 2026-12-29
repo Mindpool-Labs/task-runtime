@@ -102,6 +102,10 @@ pub(crate) fn setup_with_hook(
         setup.action_adapter = Some(adapter)
     }
     let mut h = Harness::build(setup);
+    let (issuer, approver) = enable_strict(&mut h, ec);
+    (h, lanes, issuer, approver)
+}
+pub(crate) fn enable_strict(h: &mut Harness, ec: bool) -> (Key, Key) {
     let roles = fs::read_to_string(fixture("config/role-map.toml")).unwrap();
     let roles = roles.replace("local:operator-5", "local:operator-1");
     h.write_role_map(&format!("{roles}\n[[entries]]\nuid = {SECOND}\nroles = [\"issuer\"]\nperson_subject = \"local:issuer\"\norg_ids = [\"{ORG}\"]\n"));
@@ -136,8 +140,9 @@ pub(crate) fn setup_with_hook(
     );
     h.config.authority_hardening = AuthorityHardening::NeuronEdgeOsStrict(cfg);
     h.runtime = h.restart();
-    (h, lanes, issuer, approver)
+    (issuer, approver)
 }
+#[allow(dead_code)] // Some integration suites create tasks with external references.
 pub(crate) async fn issue(h: &Harness, rt: &Runtime, n: u32, count: u32, unit: Option<&str>) {
     rt.create_task(&principal(ISSUER), create_request(n))
         .await

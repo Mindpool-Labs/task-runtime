@@ -3,8 +3,8 @@ use crate::{StoreError, Tx};
 use neuronedge_os_crypto_fips::FipsHasher;
 use neuronedge_os_crypto_traits::Hasher;
 use neuronedge_os_types::{
-    DefensePolicyDigest, DefensePolicyV1, TaintClass, TaintSetDigest, TaskId, TenantId,
-    WorkspaceStorageId,
+    DefensePolicyDigest, DefensePolicyV1, InspectionDigestV1, InspectionReportV1,
+    InspectionWarning, TaintClass, TaintSetDigest, TaskId, TenantId, WorkspaceStorageId,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeSet, VecDeque};
@@ -92,7 +92,132 @@ pub struct RelaxationRecord {
     pub consumed_at_ms: Option<i64>,
 }
 
+/// Immutable decision fields for an attempt or its approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInspectionBinding {
+    /// Digest over the complete inspection report.
+    pub inspection_digest: InspectionDigestV1,
+    /// Inspector algorithm.
+    pub inspector_version: u32,
+    /// Whether any content was outside the scan limit.
+    pub payload_truncated: bool,
+    /// Ordered warning set.
+    pub warnings: Vec<InspectionWarning>,
+    /// Integer entropy of scanned content.
+    pub entropy_milli_bits: u32,
+    /// Adapter certification at proposal time.
+    pub cloud_display_safe: bool,
+}
+impl StoredInspectionBinding {
+    /// Compare every persisted report field with a fresh inspection.
+    pub fn matches(&self, report: &InspectionReportV1) -> bool {
+        self.inspection_digest == report.inspection_digest
+            && self.inspector_version == report.inspector_version
+            && self.payload_truncated == report.payload_truncated
+            && self.entropy_milli_bits == report.entropy_milli_bits
+            && self.warnings.iter().eq(report.warnings.iter())
+    }
+}
 impl Tx<'_> {
+    /// Read the cumulative score without applying time decay.
+    pub fn task_friction_score(&self, task_id: &Id) -> Result<u64> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT cumulative_score FROM task_friction_counters WHERE task_id=?",
+                [task_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u64)
+    }
+    /// Add a positive score in the task's creation epoch. Saturate at SQLite's integer limit.
+    pub fn record_task_friction(
+        &mut self,
+        tenant: &TenantId,
+        task_id: &TaskId,
+        delta: u32,
+        now: i64,
+    ) -> Result<u64> {
+        let task = self.owned(tenant, task_id)?;
+        if self.task_created_database_epoch(&task.task_id)?.as_deref()
+            != Some(self.database_epoch()?.as_str())
+        {
+            return Err(ReasonCode::QuarantinedRestore.into());
+        }
+        let sql = "INSERT INTO task_friction_counters VALUES (?,?,?,?)
+            ON CONFLICT(task_id) DO UPDATE SET
+            cumulative_score = min(cumulative_score, 9223372036854775807 - excluded.cumulative_score) + excluded.cumulative_score,
+            updated_at_ms = excluded.updated_at_ms WHERE tenant_id = excluded.tenant_id
+            RETURNING cumulative_score";
+        Ok(self.writable()?.query_row(
+            sql,
+            params![task_id.as_str(), tenant.as_str(), delta.max(1), now],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+    /// Pin the report in the same transaction as the proposal.
+    pub fn bind_inspection(
+        &mut self,
+        action: &Id,
+        attempt: &Id,
+        approval: Option<&Id>,
+        report: &InspectionReportV1,
+        cloud_display_safe: bool,
+    ) -> Result<()> {
+        let digest = report.inspection_digest.to_oags_string();
+        let warnings = serde_json::to_string(&report.warnings).map_err(|_| STALE)?;
+        self.writable()?.execute(
+            "INSERT INTO action_inspection_bindings VALUES (?,?,?,?,?,?,?,?)",
+            params![
+                action.as_str(),
+                attempt.as_str(),
+                digest,
+                report.inspector_version,
+                report.payload_truncated,
+                warnings,
+                report.entropy_milli_bits,
+                cloud_display_safe
+            ],
+        )?;
+        if let Some(id) = approval {
+            self.writable()?.execute("INSERT INTO approval_inspection_bindings SELECT ?, inspection_digest, inspector_version, payload_truncated, warnings_json, entropy_milli_bits, cloud_display_safe FROM action_inspection_bindings WHERE action_id=? AND attempt_id=?", params![id.as_str(),action.as_str(),attempt.as_str()])?;
+        }
+        Ok(())
+    }
+    fn inspection_binding(
+        &self,
+        sql: &str,
+        keys: impl rusqlite::Params,
+    ) -> Result<Option<StoredInspectionBinding>> {
+        let mut statement = self.connection.prepare(sql)?;
+        let mut rows = statement.query(keys)?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredInspectionBinding {
+            inspection_digest: InspectionDigestV1::parse_oags(&row.get::<_, String>(0)?)
+                .map_err(|_| STALE)?,
+            inspector_version: row.get(1).map_err(|_| STALE)?,
+            payload_truncated: row.get(2)?,
+            warnings: serde_json::from_str(&row.get::<_, String>(3)?).map_err(|_| STALE)?,
+            entropy_milli_bits: row.get(4).map_err(|_| STALE)?,
+            cloud_display_safe: row.get(5)?,
+        }))
+    }
+    /// Fetch the inspection for an exact attempt.
+    pub fn action_inspection_binding(
+        &self,
+        action: &Id,
+        attempt: &Id,
+    ) -> Result<Option<StoredInspectionBinding>> {
+        self.inspection_binding("SELECT inspection_digest, inspector_version, payload_truncated, warnings_json, entropy_milli_bits, cloud_display_safe FROM action_inspection_bindings WHERE action_id=? AND attempt_id=?", [action.as_str(),attempt.as_str()])
+    }
+    /// Fetch the inspection for a pending or settled request.
+    pub fn approval_inspection_binding(&self, id: &Id) -> Result<Option<StoredInspectionBinding>> {
+        self.inspection_binding("SELECT inspection_digest, inspector_version, payload_truncated, warnings_json, entropy_milli_bits, cloud_display_safe FROM approval_inspection_bindings WHERE approval_id=?", [id.as_str()])
+    }
+
     fn strings(&self, sql: &str, key: &str) -> Result<Vec<String>> {
         let mut stmt = self.connection.prepare(sql)?;
         let rows = stmt.query_map([key], |r| r.get(0))?;

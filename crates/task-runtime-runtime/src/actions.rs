@@ -330,9 +330,13 @@ impl Runtime {
             }
             insert_policy_if_absent(tx, &evaluation.policy, &actor, now)?;
             tx.insert_action(&proposed)?;
-            evaluation
-                .inspection
-                .pin(tx, &proposed, required.then_some(&approval_id))?;
+            evaluation.inspection.pin(
+                self,
+                &evaluation.core,
+                tx,
+                &proposed,
+                required.then_some(&approval_id),
+            )?;
             if let Some(binding) = &evaluation.not_required {
                 tx.pin_org_binding(&proposed, binding)?;
             }

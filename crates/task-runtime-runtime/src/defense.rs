@@ -10,8 +10,9 @@ use neuronedge_os_crypto_fips::{FipsCsprng, FipsHasher};
 use neuronedge_os_crypto_traits::{Csprng, Hasher};
 use neuronedge_os_receipts::{ReceiptKindV2, ReceiptSubject};
 use neuronedge_os_types::{
-    DefenseEventKind, DefensePolicyDigest, DefensePolicyV1, DefenseSeverity, Sha256Digest,
-    TaintClass, TaintSetDigest, TaskId, TenantId, WorkspaceStorageId,
+    inspect_action, DefenseEventKind, DefensePolicyDigest, DefensePolicyV1, DefenseSeverity,
+    InspectionReportV1, Sha256Digest, TaintClass, TaintSetDigest, TaskId, TenantId,
+    WorkspaceStorageId, INSPECTOR_VERSION_V1,
 };
 use task_runtime_core::motion::StopReason;
 use task_runtime_core::{
@@ -36,6 +37,29 @@ pub fn is_side_effecting_action(adapter_id: &str) -> bool {
     adapter_id != task_runtime_core::motion::EDGE_OBSERVE_ADAPTER
 }
 
+pub(crate) fn report(bytes: &[u8]) -> Result<InspectionReportV1, StoreError> {
+    inspect_action(bytes, INSPECTOR_VERSION_V1, |b| FipsHasher.sha256(b)).map_err(|_| STALE.into())
+}
+impl Runtime {
+    pub(crate) fn cloud_summary(a: &ActionIntent) -> Result<Vec<u8>, StoreError> {
+        Ok(canonical::bytes(&serde_json::json!({
+            "adapter":a.adapter_id,"version":a.adapter_version,"method":a.method,
+            "target":a.normalized_target,"parameters":a.canonical_parameters,
+        }))?)
+    }
+    pub(crate) fn display_safe(&self, a: &ActionIntent) -> bool {
+        self.inner
+            .adapters
+            .actions
+            .get(&a.adapter_id)
+            .is_some_and(|adapter| {
+                adapter.id() == a.adapter_id
+                    && adapter.version() == a.adapter_version
+                    && adapter.cloud_approval_display_safe(a)
+                    && Self::cloud_summary(a).is_ok_and(|s| s.len() <= 512)
+            })
+    }
+}
 pub(crate) struct Inspection {
     pub classes: Vec<TaintClass>,
     pub binding: DefenseBinding,
@@ -61,6 +85,8 @@ impl Inspection {
     }
     pub fn pin(
         &self,
+        rt: &Runtime,
+        core: &task_runtime_core::records::approval::ApprovalBindingCore,
         tx: &mut Tx<'_>,
         a: &ActionIntent,
         request: Option<&Id>,
@@ -69,7 +95,15 @@ impl Inspection {
         if live.binding != self.binding {
             return Err(STALE.into());
         }
-        tx.bind_defense(&a.action_id, &a.attempt_id, request, self.binding)
+        tx.bind_defense(&a.action_id, &a.attempt_id, request, self.binding)?;
+        let inspection = report(&canonical::bytes(core)?)?;
+        tx.bind_inspection(
+            &a.action_id,
+            &a.attempt_id,
+            request,
+            &inspection,
+            rt.display_safe(a),
+        )
     }
     pub fn check(
         rt: &Runtime,
@@ -78,11 +112,31 @@ impl Inspection {
         request: Option<&Id>,
     ) -> Result<Self, StoreError> {
         let live = Self::load(tx, &a.task_id, &a.org_id, &a.adapter_id)?;
+        let task = tx.get_task(&a.task_id)?.ok_or(STALE)?;
+        let current = tx.get_action_versioned(&a.action_id)?.ok_or(STALE)?.0;
+        if current.attempt_id != a.attempt_id
+            || current.canonical_parameters != a.canonical_parameters
+        {
+            return Err(STALE.into());
+        }
+        let core = Runtime::inspection_core(tx, &task, &current)?;
+        if (request.is_some() || a.approval_ref.is_some()) && core.digest()? != tx.binding(a)? {
+            return Err(STALE.into());
+        }
+        let inspection = report(&canonical::bytes(&core)?)?;
+        let bound = tx
+            .action_inspection_binding(&a.action_id, &a.attempt_id)?
+            .ok_or(STALE)?;
+        if inspection.payload_truncated || !bound.matches(&inspection) {
+            return Err(STALE.into());
+        }
         if live.binding != tx.action_defense_binding(&a.action_id, &a.attempt_id)? {
             return Err(STALE.into());
         }
         if let Some(id) = request.or_else(|| a.approval_ref.as_ref().map(|r| &r.id)) {
-            if tx.approval_defense_binding(id)?.0 != live.binding {
+            if tx.approval_defense_binding(id)?.0 != live.binding
+                || tx.approval_inspection_binding(id)?.as_ref() != Some(&bound)
+            {
                 return Err(STALE.into());
             }
         } else if live.step_up
@@ -148,7 +202,59 @@ fn challenge(c: &RelaxationRecord) -> Result<[u8; 32], StoreError> {
     .map_err(store)
 }
 
+/// Result of one durable friction increase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrictionOutcome {
+    /// Total after this signal.
+    pub cumulative_score: u64,
+    /// Freeze threshold for the tenant.
+    pub threshold: u32,
+    /// The engine is active and the threshold was reached.
+    pub threshold_exceeded: bool,
+    /// Policy used for this decision.
+    pub policy_digest: DefensePolicyDigest,
+}
 impl Runtime {
+    /// Read a task score after verifying tenant ownership.
+    pub fn task_friction_score(
+        &self,
+        tenant: &TenantId,
+        task_id: &TaskId,
+    ) -> Result<u64, RuntimeError> {
+        self.read(|tx| {
+            let id = Id::parse(task_id.as_str())?;
+            tx.get_task(&id)?
+                .filter(|t| t.org_id.as_str() == tenant.as_str())
+                .ok_or(DENY)?;
+            tx.task_friction_score(&id)
+        })
+    }
+    /// Record a signal and evaluate the current policy in one transaction.
+    pub fn record_task_friction(
+        &self,
+        tenant: &TenantId,
+        task_id: &TaskId,
+        signal: neuronedge_os_types::FrictionSignalKind,
+        weight_override: Option<u32>,
+    ) -> Result<FrictionOutcome, RuntimeError> {
+        self.refuse_while_restoring()?;
+        self.immediate(|tx| {
+            let policy = tx.effective_defense_policy(tenant)?;
+            let threshold = policy.policy.friction_freeze_threshold;
+            let default_w = signal.default_weight();
+            let delta = weight_override.map_or(default_w, |w| w.max(default_w));
+            let cumulative_score =
+                tx.record_task_friction(tenant, task_id, delta, self.defense_time()?)?;
+            Ok(FrictionOutcome {
+                cumulative_score,
+                threshold,
+                threshold_exceeded: policy.policy.friction_engine_enabled
+                    && cumulative_score >= u64::from(threshold),
+                policy_digest: policy.effective_policy_digest,
+            })
+        })
+    }
+
     pub(crate) fn defense_time(&self) -> Result<i64, StoreError> {
         i64::try_from(self.time().map_err(store)?.instant.unix_ms()).map_err(|_| DENY.into())
     }

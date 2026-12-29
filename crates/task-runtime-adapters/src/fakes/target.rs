@@ -135,6 +135,19 @@ const CLOSED_STATUS: &[u8] = br#"{"operation": "unknown", "closed": true}"#;
 
 #[async_trait]
 impl ActionAdapter for FakeTarget {
+    fn cloud_approval_display_safe(
+        &self,
+        action: &task_runtime_core::records::action_intent::ActionIntent,
+    ) -> bool {
+        self.resolve(action.canonical_parameters.as_value())
+            .is_ok_and(|resolved| {
+                resolved.method == action.method
+                    && resolved.normalized_target == action.normalized_target
+                    && action.canonical_parameters.as_value().as_object()
+                        == Some(&resolved.parameters)
+            })
+    }
+
     fn id(&self) -> &str {
         "merge_change"
     }

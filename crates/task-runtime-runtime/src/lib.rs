@@ -17,6 +17,7 @@ pub mod config;
 pub mod containment;
 pub use containment::{SessionRecord, SessionTombstoneRecord, TaskQuarantineRecord};
 pub mod coordinator;
+pub use coordinator::DefenseTelemetryDelivery;
 pub mod defense;
 pub use defense::*;
 pub mod delegation;
@@ -45,9 +46,11 @@ pub mod hardware;
 mod ledger;
 pub use checkpoint::{ExternalCheckpointSink, FileExternalCheckpointSink};
 pub use hardware::{
-    approval_hardware_challenge, approval_hardware_challenge_with_taint, grant_hardware_challenge,
-    org_vote_hardware_challenge, org_vote_hardware_challenge_with_taint, AuthorityHardening,
-    EnrolledHardwareKey, HardwareKeyAlgorithm, HardwareKeySubmission, NeuronEdgeOsStrictConfig,
+    approval_hardware_challenge, approval_hardware_challenge_with_inspection,
+    approval_hardware_challenge_with_taint, grant_hardware_challenge, org_vote_hardware_challenge,
+    org_vote_hardware_challenge_with_inspection, org_vote_hardware_challenge_with_taint,
+    AuthorityHardening, EnrolledHardwareKey, HardwareKeyAlgorithm, HardwareKeySubmission,
+    NeuronEdgeOsStrictConfig,
 };
 mod wire;
 pub use ledger::{LedgerExportSnapshot, SignedExportHead};

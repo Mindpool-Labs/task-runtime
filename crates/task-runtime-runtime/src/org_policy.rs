@@ -118,6 +118,15 @@ impl Runtime {
                 == task_runtime_core::records::action_intent::ActionState::ApprovalPending)
                 .then(|| crate::actions::approval_id_for(&a.attempt_id));
             crate::defense::Inspection::check(self, tx, &a, pending.as_ref())?;
+            if submission.is_none()
+                && !tx
+                    .action_inspection_binding(&a.action_id, &a.attempt_id)?
+                    .ok_or(R::StaleInspection)?
+                    .warnings
+                    .is_empty()
+            {
+                return Err(R::AuthorityDenied.into());
+            }
             tx.approve_org_action(&a, &person, &q.binding_core_digest, now)?;
             if let Some(s) = submission {
                 let (ledger, epoch) = self.signing_identity(tx)?;
