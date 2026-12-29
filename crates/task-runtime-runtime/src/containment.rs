@@ -5,13 +5,26 @@ use crate::{
 };
 use neuronedge_os_crypto_fips::FipsCsprng;
 use neuronedge_os_crypto_traits::Csprng;
-use neuronedge_os_types::{BootSessionEpoch, DatabaseEpoch, SessionId, TaskId, TenantId};
+use neuronedge_os_types::{
+    BootSessionEpoch, DatabaseEpoch, SessionId, Sha256Digest, SinkholeBoundsV1,
+    SinkholeCloseReason, TaskId, TenantId,
+};
 use task_runtime_core::{
     error::RuntimeError, ids::Id, motion::StopReason, reason::ReasonCode,
     records::task_run::TaskRun, roles::Role,
 };
-pub use task_runtime_store::{SessionRecord, SessionTombstoneRecord, TaskQuarantineRecord};
+pub use task_runtime_store::{
+    SessionRecord, SessionSinkholeRecord, SessionTombstoneRecord, SinkholeQuotaLimits,
+    TaskQuarantineRecord,
+};
 use task_runtime_store::{StoreError, Tx};
+
+/// Result of a committed sinkhole escalation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinkholeEscalationOutcome {
+    /// True when delivery and critic teardown were confirmed.
+    pub drain_complete: bool,
+}
 
 const DENY: ReasonCode = ReasonCode::AuthorityDenied;
 fn local(id: &str) -> Result<Id, RuntimeError> {
@@ -76,8 +89,31 @@ impl Runtime {
         current_boot_epoch: &BootSessionEpoch,
     ) -> Result<Vec<SessionTombstoneRecord>, RuntimeError> {
         self.refuse_while_restoring()?;
-        let now = self.session_time()?;
-        self.immediate(|tx| tx.quarantine_unresolved_prior_boot_sessions(current_boot_epoch, now))
+        if current_boot_epoch != self.boot_session_epoch() {
+            return Err(from_reason(DENY));
+        }
+        let now = self.time()?.instant;
+        let now_ms = i64::try_from(now.unix_ms()).map_err(|_| from_reason(DENY))?;
+        let tasks = self.read(|tx| tx.unresolved_session_tasks(current_boot_epoch))?;
+        let mut failure = None;
+        for id in tasks {
+            // Commit each fence and its revocations together. Continue after a damaged task
+            // so healthy tasks are secured even when startup must report an error.
+            if let Err(error) = self.immediate(|tx| {
+                if tx.recover_task_sessions(&id, current_boot_epoch, now_ms)? {
+                    for grant in tx.list_task_grants(&id)? {
+                        tx.revoke_lineage(&grant.grant_id, "runtime", now)?;
+                    }
+                }
+                Ok(())
+            }) {
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.list_session_tombstones().await
     }
     /// Bind a unique session to the task initiator and this boot.
     pub async fn open_session(
@@ -171,6 +207,30 @@ impl Runtime {
         contained_by: &str,
         boot_session_epoch: &BootSessionEpoch,
     ) -> Result<SessionTombstoneRecord, RuntimeError> {
+        self.commit_session_tombstone_with_close_reason(
+            tenant_id,
+            task_id,
+            session_id,
+            reason,
+            contained_by,
+            boot_session_epoch,
+            SinkholeCloseReason::OperatorEscalated,
+        )
+        .await
+    }
+
+    /// Trusted host only. Fence a session with an explicit observation close reason.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_session_tombstone_with_close_reason(
+        &self,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        session_id: &SessionId,
+        reason: &str,
+        contained_by: &str,
+        boot_session_epoch: &BootSessionEpoch,
+        close_reason: SinkholeCloseReason,
+    ) -> Result<SessionTombstoneRecord, RuntimeError> {
         self.refuse_while_restoring()?;
         let id = local(task_id.as_str())?;
         if [reason, contained_by]
@@ -201,7 +261,14 @@ impl Runtime {
         let now = self.session_time()?;
         let fence = self.immediate(|tx| {
             let s = target(tx)?;
-            tx.insert_or_get_session_tombstone(&s, reason, contained_by, boot_session_epoch, now)
+            tx.insert_or_get_session_tombstone_with_close_reason(
+                &s,
+                reason,
+                contained_by,
+                boot_session_epoch,
+                now,
+                close_reason,
+            )
         })?;
         self.stop_if_present(&id, StopReason::Cancelled);
         self.inner.gateway.revoke_task(&id);
@@ -267,6 +334,8 @@ impl Runtime {
         for grant in grants {
             self.inner.gateway.revoke(&grant.grant_id);
         }
+        self.stop_if_present(task_id, StopReason::Cancelled);
+        self.inner.gateway.revoke_task(task_id);
         let mut attempts = 0;
         let result = loop {
             attempts += 1;
@@ -278,7 +347,7 @@ impl Runtime {
             }
         };
         drop(guard);
-        self.drain_revocations().await?;
+        self.drain_task_revocations(task_id).await?;
         result
     }
 
@@ -291,6 +360,43 @@ impl Runtime {
         reason: &str,
         actor: &str,
     ) -> Result<(), RuntimeError> {
+        let id = self
+            .quarantine_for_host(
+                tenant_id,
+                task_id,
+                reason,
+                actor,
+                SinkholeCloseReason::OperatorEscalated,
+            )
+            .await?;
+        let _ = self.drain_task_revocations(&id).await;
+        Ok(())
+    }
+
+    /// Trusted host only. End observation and drain this task's revoked authority.
+    pub async fn quarantine_task_for_sinkhole_escalation(
+        &self,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        reason: &str,
+        actor: &str,
+        close_reason: SinkholeCloseReason,
+    ) -> Result<SinkholeEscalationOutcome, RuntimeError> {
+        let id = self
+            .quarantine_for_host(tenant_id, task_id, reason, actor, close_reason)
+            .await?;
+        let drain_complete = self.drain_task_revocations(&id).await.is_ok();
+        Ok(SinkholeEscalationOutcome { drain_complete })
+    }
+
+    async fn quarantine_for_host(
+        &self,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        reason: &str,
+        actor: &str,
+        close: SinkholeCloseReason,
+    ) -> Result<Id, RuntimeError> {
         self.refuse_while_restoring()?;
         if [reason, actor]
             .iter()
@@ -315,13 +421,14 @@ impl Runtime {
             if live_task.org_id.as_str() != tenant_id.as_str() {
                 return Err(DENY.into());
             }
-            tx.quarantine_task(
+            tx.quarantine_task_with_close_reason(
                 task_id,
                 tenant_id,
                 reason,
                 actor,
                 self.boot_session_epoch(),
                 now_ms,
+                close,
             )?;
             let grants = tx.list_task_grants(&id)?;
             for grant in &grants {
@@ -335,7 +442,102 @@ impl Runtime {
         self.stop_if_present(&id, StopReason::Cancelled);
         self.inner.gateway.revoke_task(&id);
         drop(guard);
-        self.drain_revocations().await?;
-        Ok(())
+        Ok(id)
+    }
+
+    /// Trusted host only. Fence execution before starting bounded observation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn engage_session_sinkhole(
+        &self,
+        tenant: &TenantId,
+        task: &TaskId,
+        session: &SessionId,
+        reason: &str,
+        engaged_by: &str,
+        boot: &BootSessionEpoch,
+        bounds: &SinkholeBoundsV1,
+        limits: SinkholeQuotaLimits,
+    ) -> Result<SessionSinkholeRecord, RuntimeError> {
+        self.refuse_while_restoring()?;
+        if boot != self.boot_session_epoch()
+            || [reason, engaged_by]
+                .iter()
+                .any(|v| v.trim().is_empty() || v.len() > 256)
+        {
+            return Err(from_reason(DENY));
+        }
+        bounds.validate().map_err(|_| from_reason(DENY))?;
+        limits.validate().map_err(crate::error::from_store)?;
+        let id = local(task.as_str())?;
+        self.read(|tx| {
+            tx.require_task_execution(&id)?;
+            let s = tx.get_active_session_for_task(task)?.ok_or(DENY)?;
+            if &s.session_id != session
+                || &s.tenant_id != tenant
+                || &s.boot_session_epoch != boot
+                || s.database_epoch.as_str() != tx.database_epoch()?
+            {
+                return Err(DENY.into());
+            }
+            tx.check_sinkhole_quota(tenant, task, session, limits)
+        })?;
+        self.stop_if_present(&id, StopReason::Cancelled);
+        self.inner.gateway.revoke_task(&id);
+        let guard = self.handoff(&id).lock_owned().await;
+        let now = self.time()?.instant;
+        let now_ms = i64::try_from(now.unix_ms()).map_err(|_| from_reason(DENY))?;
+        let grants = self.immediate(|tx| {
+            tx.engage_session_sinkhole(
+                tenant, task, session, reason, engaged_by, boot, bounds, limits, now_ms,
+            )?;
+            let grants = tx.list_task_grants(&id)?;
+            for grant in &grants {
+                tx.revoke_lineage(&grant.grant_id, engaged_by, now)?;
+            }
+            Ok(grants)
+        })?;
+        for grant in grants {
+            self.inner.gateway.revoke(&grant.grant_id);
+        }
+        self.stop_if_present(&id, StopReason::Cancelled);
+        self.inner.gateway.revoke_task(&id);
+        drop(guard);
+        self.drain_task_revocations(&id).await?;
+        self.read(|tx| {
+            let record = tx.get_session_sinkhole(session)?.ok_or(DENY)?;
+            if record.escalated_at_ms.is_some() || tx.has_session_tombstone(session)? {
+                return Err(DENY.into());
+            }
+            Ok(record)
+        })
+    }
+
+    /// Trusted host only. Attach immutable evidence to a closed observation.
+    pub async fn record_sinkhole_capture_digest(
+        &self,
+        tenant_id: &TenantId,
+        session_id: &SessionId,
+        digest: Option<&Sha256Digest>,
+    ) -> Result<(), RuntimeError> {
+        self.refuse_while_restoring()?;
+        self.immediate(|tx| tx.record_sinkhole_capture_digest(tenant_id, session_id, digest))
+    }
+    /// Trusted host only. Read a session's observation state.
+    pub async fn get_session_sinkhole(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<SessionSinkholeRecord>, RuntimeError> {
+        self.read(|tx| tx.get_session_sinkhole(id))
+    }
+    /// Trusted host only. List observations, optionally scoped to one tenant.
+    pub async fn list_session_sinkholes(
+        &self,
+        tenant: Option<&TenantId>,
+    ) -> Result<Vec<SessionSinkholeRecord>, RuntimeError> {
+        self.read(|tx| tx.list_session_sinkholes(tenant))
+    }
+    /// Trusted host only. Check for a permanent fence.
+    pub async fn has_session_tombstone(&self, id: &SessionId) -> Result<bool, RuntimeError> {
+        self.read(|tx| tx.has_session_tombstone(id))
     }
 }

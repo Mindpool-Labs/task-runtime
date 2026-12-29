@@ -1485,3 +1485,30 @@ async fn failed_clock_refuses_a_signed_export() {
         ReasonCode::TrustedTimeUncertain
     );
 }
+
+#[tokio::test]
+async fn observation_events_require_external_confirmation() {
+    use neuronedge_os_types::DefenseEventKind::{SinkholeClosed, SinkholeEngaged};
+    for kind in [SinkholeEngaged, SinkholeClosed] {
+        let (h, _, _, _) = setup(false, None);
+        h.runtime
+            .create_task(&principal(ISSUER), create_request(N))
+            .await
+            .unwrap();
+        let (event, proof) = defense(&h.runtime, kind).await.unwrap();
+        let proof = proof.unwrap();
+        assert_eq!(proof.kind(), kind);
+        assert_eq!(proof.entry_hash(), &event.entry_hash);
+        assert_eq!(proof.confirmed_seq(), event.seq);
+        fs::rename(
+            h.dir.path().join("checkpoint"),
+            h.dir.path().join("offline"),
+        )
+        .unwrap();
+        assert_eq!(
+            defense(&h.runtime, kind).await.unwrap_err().reason_code,
+            ReasonCode::DependencyUnavailable
+        );
+        assert_eq!(h.admin.read(|tx| tx.neuron_receipts()).unwrap().len(), 2);
+    }
+}

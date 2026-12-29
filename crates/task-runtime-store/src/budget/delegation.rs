@@ -147,16 +147,44 @@ impl Tx<'_> {
 
     /// Snapshot work before calling adapters outside the transaction.
     pub fn pending_revocations(&self) -> Result<Vec<(Id, u64, RevocationWork)>, StoreError> {
-        let mut stmt=self.connection.prepare("SELECT target_id,run_epoch,operation FROM revocation_work ORDER BY operation='push',target_id")?;
-        let rows = stmt.query_map([], |r| {
+        self.revocation_snapshot(None)
+    }
+
+    /// Select work by indexed grant identity without decoding unrelated grant records.
+    /// Missing owners cannot safely be attributed to another task.
+    pub fn pending_revocations_for_task(
+        &self,
+        task: &Id,
+    ) -> Result<Vec<(Id, u64, RevocationWork)>, StoreError> {
+        self.revocation_snapshot(Some(task))
+    }
+
+    fn revocation_snapshot(
+        &self,
+        task: Option<&Id>,
+    ) -> Result<Vec<(Id, u64, RevocationWork)>, StoreError> {
+        let mut stmt = self.connection.prepare(
+            "SELECT DISTINCT w.target_id,w.run_epoch,w.operation,
+                    (?1 IS NOT NULL AND w.operation<>'run' AND g.grant_id IS NULL) AS orphan
+             FROM revocation_work w LEFT JOIN grants g
+               ON ?1 IS NOT NULL AND w.operation IN ('push','subtree') AND g.grant_id=w.target_id
+             WHERE ?1 IS NULL OR (w.operation='run' AND w.target_id=?1)
+                OR (w.operation IN ('push','subtree') AND (g.task_id=?1 OR g.grant_id IS NULL))
+             ORDER BY w.operation='push',w.target_id",
+        )?;
+        let rows = stmt.query_map([task.map(Id::as_str)], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, epoch, op) = row?;
+            let (id, epoch, op, orphan) = row?;
+            if orphan {
+                return Err(ambiguous());
+            }
             Ok((
                 parse_id(&id)?,
                 u64::try_from(epoch).map_err(|_| ambiguous())?,

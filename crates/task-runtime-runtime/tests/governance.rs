@@ -886,3 +886,367 @@ async fn authority_tick_retries_paused_critics_and_checks_later_roots() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn observation_drains_both_critic_kinds_and_never_reopens_authority() {
+    use task_runtime_core::records::grant::Delegation;
+    use task_runtime_store::RevocationWork;
+    for fail_delegated in [false, true] {
+        let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+        let h = Harness::build(lane_setup(&lanes));
+        h.write_policy(|v| {
+            v["allow_bounded_delegation"] = json!(true);
+            v["rules"][0]["budget_mode"] = json!("hard_cap");
+        });
+        let mut r = grant_request(1, 1);
+        r.context_limits = vec!["source".into(), "policy".into()];
+        r.required_approval_class = "operator_confirm".into();
+        r.delegation = Delegation::Bounded {
+            max_remaining_depth: 1,
+            max_direct_children: 2,
+            max_tree_grants: 3,
+        };
+        let _run = started_with(&h, &lanes, 1, r.clone()).await;
+        let rt = &h.runtime;
+        let id = &r.task_id;
+        rt.enable_v03(id, 1, policy()).await.unwrap();
+        let channel = rt
+            .root_channel(&principal(ISSUER), &r.grant_id)
+            .await
+            .unwrap();
+        let first = rt.authorize_review(auth(1)).unwrap();
+        let delegated = rt
+            .request_delegated_critic(&channel, 1, first.as_str(), files())
+            .await
+            .unwrap();
+        let mut next = auth(1);
+        next.lease_expires_at_ms += 1;
+        let second = rt.authorize_review(next).unwrap();
+        let plain = rt
+            .request_critic(id, 1, second.as_str(), files())
+            .await
+            .unwrap();
+        let spare = rt.authorize_review(auth(1)).unwrap();
+        let s = observation_session(&h, 1).await;
+        *lanes.fail_stop.lock().unwrap() = Some(if fail_delegated { delegated } else { plain });
+        assert_eq!(
+            observe(&h, &s, OBSERVATION_LIMITS)
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::DependencyUnavailable
+        );
+        assert!(rt
+            .get_session_sinkhole(&s.session_id)
+            .await
+            .unwrap()
+            .is_some());
+        let state = stored(&h, 1);
+        assert_eq!(
+            state["children"][first.as_str()]["terminal"],
+            !fail_delegated
+        );
+        assert_eq!(
+            state["children"][second.as_str()]["terminal"],
+            fail_delegated
+        );
+        let pending = h.admin.read(|tx| tx.pending_revocations()).unwrap();
+        assert_eq!(
+            pending.contains(&(r.grant_id.clone(), 1, RevocationWork::Subtree)),
+            fail_delegated
+        );
+        assert_eq!(
+            rt.request_critic(id, 1, spare.as_str(), files())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert_eq!(
+            rt.request_delegated_critic(&channel, 1, spare.as_str(), files())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert_eq!(
+            rt.authorize_review(auth(1)).unwrap_err().reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        h.admin
+            .immediate(|tx| tx.queue_revocation(id, 1, RevocationWork::Run))
+            .unwrap();
+        assert_eq!(
+            rt.drain_task_revocations(id).await.unwrap_err().reason_code,
+            ReasonCode::DependencyUnavailable
+        );
+        assert!(h
+            .admin
+            .read(|tx| tx.pending_revocations())
+            .unwrap()
+            .contains(&(id.clone(), 1, RevocationWork::Run)));
+        *lanes.fail_stop.lock().unwrap() = None;
+        rt.drain_task_revocations(id).await.unwrap();
+        assert!(h
+            .admin
+            .read(|tx| tx.pending_revocations())
+            .unwrap()
+            .is_empty());
+        let state = stored(&h, 1);
+        for k in [first, second] {
+            assert_eq!(state["children"][k.as_str()]["terminal"], true);
+        }
+    }
+}
+
+async fn live_critic(f: &Fixture) -> task_runtime_core::ids::Id {
+    let rt = &f.h.runtime;
+    let id = task_id(1);
+    rt.enable_v03(&id, 1, policy()).await.unwrap();
+    let key = rt.authorize_review(auth(1)).unwrap();
+    rt.request_critic(&id, 1, key.as_str(), files())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn engagement_rechecks_the_session_after_concurrent_containment_or_session_changes() {
+    for race in ["tombstone", "admin", "defense", "close", "open"] {
+        let f = plain(1).await;
+        let child = live_critic(&f).await;
+        let s = observation_session(&f.h, 1).await;
+        let rt = &f.h.runtime;
+        let id = task_id(1);
+        let gate = Arc::new(CriticGate::default());
+        *f.lanes.stop_gate.lock().unwrap() = Some(gate.clone());
+        let hard = matches!(race, "tombstone" | "admin" | "defense");
+        let concurrent = async {
+            gate.entered.notified().await;
+            let tenant = &s.tenant_id;
+            let boot = &s.boot_session_epoch;
+            let session = &s.session_id;
+            let task = &s.task_id;
+            let peer = principal(1005);
+            match race {
+                "tombstone" => {
+                    rt.commit_session_tombstone(tenant, task, session, "kill", "host", boot)
+                        .await
+                        .unwrap();
+                }
+                "admin" => {
+                    rt.contain_task_as_admin(&principal(RUNTIME_ADMIN), tenant, &id)
+                        .await
+                        .unwrap();
+                }
+                "defense" => rt
+                    .quarantine_task_for_defense(tenant, task, "kill", "host")
+                    .await
+                    .unwrap(),
+                "close" => assert_eq!(
+                    rt.close_session_cleanly(&peer, tenant, session, boot)
+                        .await
+                        .unwrap_err()
+                        .reason_code,
+                    ReasonCode::AuthorityDenied
+                ),
+                "open" => assert_eq!(
+                    rt.open_session(&peer, tenant, task, boot)
+                        .await
+                        .unwrap_err()
+                        .reason_code,
+                    ReasonCode::AuthorityDenied
+                ),
+                _ => unreachable!(),
+            }
+            if !hard {
+                gate.release.notify_one();
+            }
+        };
+        let release_after_commit = async {
+            if hard {
+                while !rt.has_session_tombstone(&s.session_id).await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+                gate.release.notify_one();
+            }
+        };
+        let (engaged, (), ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(
+                observe(&f.h, &s, OBSERVATION_LIMITS),
+                concurrent,
+                release_after_commit
+            )
+        })
+        .await
+        .unwrap();
+        if hard {
+            assert_eq!(
+                engaged.unwrap_err().reason_code,
+                ReasonCode::AuthorityDenied
+            );
+        } else {
+            assert!(engaged.unwrap().escalated_at_ms.is_none());
+            assert!(!rt.has_session_tombstone(&s.session_id).await.unwrap());
+            assert_eq!(rt.list_session_sinkholes(None).await.unwrap().len(), 1);
+            rt.quarantine_task_for_defense(&s.tenant_id, &s.task_id, "finish", "host")
+                .await
+                .unwrap();
+        }
+        assert_eq!(*f.lanes.stopped_critics.lock().unwrap(), vec![child]);
+        let rows = rt.list_session_sinkholes(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].escalated_at_ms.is_some());
+        assert_eq!(
+            rows[0].close_reason,
+            Some(neuronedge_os_types::SinkholeCloseReason::OperatorEscalated)
+        );
+        assert!(rt.has_session_tombstone(&s.session_id).await.unwrap());
+        assert_eq!(rt.list_session_tombstones().await.unwrap().len(), 1);
+        for grant in f.task().grant_ids {
+            assert!(f.h.admin.read(|tx| tx.is_tombstoned(&grant)).unwrap());
+            assert!(f.h.parts.revocation.is_revoked(&grant).await.unwrap());
+        }
+        assert!(f
+            .h
+            .admin
+            .read(|tx| tx.pending_revocations_for_task(&id))
+            .unwrap()
+            .is_empty());
+        assert!(f
+            .h
+            .admin
+            .read(|tx| tx.get_active_session_for_task(&s.task_id))
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn engagement_during_workspace_launch_refuses_and_stops_the_critic() {
+    let f = plain(1).await;
+    let rt = &f.h.runtime;
+    let id = task_id(1);
+    rt.enable_v03(&id, 1, policy()).await.unwrap();
+    let key = rt.authorize_review(auth(1)).unwrap();
+    let s = observation_session(&f.h, 1).await;
+    let gate = Arc::new(CriticGate::default());
+    *f.lanes.launch_gate.lock().unwrap() = Some(gate.clone());
+    let (launch, engage, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(
+            rt.request_critic(&id, 1, key.as_str(), files()),
+            async {
+                gate.entered.notified().await;
+                observe(&f.h, &s, OBSERVATION_LIMITS).await
+            },
+            async {
+                while rt
+                    .get_session_sinkhole(&s.session_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+                gate.release.notify_one();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(launch.unwrap_err().reason_code, ReasonCode::AuthorityDenied);
+    engage.unwrap();
+    let child = &stored(&f.h, 1)["children"][key.as_str()];
+    assert_eq!(child["live"], false);
+    assert_eq!(child["terminal"], true);
+    assert_eq!(child["refunded"], true);
+    let stops = f.lanes.stopped_critics.lock().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(child["grant"]["child_id"], stops[0].as_str());
+}
+
+#[tokio::test]
+async fn drain_converges_when_authority_tick_queues_a_run_during_stop() {
+    use task_runtime_store::RevocationWork;
+    let f = world(
+        1,
+        Setup::default(),
+        None,
+        Some(|g| g.expires_at = at(NOW).plus_seconds(5)),
+    )
+    .await;
+    let child = live_critic(&f).await;
+    let rt = &f.h.runtime;
+    let id = task_id(1);
+    let gate = Arc::new(CriticGate::default());
+    *f.lanes.stop_gate.lock().unwrap() = Some(gate.clone());
+    f.h.clock.set(at(NOW).plus_seconds(6), 6000, 1);
+    let pending = || {
+        f.h.admin
+            .read(|tx| tx.pending_revocations_for_task(&id))
+            .unwrap()
+    };
+    assert!(pending().is_empty());
+    let (drain,tick,())=tokio::time::timeout(std::time::Duration::from_secs(4),async{
+        tokio::join!(biased;rt.drain_task_revocations(&id),async{
+            gate.entered.notified().await;
+            rt.authority_tick().await
+        },async{
+            while !pending().contains(&(id.clone(),1,RevocationWork::Run)){tokio::task::yield_now().await;}
+            gate.release.notify_one();
+        })
+    }).await.unwrap();
+    drain.unwrap();
+    tick.unwrap();
+    assert!(pending().is_empty());
+    assert_eq!(*f.lanes.stopped_critics.lock().unwrap(), vec![child]);
+}
+
+#[tokio::test]
+async fn drain_stops_live_critics_across_run_epochs_without_queued_work() {
+    let f = plain(1).await;
+    let first = live_critic(&f).await;
+    let rt = &f.h.runtime;
+    let id = task_id(1);
+    // Seed a second persisted run with its own live child, as after interrupted teardown.
+    let second = support::id("critic_00000000000000000000000000000002");
+    let mut state = stored(&f.h, 1);
+    let child = state["children"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    assert_eq!(child["live"], true);
+    child["grant"]["child_id"] = json!(second);
+    child["grant"]["authorization"]["parent_run_epoch"] = json!(2);
+    f.h.admin
+        .immediate(|tx| tx.put_governed_run(&id, 2, &serde_json::to_vec(&state).unwrap()))
+        .unwrap();
+    assert!(f
+        .h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+    rt.drain_task_revocations(&id).await.unwrap();
+    let stops = f.lanes.stopped_critics.lock().unwrap();
+    assert_eq!(stops.len(), 2);
+    assert!(stops.contains(&first) && stops.contains(&second));
+    for epoch in [1, 2] {
+        let bytes =
+            f.h.admin
+                .read(|tx| tx.governed_run(&id, epoch))
+                .unwrap()
+                .unwrap();
+        let state: Value = serde_json::from_slice(&bytes).unwrap();
+        let child = state["children"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(child["live"], false);
+        assert_eq!(child["terminal"], true);
+        assert_eq!(child["refunded"], true);
+    }
+}

@@ -123,7 +123,37 @@ impl Runtime {
 
     // No task lock or database transaction may be held across critic teardown.
     pub(crate) async fn drain_revocations(&self) -> Result<()> {
-        for (id, epoch, operation) in self.read(|tx| tx.pending_revocations())? {
+        self.deliver_revocations(self.read(|tx| tx.pending_revocations())?)
+            .await?;
+        Ok(())
+    }
+
+    /// Deliver only this task's work and stop critics even without a grant lineage.
+    pub async fn drain_task_revocations(&self, task_id: &Id) -> Result<()> {
+        self.refuse_while_restoring()?;
+        let snapshot = || self.read(|tx| tx.pending_revocations_for_task(task_id));
+        for _ in 0..4 {
+            let mut failed = self.deliver_revocations(snapshot()?).await?;
+            for (name, epoch) in self.read(|tx| tx.governed_keys())? {
+                if name == task_id.as_str() && self.stop_children(task_id, epoch).await.is_err() {
+                    failed = true;
+                }
+            }
+            if failed {
+                break;
+            }
+            // A lease check can enqueue run teardown while an adapter is awaiting a stop.
+            if snapshot()?.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(from_reason(ReasonCode::DependencyUnavailable))
+    }
+
+    // Return whether any delivery failed. Only successful deliveries are acknowledged.
+    async fn deliver_revocations(&self, work: Vec<(Id, u64, RevocationWork)>) -> Result<bool> {
+        let mut failed = false;
+        for (id, epoch, operation) in work {
             let done = match operation {
                 RevocationWork::Push => self.inner.adapters.revocation.revoke(&id).await.is_ok(),
                 RevocationWork::Run => {
@@ -132,6 +162,7 @@ impl Runtime {
                 }
                 RevocationWork::Subtree => {
                     let Ok(g) = self.load_grant(&id) else {
+                        failed = true;
                         continue;
                     };
                     self.stop_subtree_children(&g.task_id, epoch, &g)
@@ -141,9 +172,11 @@ impl Runtime {
             };
             if done {
                 self.immediate(|tx| tx.finish_revocation(&id, epoch, operation))?;
+            } else {
+                failed = true;
             }
         }
-        Ok(())
+        Ok(failed)
     }
 
     pub(crate) fn channel_for(&self, g: &AuthorityGrant) -> GrantChannel {

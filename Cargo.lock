@@ -832,7 +832,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-crypto-fips"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e7feabd8762528f3d601042edbb54b4cb7eb01e1#e7feabd8762528f3d601042edbb54b4cb7eb01e1"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=a3edb0a022d6fb3711478d7ab71e82d2cf6ec773#a3edb0a022d6fb3711478d7ab71e82d2cf6ec773"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-crypto-traits"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e7feabd8762528f3d601042edbb54b4cb7eb01e1#e7feabd8762528f3d601042edbb54b4cb7eb01e1"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=a3edb0a022d6fb3711478d7ab71e82d2cf6ec773#a3edb0a022d6fb3711478d7ab71e82d2cf6ec773"
 dependencies = [
  "subtle",
  "zeroize",
@@ -861,16 +861,17 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-policy"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e7feabd8762528f3d601042edbb54b4cb7eb01e1#e7feabd8762528f3d601042edbb54b4cb7eb01e1"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=a3edb0a022d6fb3711478d7ab71e82d2cf6ec773#a3edb0a022d6fb3711478d7ab71e82d2cf6ec773"
 dependencies = [
  "neuronedge-os-crypto-traits",
+ "neuronedge-os-receipts",
  "neuronedge-os-types",
 ]
 
 [[package]]
 name = "neuronedge-os-receipts"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e7feabd8762528f3d601042edbb54b4cb7eb01e1#e7feabd8762528f3d601042edbb54b4cb7eb01e1"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=a3edb0a022d6fb3711478d7ab71e82d2cf6ec773#a3edb0a022d6fb3711478d7ab71e82d2cf6ec773"
 dependencies = [
  "neuronedge-os-crypto-traits",
  "neuronedge-os-types",
@@ -879,7 +880,7 @@ dependencies = [
 [[package]]
 name = "neuronedge-os-types"
 version = "0.1.0"
-source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=e7feabd8762528f3d601042edbb54b4cb7eb01e1#e7feabd8762528f3d601042edbb54b4cb7eb01e1"
+source = "git+https://github.com/Mindpool-Labs/neuronedge-os?rev=a3edb0a022d6fb3711478d7ab71e82d2cf6ec773#a3edb0a022d6fb3711478d7ab71e82d2cf6ec773"
 dependencies = [
  "serde",
  "serde_json",
@@ -1667,7 +1668,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

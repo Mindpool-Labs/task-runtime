@@ -417,6 +417,7 @@ impl Runtime {
     /// dispatches at once. One transaction writes the attempt, its approval request, and the task.
     pub async fn retry(&self, task_id: &Id, action_id: &Id) -> Result<ActionReceipt, RuntimeError> {
         self.refuse_while_restoring()?;
+        self.read(|tx| tx.require_task_execution(task_id))?;
         let task = self.load_task(task_id)?;
         let (old, _) = self
             .read(|tx| tx.get_action_versioned(action_id))?
@@ -538,7 +539,10 @@ impl Runtime {
         }
         moved.state_version = task.state_version + 1;
         moved.updated_at = now;
+        #[cfg(test)]
+        crate::containment_races::before_write().await;
         self.immediate(|tx| {
+            tx.require_task_execution(task_id)?;
             insert_policy_if_absent(tx, &evaluation.policy, RUNTIME_ACTOR, now)?;
             tx.insert_action(&next)?;
             evaluation.inspection.pin(
@@ -887,6 +891,8 @@ impl Runtime {
             actor: RUNTIME_ACTOR.to_owned(),
             now: snapshot.now,
         };
+        #[cfg(test)]
+        crate::containment_races::before_write().await;
         let lock = self.ledger_lock().await;
         match self.inner.store.immediate(|tx| {
             tx.require_task_execution(&committed.task_id)?;

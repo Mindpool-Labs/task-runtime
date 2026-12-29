@@ -101,6 +101,7 @@ fn the_schema_holds_every_table() {
         "root_rotations",
         "tasks",
         "sessions",
+        "session_sinkholes",
         "session_tombstones",
         "task_quarantines",
         "task_taint_marks",
@@ -121,7 +122,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
 }
 
 #[test]
@@ -131,7 +132,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 16)
+        .pragma_update(None, "user_version", 17)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -219,7 +220,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 15);
+    assert_eq!(store.schema_version().unwrap(), 16);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -237,7 +238,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 15);
+    assert_eq!(store.schema_version().unwrap(), 16);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -401,7 +402,7 @@ fn migration_stamps_existing_and_new_tasks_and_limits_active_sessions() {
     db.execute_batch(UNDO_SESSIONS).unwrap();
     db.pragma_update(None, "user_version", 12).unwrap();
     let upgraded = open_at(&path);
-    assert_eq!(upgraded.schema_version().unwrap(), 15);
+    assert_eq!(upgraded.schema_version().unwrap(), 16);
     assert_eq!(stamp(), epoch);
     let insert = |id: &str| {
         db.execute("INSERT INTO sessions SELECT ?,org_id,task_id,1,created_database_epoch,'boot_00000000000000000000000000000001',1,NULL,NULL FROM tasks",[id])
@@ -420,7 +421,7 @@ fn migration_stamps_existing_and_new_tasks_and_limits_active_sessions() {
     insert("second").unwrap();
 }
 
-const UNDO_SESSIONS:&str="DROP TABLE coordinator_approval_submissions; DROP TABLE task_friction_counters; DROP TABLE approval_inspection_bindings; DROP TABLE action_inspection_bindings;
+const UNDO_SESSIONS:&str="DROP TABLE session_sinkholes; DROP TABLE coordinator_approval_submissions; DROP TABLE task_friction_counters; DROP TABLE approval_inspection_bindings; DROP TABLE action_inspection_bindings;
 DROP TABLE task_taint_marks; DROP TABLE workspace_provenance;
 DROP TABLE workspace_taint_marks; DROP TABLE workspace_attachments;
 DROP TABLE action_defense_bindings; DROP TABLE approval_defense_bindings;
@@ -501,7 +502,7 @@ fn populated_v14_upgrades_through_store_open_with_intact_foreign_keys() {
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TABLE coordinator_approval_submissions;
+        "DROP TABLE session_sinkholes; DROP TABLE coordinator_approval_submissions;
         DROP TABLE task_friction_counters; DROP TABLE approval_inspection_bindings;
         DROP TABLE action_inspection_bindings; DROP TABLE approval_defense_bindings;",
     )
@@ -525,7 +526,7 @@ fn populated_v14_upgrades_through_store_open_with_intact_foreign_keys() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        16
     );
     assert_eq!(db.query_row("SELECT count(*) FROM approval_defense_bindings WHERE approval_id=? AND taint_set_digest='taint' AND defense_policy_digest='policy' AND challenge_version=3",[id],|r|r.get::<_,i64>(0)).unwrap(),1);
     assert_eq!(
@@ -544,4 +545,37 @@ fn populated_v14_upgrades_through_store_open_with_intact_foreign_keys() {
         .next()
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn populated_v15_adds_sinkhole_indexes_and_enforces_capture_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = open_at(&path);
+    World::running(&store);
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE session_sinkholes; PRAGMA user_version=15;")
+        .unwrap();
+    let upgraded = open_at(&path);
+    assert_eq!(upgraded.schema_version().unwrap(), 16);
+    let indexes = indexes_of(&path, "session_sinkholes");
+    for name in ["session_sinkholes_active", "session_sinkholes_by_task"] {
+        assert!(indexes.iter().any(|i| i == name));
+    }
+    let insert = |requests, bytes| {
+        db.execute("INSERT INTO session_sinkholes SELECT ?1 || '-' || ?2,org_id,task_id,'test','host',1,2,?1,?2,'boot',NULL,NULL,NULL FROM tasks LIMIT 1",rusqlite::params![requests,bytes])
+    };
+    for (requests, bytes) in [(0, 16384), (65, 16384), (1, 16383), (1, 1048577)] {
+        assert_eq!(
+            insert(requests, bytes)
+                .unwrap_err()
+                .sqlite_error()
+                .unwrap()
+                .extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        );
+    }
+    assert_eq!(insert(1, 16384).unwrap(), 1);
+    assert_eq!(insert(64, 1048576).unwrap(), 1);
 }

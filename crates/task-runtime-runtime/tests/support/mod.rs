@@ -1007,11 +1007,26 @@ pub struct Lane {
     pub answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
+#[derive(Default)]
+pub struct CriticGate {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+impl CriticGate {
+    async fn wait(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
 /// A workspace whose channels the test drives. Each start opens one channel and queues its lane,
 /// and the test takes the lanes in the order of the starts. A channel stays open until the test
 /// drops its lane, so a run waits for the test.
 pub struct LaneWorkspace {
     pub fail_stop: Mutex<Option<Id>>,
+    pub launch_gate: Mutex<Option<Arc<CriticGate>>>,
+    pub stop_gate: Mutex<Option<Arc<CriticGate>>>,
+    pub stopped_critics: Mutex<Vec<Id>>,
     instance: InstanceIdentity,
     lanes: Mutex<std::collections::VecDeque<Lane>>,
     stops: Arc<std::sync::atomic::AtomicUsize>,
@@ -1026,6 +1041,9 @@ impl LaneWorkspace {
         Self {
             instance,
             fail_stop: Mutex::default(),
+            launch_gate: Mutex::default(),
+            stop_gate: Mutex::default(),
+            stopped_critics: Mutex::default(),
             lanes: Mutex::new(std::collections::VecDeque::new()),
             stops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             send_gate: None,
@@ -1080,12 +1098,21 @@ impl WorkspaceAdapter for LaneWorkspace {
         assert_eq!(&drive.bytes[..11], b"src/main.rs");
         assert_eq!(drive.bytes[156], b'0');
         assert_eq!(&drive.bytes[512..518], b"review");
+        let gate = self.launch_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         Ok(())
     }
     async fn stop_critic(&self, id: &Id) -> Result<(), ReasonCode> {
+        let gate = self.stop_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         if self.fail_stop.lock().unwrap().as_ref() == Some(id) {
             return Err(ReasonCode::DependencyUnavailable);
         }
+        self.stopped_critics.lock().unwrap().push(id.clone());
         Ok(())
     }
 
@@ -2734,4 +2761,43 @@ pub fn assert_no_inference(store: &Store, counter: &CountInference) {
         .read(|tx| tx.list_inference_in_state(task_runtime_store::InferenceState::Reserved))
         .unwrap()
         .is_empty());
+}
+
+pub const OBSERVATION_LIMITS: task_runtime_runtime::SinkholeQuotaLimits =
+    task_runtime_runtime::SinkholeQuotaLimits {
+        max_per_tenant_sinkholes: 2,
+        max_concurrent_sinkholes: 4,
+    };
+
+pub async fn observation_session(h: &Harness, n: u32) -> task_runtime_runtime::SessionRecord {
+    let map = std::fs::read_to_string(fixture("config/role-map.toml")).unwrap();
+    h.write_role_map(&map.replace("local:operator-5", "local:operator-1"));
+    h.runtime
+        .open_session(
+            &principal(1005),
+            &neuronedge_os_types::TenantId::parse(ORG).unwrap(),
+            &neuronedge_os_types::TaskId::parse(task_id(n).as_str()).unwrap(),
+            h.runtime.boot_session_epoch(),
+        )
+        .await
+        .unwrap()
+}
+
+pub async fn observe(
+    h: &Harness,
+    s: &task_runtime_runtime::SessionRecord,
+    limits: task_runtime_runtime::SinkholeQuotaLimits,
+) -> Result<task_runtime_runtime::SessionSinkholeRecord, RuntimeError> {
+    h.runtime
+        .engage_session_sinkhole(
+            &s.tenant_id,
+            &s.task_id,
+            &s.session_id,
+            "suspicious input",
+            "host",
+            &s.boot_session_epoch,
+            &Default::default(),
+            limits,
+        )
+        .await
 }

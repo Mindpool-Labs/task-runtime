@@ -526,3 +526,629 @@ async fn inflight_quarantine_and_invalid_tombstone_fields_fail_closed() {
         ReasonCode::QuarantinedInflight,
     );
 }
+
+#[tokio::test]
+async fn observation_fences_execution_revokes_grants_and_releases_only_closed_slots() {
+    use neuronedge_os_types::WorkspaceStorageId;
+    let f = plain(1).await;
+    let _other = started(&f.h, &f.lanes, 2).await;
+    let rt = &f.h.runtime;
+    let a = f.approved().await;
+    let s = observation_session(&f.h, 1).await;
+    let second = observation_session(&f.h, 2).await;
+    let other = TenantId::parse(OTHER_ORG).unwrap();
+    for invalid in [
+        task_runtime_runtime::SessionRecord {
+            tenant_id: other.clone(),
+            ..s.clone()
+        },
+        task_runtime_runtime::SessionRecord {
+            task_id: task(2),
+            ..s.clone()
+        },
+        task_runtime_runtime::SessionRecord {
+            boot_session_epoch: boot(99),
+            ..s.clone()
+        },
+    ] {
+        refused(
+            observe(&f.h, &invalid, OBSERVATION_LIMITS).await,
+            ReasonCode::AuthorityDenied,
+        );
+    }
+    let row = observe(&f.h, &s, OBSERVATION_LIMITS).await.unwrap();
+    assert_eq!(row.expires_at_ms - row.engaged_at_ms, 120000);
+    assert_eq!((row.max_requests, row.max_capture_bytes), (32, 524288));
+    assert_eq!(
+        rt.list_session_sinkholes(Some(&tenant())).await.unwrap(),
+        vec![row]
+    );
+    assert!(rt
+        .list_session_sinkholes(Some(&other))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!rt.has_session_tombstone(&s.session_id).await.unwrap());
+    let db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT reason FROM task_quarantines", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "sinkhole_observe"
+    );
+    assert_eq!(
+        f.h.admin.read(|tx| tx.get_session(&s.session_id)).unwrap(),
+        Some(s.clone())
+    );
+    for g in f.task().grant_ids {
+        assert!(f.h.admin.read(|tx| tx.is_tombstoned(&g)).unwrap());
+        assert!(f.h.parts.revocation.is_revoked(&g).await.unwrap());
+    }
+    assert!(f
+        .h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+    refused(
+        observe(&f.h, &s, OBSERVATION_LIMITS).await,
+        ReasonCode::AuthorityDenied,
+    );
+    refused(f.dispatch(&a).await, ReasonCode::AuthorityDenied);
+    refused(
+        rt.propose_action(&a.task_id, 1, merge_action(42), "merge_change", "new")
+            .await,
+        ReasonCode::AuthorityDenied,
+    );
+    refused(
+        rt.attach_workspace(
+            &tenant(),
+            &task(1),
+            &WorkspaceStorageId::parse(&format!("ws_{:032x}", 1)).unwrap(),
+            false,
+        )
+        .await,
+        ReasonCode::AuthorityDenied,
+    );
+    refused(
+        rt.open_session(
+            &principal(1005),
+            &tenant(),
+            &task(1),
+            rt.boot_session_epoch(),
+        )
+        .await,
+        ReasonCode::AuthorityDenied,
+    );
+    assert_eq!(f.h.target.sent(), 0);
+    for (per, total) in [(1, 4), (2, 1)] {
+        refused(
+            observe(
+                &f.h,
+                &second,
+                task_runtime_runtime::SinkholeQuotaLimits {
+                    max_per_tenant_sinkholes: per,
+                    max_concurrent_sinkholes: total,
+                },
+            )
+            .await,
+            ReasonCode::AuthorityDenied,
+        );
+    }
+    assert_eq!(rt.list_session_sinkholes(None).await.unwrap().len(), 1);
+    rt.quarantine_task_for_defense(&tenant(), &task(1), "ttl_expired", "host")
+        .await
+        .unwrap();
+    observe(
+        &f.h,
+        &second,
+        task_runtime_runtime::SinkholeQuotaLimits {
+            max_per_tenant_sinkholes: 1,
+            max_concurrent_sinkholes: 1,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closed_or_tombstoned_sessions_cannot_engage_and_pending_approval_is_fenced() {
+    let f = plain(1).await;
+    let rt = &f.h.runtime;
+    let old = observation_session(&f.h, 1).await;
+    rt.close_session_cleanly(
+        &principal(1005),
+        &tenant(),
+        &old.session_id,
+        rt.boot_session_epoch(),
+    )
+    .await
+    .unwrap();
+    refused(
+        observe(&f.h, &old, OBSERVATION_LIMITS).await,
+        ReasonCode::AuthorityDenied,
+    );
+    let s = observation_session(&f.h, 1).await;
+    let a = rt
+        .propose_action(&task_id(1), 1, merge_action(42), "merge_change", "new")
+        .await
+        .unwrap();
+    let approval = task_runtime_runtime::actions::approval_id_for(&a.attempt_id);
+    let nonce =
+        f.h.admin
+            .read(|tx| tx.get_approval_request(&approval))
+            .unwrap()
+            .unwrap()
+            .nonce;
+    observe(&f.h, &s, OBSERVATION_LIMITS).await.unwrap();
+    refused(
+        rt.submit_approval(&principal(APPROVER), &approval, &nonce, "submit")
+            .await,
+        ReasonCode::AuthorityDenied,
+    );
+    assert_eq!(
+        f.h.attempt(&a.action_id).state,
+        ActionState::ApprovalPending
+    );
+    rt.commit_session_tombstone(
+        &tenant(),
+        &task(1),
+        &s.session_id,
+        "test",
+        "host",
+        rt.boot_session_epoch(),
+    )
+    .await
+    .unwrap();
+    refused(
+        observe(&f.h, &s, OBSERVATION_LIMITS).await,
+        ReasonCode::AuthorityDenied,
+    );
+}
+
+#[tokio::test]
+async fn every_escalation_closes_once_and_only_closed_evidence_is_write_once() {
+    use neuronedge_os_types::{Sha256Digest, SinkholeCloseReason::*};
+    for (path, expected) in [
+        (0, OperatorEscalated),
+        (1, OperatorEscalated),
+        (2, TtlExpired),
+        (3, ByteCapReached),
+        (4, DaemonRecovery),
+        (5, OperatorEscalated),
+    ] {
+        let f = plain(1).await;
+        let rt = &f.h.runtime;
+        let s = observation_session(&f.h, 1).await;
+        let id = &s.session_id;
+        let t = tenant();
+        let digest = Sha256Digest::from_bytes([1; 32]);
+        refused(
+            rt.record_sinkhole_capture_digest(&t, id, None).await,
+            ReasonCode::AuthorityDenied,
+        );
+        observe(&f.h, &s, OBSERVATION_LIMITS).await.unwrap();
+        refused(
+            rt.record_sinkhole_capture_digest(&t, id, Some(&digest))
+                .await,
+            ReasonCode::AuthorityDenied,
+        );
+        match path {
+            0 => {
+                rt.commit_session_tombstone(
+                    &t,
+                    &task(1),
+                    id,
+                    "incident",
+                    "host",
+                    rt.boot_session_epoch(),
+                )
+                .await
+                .unwrap();
+            }
+            1 => {
+                rt.contain_task_as_admin(&principal(RUNTIME_ADMIN), &t, &task_id(1))
+                    .await
+                    .unwrap();
+            }
+            2 => {
+                rt.commit_session_tombstone_with_close_reason(
+                    &t,
+                    &task(1),
+                    id,
+                    "limit",
+                    "host",
+                    rt.boot_session_epoch(),
+                    TtlExpired,
+                )
+                .await
+                .unwrap();
+            }
+            5 => rt
+                .quarantine_task_for_defense(&t, &task(1), "ttl_expired", "host")
+                .await
+                .unwrap(),
+            3 => assert!(
+                rt.quarantine_task_for_sinkhole_escalation(
+                    &t,
+                    &task(1),
+                    "limit",
+                    "host",
+                    ByteCapReached,
+                )
+                .await
+                .unwrap()
+                .drain_complete
+            ),
+            _ => {}
+        }
+        let restarted = f.h.restart();
+        let before = restarted.get_session_sinkhole(id).await.unwrap().unwrap();
+        assert_eq!(before.close_reason, (path != 4).then_some(expected));
+        let fences = restarted
+            .quarantine_unresolved_prior_boot_sessions(restarted.boot_session_epoch())
+            .await
+            .unwrap();
+        assert_eq!(fences.len(), 1);
+        assert_eq!(fences[0].disposition, ContainmentDisposition::Draining);
+        assert!(restarted.has_session_tombstone(id).await.unwrap());
+        let row = restarted.get_session_sinkhole(id).await.unwrap().unwrap();
+        assert_eq!(row.close_reason, Some(expected));
+        assert!(row.escalated_at_ms.is_some());
+        if path != 4 {
+            assert_eq!(row, before);
+        }
+        refused(
+            restarted
+                .record_sinkhole_capture_digest(
+                    &TenantId::parse(OTHER_ORG).unwrap(),
+                    id,
+                    Some(&digest),
+                )
+                .await,
+            ReasonCode::AuthorityDenied,
+        );
+        for d in [None, Some(&digest), Some(&digest)] {
+            restarted
+                .record_sinkhole_capture_digest(&t, id, d)
+                .await
+                .unwrap();
+        }
+        for d in [None, Some(&Sha256Digest::from_bytes([2; 32]))] {
+            refused(
+                restarted.record_sinkhole_capture_digest(&t, id, d).await,
+                ReasonCode::AuthorityDenied,
+            );
+        }
+        assert_eq!(
+            restarted
+                .get_session_sinkhole(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .capture_manifest_digest,
+            Some(digest)
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_revokes_grants_even_when_only_the_store_engaged() {
+    let f = plain(1).await;
+    let s = observation_session(&f.h, 1).await;
+    let grant = &f.task().grant_ids[0];
+    f.h.admin
+        .immediate(|tx| {
+            tx.engage_session_sinkhole(
+                &tenant(),
+                &task(1),
+                &s.session_id,
+                "test",
+                "host",
+                &s.boot_session_epoch,
+                &Default::default(),
+                OBSERVATION_LIMITS,
+                1,
+            )
+        })
+        .unwrap();
+    assert!(!f.h.admin.read(|tx| tx.is_tombstoned(grant)).unwrap());
+    let rt = f.h.restart();
+    rt.quarantine_unresolved_prior_boot_sessions(rt.boot_session_epoch())
+        .await
+        .unwrap();
+    assert!(f.h.admin.read(|tx| tx.is_tombstoned(grant)).unwrap());
+    assert!(rt.has_session_tombstone(&s.session_id).await.unwrap());
+    assert_eq!(
+        rt.get_session_sinkhole(&s.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .close_reason,
+        Some(neuronedge_os_types::SinkholeCloseReason::DaemonRecovery)
+    );
+}
+
+#[tokio::test]
+async fn failed_push_stays_pending_and_does_not_block_a_sibling_drain() {
+    use task_runtime_store::RevocationWork;
+    let f = plain(1).await;
+    let _other = started(&f.h, &f.lanes, 2).await;
+    let rt = &f.h.runtime;
+    let s = observation_session(&f.h, 1).await;
+    let sidecar = f.h.dir.path().join("runtime-revocations.json");
+    std::fs::create_dir(&sidecar).unwrap();
+    refused(
+        observe(&f.h, &s, OBSERVATION_LIMITS).await,
+        ReasonCode::DependencyUnavailable,
+    );
+    let pending = || f.h.admin.read(|tx| tx.pending_revocations()).unwrap();
+    let push = (f.task().grant_ids[0].clone(), 0, RevocationWork::Push);
+    assert_eq!(pending(), vec![push.clone()]);
+    f.h.admin
+        .immediate(|tx| tx.queue_revocation(&task_id(2), 1, RevocationWork::Run))
+        .unwrap();
+    rt.drain_task_revocations(&task_id(2)).await.unwrap();
+    assert_eq!(pending(), vec![push.clone()]);
+    refused(
+        rt.contain_task_as_admin(&principal(RUNTIME_ADMIN), &tenant(), &task_id(1))
+            .await,
+        ReasonCode::DependencyUnavailable,
+    );
+    assert!(rt.has_session_tombstone(&s.session_id).await.unwrap());
+    assert_eq!(pending(), vec![push]);
+    std::fs::remove_dir(&sidecar).unwrap();
+    rt.drain_task_revocations(&task_id(1)).await.unwrap();
+    assert!(pending().is_empty());
+}
+
+#[tokio::test]
+async fn observation_allows_reconciliation_of_a_previously_sent_dispatch_only_once() {
+    use task_runtime_adapters::fakes::target::Script;
+    let f = plain(1).await;
+    let s = observation_session(&f.h, 1).await;
+    let a = f.approved().await;
+    f.h.target.set_script(Script::LostResponseAfterAccept);
+    f.dispatch(&a).await.unwrap();
+    assert_eq!(
+        f.h.attempt(&a.action_id).state,
+        ActionState::ReconcileNeeded
+    );
+    assert_eq!(f.h.target.effects(), 1);
+    observe(&f.h, &s, OBSERVATION_LIMITS).await.unwrap();
+    let rt = &f.h.runtime;
+    let resolved = rt
+        .query_target(&principal(RECONCILER), &a.action_id)
+        .await
+        .unwrap();
+    assert_eq!(resolved.state, ActionState::Succeeded);
+    assert!(rt
+        .query_target(&principal(RECONCILER), &a.action_id)
+        .await
+        .is_err());
+    refused(f.dispatch(&a).await, ReasonCode::AuthorityDenied);
+    assert_eq!(f.ledger(&a, "operations"), (0, 1));
+    assert_eq!((f.h.target.sent(), f.h.target.effects()), (1, 1));
+}
+
+#[tokio::test]
+async fn defense_commit_survives_failed_delivery() {
+    let f = plain(1).await;
+    let s = observation_session(&f.h, 1).await;
+    std::fs::create_dir(f.h.dir.path().join("runtime-revocations.json")).unwrap();
+    let rt = &f.h.runtime;
+    rt.quarantine_task_for_defense(&tenant(), &task(1), "incident", "host")
+        .await
+        .unwrap();
+    assert!(rt.has_session_tombstone(&s.session_id).await.unwrap());
+    let grant = f.task().grant_ids[0].clone();
+    assert!(f.h.admin.read(|tx| tx.is_tombstoned(&grant)).unwrap());
+    assert!(!f
+        .h
+        .admin
+        .read(|tx| tx.pending_revocations())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn escalation_reports_pending_delivery_and_rejects_missing_storage_evidence() {
+    use neuronedge_os_types::{Sha256Digest, SinkholeCloseReason::StorageUnavailable};
+    let f = plain(1).await;
+    let rt = &f.h.runtime;
+    let s = observation_session(&f.h, 1).await;
+    let sidecar = f.h.dir.path().join("runtime-revocations.json");
+    std::fs::create_dir(&sidecar).unwrap();
+    refused(
+        observe(&f.h, &s, OBSERVATION_LIMITS).await,
+        ReasonCode::DependencyUnavailable,
+    );
+    let result = rt
+        .quarantine_task_for_sinkhole_escalation(
+            &tenant(),
+            &task(1),
+            "incident",
+            "host",
+            StorageUnavailable,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        task_runtime_runtime::SinkholeEscalationOutcome {
+            drain_complete: false
+        }
+    );
+    assert!(rt.has_session_tombstone(&s.session_id).await.unwrap());
+    assert!(!f
+        .h
+        .admin
+        .read(|tx| tx.pending_revocations_for_task(&task_id(1)))
+        .unwrap()
+        .is_empty());
+    rt.record_sinkhole_capture_digest(&tenant(), &s.session_id, None)
+        .await
+        .unwrap();
+    refused(
+        rt.record_sinkhole_capture_digest(
+            &tenant(),
+            &s.session_id,
+            Some(&Sha256Digest::from_bytes([1; 32])),
+        )
+        .await,
+        ReasonCode::AuthorityDenied,
+    );
+    let row = rt
+        .get_session_sinkhole(&s.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.close_reason, Some(StorageUnavailable));
+    assert_eq!(row.capture_manifest_digest, None);
+    std::fs::remove_dir(sidecar).unwrap();
+    rt.drain_task_revocations(&task_id(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn bounds_are_rejected_before_fencing_and_text_cannot_choose_a_close_reason() {
+    use neuronedge_os_types::{SinkholeBoundsV1, SinkholeCloseReason};
+    let f = plain(1).await;
+    let rt = &f.h.runtime;
+    let s = observation_session(&f.h, 1).await;
+    let t = tenant();
+    let id = task(1);
+    for bounds in [
+        SinkholeBoundsV1 {
+            max_ttl_ms: 4_999,
+            ..Default::default()
+        },
+        SinkholeBoundsV1 {
+            max_ttl_ms: 300_001,
+            ..Default::default()
+        },
+        SinkholeBoundsV1 {
+            max_requests: 0,
+            ..Default::default()
+        },
+        SinkholeBoundsV1 {
+            max_requests: 65,
+            ..Default::default()
+        },
+        SinkholeBoundsV1 {
+            max_capture_bytes: 16_383,
+            ..Default::default()
+        },
+        SinkholeBoundsV1 {
+            max_capture_bytes: 1_048_577,
+            ..Default::default()
+        },
+    ] {
+        refused(
+            rt.engage_session_sinkhole(
+                &t,
+                &id,
+                &s.session_id,
+                "incident",
+                "host",
+                rt.boot_session_epoch(),
+                &bounds,
+                OBSERVATION_LIMITS,
+            )
+            .await,
+            ReasonCode::AuthorityDenied,
+        );
+    }
+    for (per, total) in [(0, 4), (3, 4), (2, 0), (2, 5)] {
+        refused(
+            observe(
+                &f.h,
+                &s,
+                task_runtime_runtime::SinkholeQuotaLimits {
+                    max_per_tenant_sinkholes: per,
+                    max_concurrent_sinkholes: total,
+                },
+            )
+            .await,
+            ReasonCode::AuthorityDenied,
+        );
+    }
+    assert!(rt.list_session_sinkholes(None).await.unwrap().is_empty());
+    observe(&f.h, &s, OBSERVATION_LIMITS).await.unwrap();
+    let fence = rt
+        .commit_session_tombstone(
+            &t,
+            &id,
+            &s.session_id,
+            "ttl_expired",
+            "host",
+            rt.boot_session_epoch(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fence.reason, "ttl_expired");
+    assert_eq!(
+        rt.get_session_sinkhole(&s.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .close_reason,
+        Some(SinkholeCloseReason::OperatorEscalated)
+    );
+}
+
+#[tokio::test]
+async fn recovery_skips_damaged_history_and_commits_healthy_tasks_independently() {
+    for historical in [true, false] {
+        let f = plain(1).await;
+        let _other = started(&f.h, &f.lanes, 2).await;
+        let first = observation_session(&f.h, 1).await;
+        let second = observation_session(&f.h, 2).await;
+        let rt = &f.h.runtime;
+        if historical {
+            rt.commit_session_tombstone(
+                &tenant(),
+                &task(1),
+                &first.session_id,
+                "stop",
+                "host",
+                rt.boot_session_epoch(),
+            )
+            .await
+            .unwrap();
+            rt.mark_session_tombstone_contained(&tenant(), &first.session_id)
+                .await
+                .unwrap();
+        }
+        let restarted = f.h.restart();
+        let db = rusqlite::Connection::open(f.h.dir.path().join("store.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE grants SET record=x'00' WHERE task_id=?",
+                [task_id(1).as_str()]
+            )
+            .unwrap(),
+            1
+        );
+        let result = restarted
+            .quarantine_unresolved_prior_boot_sessions(restarted.boot_session_epoch())
+            .await;
+        assert_eq!(result.is_ok(), historical);
+        assert!(restarted
+            .has_session_tombstone(&second.session_id)
+            .await
+            .unwrap());
+        let healthy = f.h.task(&task_id(2)).unwrap();
+        assert!(f
+            .h
+            .admin
+            .read(|tx| tx.is_tombstoned(&healthy.grant_ids[0]))
+            .unwrap());
+        assert_eq!(
+            restarted
+                .has_session_tombstone(&first.session_id)
+                .await
+                .unwrap(),
+            historical
+        );
+    }
+}

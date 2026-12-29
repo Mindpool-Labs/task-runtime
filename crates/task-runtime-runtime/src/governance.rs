@@ -360,6 +360,7 @@ impl Runtime {
             let mut s = read(tx, id, epoch)?.ok_or(GrantMissing)?;
             let task = tx.get_task(id)?.ok_or(GrantMissing)?;
             if live {
+                tx.require_task_execution(id)?;
                 if s.closed
                     || task.run_epoch != epoch
                     || task.state != TaskState::Running
@@ -552,6 +553,7 @@ impl Runtime {
         bound: Option<&task_runtime_core::records::grant::AuthorityGrant>,
     ) -> Result<Id> {
         let _guard = self.handoff(id).lock_owned().await;
+        self.read(|tx| tx.require_task_execution(id))?;
         let task = self.load_task(id)?;
         let lineage = if let Some(g) = bound {
             self.admit_grant(g).await?;

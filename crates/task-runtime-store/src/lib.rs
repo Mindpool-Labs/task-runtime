@@ -30,7 +30,10 @@ mod quarantine;
 mod records;
 mod rules;
 pub mod sessions;
-pub use sessions::{SessionRecord, SessionTombstoneRecord, TaskQuarantineRecord};
+pub use sessions::{
+    SessionRecord, SessionSinkholeRecord, SessionTombstoneRecord, SinkholeQuotaLimits,
+    TaskQuarantineRecord,
+};
 mod writer;
 
 pub use approval_requests::ApprovalRequest;

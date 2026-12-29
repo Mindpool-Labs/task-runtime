@@ -308,6 +308,7 @@ impl Runtime {
         if !self.motion_gate_active() {
             return Err(from_reason(ReasonCode::PolicyChanged));
         }
+        self.read(|tx| tx.require_task_execution(task_id))?;
         let task = self.load_task(task_id)?;
         let a = self
             .read(|tx| tx.get_action_versioned(action_id))?
@@ -334,7 +335,10 @@ impl Runtime {
         validate_motion_action(&action, &input, &cfg, window.is_some()).map_err(from_reason)?;
         let actuator = cfg.actuator_id();
         let now = self.time()?.instant;
+        #[cfg(test)]
+        crate::containment_races::before_write().await;
         self.immediate(|tx| {
+            tx.require_task_execution(task_id)?;
             self.inner.motion.audit.check(tx, 1)?;
             // Multiple restored proposals can name the same actuator. Each
             // needs its own proof, even if no lock existed at backup time.

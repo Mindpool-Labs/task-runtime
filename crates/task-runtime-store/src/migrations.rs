@@ -33,6 +33,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         15,
         include_str!("../migrations/0015_friction_and_inspection.sql"),
     ),
+    (16, include_str!("../migrations/0016_session_sinkholes.sql")),
 ];
 
 /// Applies every migration newer than the database's `user_version`.

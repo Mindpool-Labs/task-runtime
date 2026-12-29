@@ -166,6 +166,7 @@ impl Runtime {
                 "the request identifier is not valid",
             ));
         }
+        self.read(|tx| tx.require_task_execution(task_id))?;
         let task = self.load_task(task_id)?;
         let proposal = request_digest(
             "propose_action",
@@ -324,7 +325,10 @@ impl Runtime {
         let sealed = mcp
             .map(|p| p.seal(&self.inner.gateway, &attempt_id))
             .transpose()?;
+        #[cfg(test)]
+        crate::containment_races::before_write().await;
         self.immediate(|tx| {
+            tx.require_task_execution(task_id)?;
             if let Some((e, c)) = &sealed {
                 tx.insert_mcp(e, c)?;
             }

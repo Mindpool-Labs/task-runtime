@@ -446,6 +446,7 @@ fn plan_approval(
 fn intent(tx: &mut Tx<'_>, req: &IntentRequest) -> Result<IntentOutcome, StoreError> {
     let (attempt, version) =
         load_attempt(tx, &req.action_id, &req.attempt_id)?.ok_or_else(ambiguous)?;
+    tx.require_task_execution(&attempt.task_id)?;
     let task = tx.get_task(&attempt.task_id)?.ok_or_else(ambiguous)?;
     let plan = plan_approval(tx, &attempt, req.approval.as_ref())?;
     if version != req.expected_attempt_version || task.state_version != req.expected_task_version {
@@ -710,6 +711,7 @@ fn marker(tx: &mut Tx<'_>, req: &MarkerRequest) -> Result<MarkerOutcome, StoreEr
     if attempt.state != ActionState::IntentRecorded || version != req.expected_attempt_version {
         return Err(ReasonCode::StaleStateVersion.into());
     }
+    tx.require_task_execution(&attempt.task_id)?;
     let task = tx.get_task(&attempt.task_id)?.ok_or_else(ambiguous)?;
     check_trusted_time(tx, &task, &req.snapshot)?;
     let (actor, at) = (req.actor.as_str(), req.now);

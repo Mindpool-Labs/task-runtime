@@ -244,6 +244,7 @@ impl Runtime {
             })?;
         self.authorize(principal, Role::Approver, &request.org_id)
             .await?;
+        self.read(|tx| tx.require_task_execution(&request.task_id))?;
         let scope = IdempotencyScope {
             org_id: request.org_id.clone(),
             method: "submit_approval".to_owned(),
@@ -327,7 +328,10 @@ impl Runtime {
             )
         })?;
         let actor = principal_actor(principal);
+        #[cfg(test)]
+        crate::containment_races::before_write().await;
         self.immediate(|tx| {
+            tx.require_task_execution(&attempt.task_id)?;
             let inspected =
                 crate::defense::Inspection::check(self, tx, &attempt, Some(approval_id))?;
             let report = tx

@@ -739,7 +739,10 @@ impl Runtime {
 
         if !matches!(
             kind,
-            DefenseEventKind::CanaryTripped | DefenseEventKind::SessionContained
+            DefenseEventKind::CanaryTripped
+                | DefenseEventKind::SessionContained
+                | DefenseEventKind::SinkholeEngaged
+                | DefenseEventKind::SinkholeClosed
         ) {
             return Ok((event, None));
         }

@@ -1636,3 +1636,31 @@ async fn administrator_containment_stops_an_active_envelope() {
         .read(|tx| tx.is_tombstoned(&a.grant_ref.id))
         .unwrap());
 }
+
+#[tokio::test]
+async fn observed_tasks_cannot_open_a_ready_motion_envelope() {
+    let (h, _) = harness();
+    start(&h, 1, true).await;
+    let a = propose(&h, 1).await;
+    let s = observation_session(&h, 1).await;
+    observe(&h, &s, OBSERVATION_LIMITS).await.unwrap();
+    assert_eq!(
+        h.runtime
+            .open_motion_envelope(
+                &a.task_id,
+                &a.action_id,
+                Arc::new(Receiver::default()),
+                key()
+            )
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::AuthorityDenied
+    );
+    assert!(h
+        .admin
+        .read(|tx| tx.list_actuator_locks())
+        .unwrap()
+        .is_empty());
+    assert_eq!(h.attempt(&a.action_id).state, ActionState::Ready);
+}

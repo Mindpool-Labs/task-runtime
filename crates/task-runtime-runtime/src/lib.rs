@@ -15,7 +15,10 @@ mod bridge;
 mod broker;
 pub mod config;
 pub mod containment;
-pub use containment::{SessionRecord, SessionTombstoneRecord, TaskQuarantineRecord};
+pub use containment::{
+    SessionRecord, SessionSinkholeRecord, SessionTombstoneRecord, SinkholeEscalationOutcome,
+    SinkholeQuotaLimits, TaskQuarantineRecord,
+};
 pub mod coordinator;
 pub use coordinator::DefenseTelemetryDelivery;
 pub mod defense;
@@ -54,3 +57,11 @@ pub use hardware::{
 };
 mod wire;
 pub use ledger::{LedgerExportSnapshot, SignedExportHead};
+
+#[cfg(test)]
+extern crate self as task_runtime_runtime;
+#[cfg(test)]
+mod containment_races;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
