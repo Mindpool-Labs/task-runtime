@@ -174,6 +174,9 @@ impl HttpTransport for FakeCoordinator {
                     json!({"ok": true, "data": {"items": items, "last_seq": last_seq, "poll_after_seconds": 5}, "meta": {}}),
                 )
             }
+            ("POST", "/v1/coordination/export-head-challenge") => {
+                envelope(404, json!({"ok":false,"error":{"code":"NOT_FOUND"}}))
+            }
             ("POST", "/v1/coordination/defense-telemetry") => {
                 if *self.offline.lock().unwrap() {
                     return Err(TransportError::Timeout);
@@ -211,7 +214,7 @@ impl HttpTransport for FakeCoordinator {
                 match answer {
                     Ok(mut data) => {
                         if header(&request, "X-NeuronEdge-Client-Capabilities")
-                            != "defense_telemetry_v1"
+                            != "defense_telemetry_v1, export_head_anchor_v1, sinkhole_telemetry_v1"
                         {
                             data.as_object_mut().unwrap().remove("capabilities");
                         }
@@ -1968,6 +1971,104 @@ org_ids = ["{TENANT}"]
             .unwrap()
             .starts_with("sha-256:"));
         assert!(rows[0]["event_id"].as_str().unwrap().starts_with("dfe_"));
+        let mut sinkholes = Vec::new();
+        for kind in [
+            DefenseEventKind::SinkholeEngaged,
+            DefenseEventKind::SinkholeClosed,
+        ] {
+            let mut f = findings[0].clone();
+            let (event, _) = rt
+                .record_and_confirm_defense_event(
+                    neuronedge_os_receipts::ReceiptSubject::Session {
+                        session_id: f.local_session_id.clone(),
+                        task_id: TaskId::parse(unit.as_str()).unwrap(),
+                    },
+                    kind,
+                    neuronedge_os_types::DefenseSeverity::High,
+                    None,
+                    Sha256Digest::from_bytes([5; 32]),
+                    Sha256Digest::from_bytes([6; 32]),
+                )
+                .await
+                .unwrap();
+            f.event_id = DefenseEventId::parse(&format!("dfe_{:032x}", event.seq)).unwrap();
+            f.occurred_at_ms = event.timestamp_ms;
+            f.kind = kind;
+            f.atlas_ttp_id = kind.default_atlas_ttp();
+            f.receipt_seq = event.seq;
+            f.receipt_hash = event.entry_hash;
+            let count = requests();
+            assert_eq!(
+                rt.emit_defense_telemetry(vec![findings[0].clone(), f.clone()])
+                    .await
+                    .unwrap(),
+                UnsupportedByCoordinator
+            );
+            assert_eq!(requests(), count);
+            sinkholes.push(f);
+        }
+        fake.answer_authority(Ok(json!({"decision":"allow","retryable":false,"reason_code":"OK","capabilities":["defense_telemetry_v1","sinkhole_telemetry_v1"]})));
+        assert_eq!(
+            svc.preflight_authority(&peer, &unit, &query).await.unwrap(),
+            Preflight::Allowed
+        );
+        for field in 0..4 {
+            let mut forged = sinkholes[0].clone();
+            match field {
+                0 => forged.severity_id = 1,
+                1 => forged.occurred_at_ms = TimestampMs::new(1).unwrap(),
+                2 => forged.friction_score = 1,
+                _ => {
+                    forged
+                        .taint_classes
+                        .insert(neuronedge_os_types::TaintClass::UntrustedWeb);
+                }
+            }
+            assert_eq!(
+                rt.emit_defense_telemetry(vec![forged])
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::AuthorityDenied
+            );
+        }
+        let mut forged = sinkholes[0].clone();
+        forged.kind = DefenseEventKind::SinkholeClosed;
+        let count = requests();
+        assert_eq!(
+            rt.emit_defense_telemetry(vec![forged])
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert_eq!(requests(), count);
+        // Delayed delivery must tolerate later increases in both task counters.
+        let task = TaskId::parse(unit.as_str()).unwrap();
+        let later = sinkholes[1].occurred_at_ms.get() as i64 + 1;
+        fx.h.admin
+            .immediate(|tx| {
+                tx.record_task_friction(&tenant, &task, 3, later)?;
+                tx.record_task_taint(
+                    &tenant,
+                    &task,
+                    neuronedge_os_types::TaintClass::UntrustedWeb,
+                    "later",
+                    later,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            rt.emit_defense_telemetry(sinkholes).await.unwrap(),
+            Delivered {
+                accepted: 2,
+                deduplicated: 0
+            }
+        );
+        let sent = fake.telemetry.lock().unwrap()[1].clone();
+        assert_eq!(sent["findings"][0]["kind"], "sinkhole_engaged");
+        assert_eq!(sent["findings"][1]["kind"], "sinkhole_closed");
         *fake.offline.lock().unwrap() = true;
         assert!(rt.emit_defense_telemetry(findings).await.is_err());
         fx.h.runtime = standard;
@@ -2158,5 +2259,54 @@ async fn taint_after_submission_or_signed_decision_blocks_dispatch() {
         }
         support::expect_refusal(fx.dispatch(&a).await, ReasonCode::StaleInspection);
         assert_eq!(fx.h.target.sent(), 0);
+    }
+}
+
+#[tokio::test]
+async fn missing_capability_blocks_challenges_but_idle_nodes_probe() {
+    use task_runtime_runtime::ExportHeadAnchorOutcome::UnsupportedByCoordinator;
+    let mut fx = coordinated(90, "coordinator-1").await;
+    hardware::enable_strict(&mut fx.h, false);
+    let rt = &fx.h.runtime;
+    let tenant = neuronedge_os_types::TenantId::parse(TENANT).unwrap();
+    rt.enable_export_head_anchor_opt_in(Some(tenant.clone()))
+        .unwrap();
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let unit = task_id(90);
+    let query = AuthorityQuery {
+        unit_id: unit.to_string(),
+        approval_id: None,
+        grant_request_id: None,
+        core_digest: None,
+    };
+    for (caps, idle) in [
+        (vec![], false),
+        (vec!["export_head_anchor_v1"], false),
+        (vec!["export_head_anchor_v1"], true),
+    ] {
+        fake.answer_authority(Ok(
+            json!({"decision":"allow","retryable":false,"reason_code":"OK","capabilities":caps}),
+        ));
+        assert_eq!(
+            rt.coordinator()
+                .unwrap()
+                .preflight_authority(&principal(COORDINATOR_ADAPTER), &unit, &query)
+                .await
+                .unwrap(),
+            Preflight::Allowed
+        );
+        if idle {
+            fx.h.clock.set(at(support::NOW).plus_seconds(60), 60000, 1);
+        }
+        let before = fake.requests.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            rt.anchor_receipt_head(&tenant).await.unwrap(),
+            UnsupportedByCoordinator
+        );
+        assert_eq!(
+            fake.requests.load(std::sync::atomic::Ordering::SeqCst),
+            before + usize::from(!caps.is_empty())
+        );
     }
 }

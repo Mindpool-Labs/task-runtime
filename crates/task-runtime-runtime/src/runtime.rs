@@ -104,6 +104,12 @@ pub(crate) struct Inner {
     pub(crate) _lock: StateDirLock,
     /// Immutable host consent and the last verified capability deadline.
     pub(crate) defense_telemetry_opt_in: std::sync::OnceLock<Option<neuronedge_os_types::TenantId>>,
+    pub(crate) export_head_anchor_opt_in:
+        std::sync::OnceLock<Option<neuronedge_os_types::TenantId>>,
+    pub(crate) sinkhole_telemetry_until: std::sync::atomic::AtomicU64,
+    pub(crate) export_head_anchor_until: std::sync::atomic::AtomicU64,
+    pub(crate) export_head_anchor_denied_until: std::sync::atomic::AtomicU64,
+    pub(crate) anchor_lock: tokio::sync::Mutex<()>,
     pub(crate) defense_telemetry_until: std::sync::atomic::AtomicU64,
     pub(crate) coordinator:
         std::sync::OnceLock<Arc<dyn task_runtime_adapters::traits::CoordinatorClient>>,
@@ -294,6 +300,11 @@ impl Runtime {
                 handoffs: Mutex::default(),
                 lineage_ready: tokio::sync::OnceCell::new(),
                 defense_telemetry_opt_in: std::sync::OnceLock::new(),
+                export_head_anchor_opt_in: Default::default(),
+                sinkhole_telemetry_until: Default::default(),
+                export_head_anchor_until: Default::default(),
+                export_head_anchor_denied_until: Default::default(),
+                anchor_lock: Default::default(),
                 defense_telemetry_until: std::sync::atomic::AtomicU64::new(0),
                 coordinator: std::sync::OnceLock::new(),
             }),

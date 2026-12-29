@@ -5,6 +5,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub mod clock;
+pub mod coordinator;
 pub mod inference;
 pub mod observations;
 pub mod target;

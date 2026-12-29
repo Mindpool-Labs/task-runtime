@@ -1217,6 +1217,33 @@ impl Tx<'_> {
         self.neuron_epoch()
     }
 
+    /// Read an optional database metadata value.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .connection
+            .query_row("SELECT value FROM meta WHERE key=?", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Insert or replace one database metadata value.
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.writable()?.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a metadata value in this transaction.
+    pub fn delete_meta(&mut self, key: &str) -> Result<(), StoreError> {
+        self.writable()?
+            .execute("DELETE FROM meta WHERE key=?1", [key])?;
+        Ok(())
+    }
+
     /// The immutable epoch at creation. Missing stamps cannot authorize work.
     pub fn task_created_database_epoch(&self, task_id: &Id) -> Result<Option<String>, StoreError> {
         Ok(self

@@ -56,6 +56,7 @@ pub use hardware::{
     NeuronEdgeOsStrictConfig,
 };
 mod wire;
+pub use ledger::anchoring::{derive_prefix_anchor_nonce_hex, ExportHeadAnchorOutcome};
 pub use ledger::{LedgerExportSnapshot, SignedExportHead};
 
 #[cfg(test)]

@@ -10,7 +10,8 @@ use std::fmt;
 use std::path::PathBuf;
 use task_runtime_core::coordinator::{
     ApprovalRequestBody, AuthorityDecision, AuthorityQuery, DefenseTelemetryBatch,
-    DefenseTelemetryReply, FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply,
+    DefenseTelemetryReply, ExportHeadAnchorError, ExportHeadChallengeReply, FeedPage,
+    GrantRequestBody, ProjectionBatch, ProjectionReply, SubmitExportHeadAnchorReply,
 };
 use task_runtime_core::digest::Digest;
 use task_runtime_core::ids::Id;
@@ -614,6 +615,19 @@ pub trait CoordinatorClient: Send + Sync {
         &self,
         batch: &ProjectionBatch,
     ) -> Result<ProjectionReply, ReasonCode>;
+    /// Request a nonce and the last anchored position.
+    async fn request_export_head_challenge(
+        &self,
+    ) -> Result<ExportHeadChallengeReply, ExportHeadAnchorError> {
+        Err(ExportHeadAnchorError::Unsupported)
+    }
+    /// Submit signed heads bound to a single challenge.
+    async fn submit_export_head_anchor(
+        &self,
+        _body_json: Vec<u8>,
+    ) -> Result<SubmitExportHeadAnchorReply, ExportHeadAnchorError> {
+        Err(ExportHeadAnchorError::Unsupported)
+    }
     /// Send an opt-in batch only after capability negotiation.
     async fn submit_defense_telemetry(
         &self,

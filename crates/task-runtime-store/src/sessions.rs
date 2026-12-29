@@ -101,6 +101,23 @@ fn tombstone(r: &Row<'_>) -> rusqlite::Result<SessionTombstoneRecord> {
     })
 }
 impl Tx<'_> {
+    /// Check for any other owner, including closed sessions and retained fences.
+    pub fn has_other_tenant_records(&self, tenant_id: &str) -> Result<bool, StoreError> {
+        static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let predicates = OWNER_COLUMNS
+                .iter()
+                .map(|(table, column)| {
+                    format!("EXISTS(SELECT 1 FROM {table} WHERE {column} IS NOT ?1)")
+                })
+                .collect::<Vec<_>>();
+            format!("SELECT {}", predicates.join(" OR "))
+        });
+        Ok(self
+            .connection
+            .prepare_cached(&QUERY)?
+            .query_row([tenant_id], |row| row.get(0))?)
+    }
+
     /// Reject new work for a restored or fenced task.
     pub fn require_task_execution(&self, id: &Id) -> Result<(), StoreError> {
         if self.task_created_database_epoch(id)?.as_deref() != Some(self.database_epoch()?.as_str())
@@ -649,4 +666,69 @@ impl Tx<'_> {
             |r| r.get(0),
         )?)
     }
+}
+
+// Check each owner directly, even when a foreign key also enforces ownership.
+const OWNER_COLUMNS: &[(&str, &str)] = &[
+    ("tasks", "org_id"),
+    ("grants", "org_id"),
+    ("approval_requests", "org_id"),
+    ("approvals", "org_id"),
+    ("actions", "org_id"),
+    ("admission_evidence", "org_id"),
+    ("leases", "org_id"),
+    ("claims", "org_id"),
+    ("ledgers", "org_id"),
+    ("inference_requests", "org_id"),
+    ("reservations", "org_id"),
+    ("quarantines", "org_id"),
+    ("idempotency", "org_id"),
+    ("lineage_counters", "org_id"),
+    ("revoked_grant_ancestors", "org_id"),
+    ("child_issuance", "org_id"),
+    ("org_policy_revisions", "org_id"),
+    ("org_units", "org_id"),
+    ("org_role_bindings", "org_id"),
+    ("org_budget_ledgers", "org_id"),
+    ("org_threshold_rules", "org_id"),
+    ("org_action_approvals", "org_id"),
+    ("org_restore_fence", "org_id"),
+    ("sessions", "tenant_id"),
+    ("session_tombstones", "tenant_id"),
+    ("task_quarantines", "tenant_id"),
+    ("task_taint_marks", "tenant_id"),
+    ("workspace_provenance", "tenant_id"),
+    ("workspace_taint_marks", "tenant_id"),
+    ("workspace_attachments", "tenant_id"),
+    ("defense_policy_state", "tenant_id"),
+    ("pending_defense_policy_changes", "tenant_id"),
+    ("defense_relaxation_challenges", "tenant_id"),
+    ("task_friction_counters", "tenant_id"),
+    ("session_sinkholes", "tenant_id"),
+];
+
+#[test]
+fn ownership_checks_cover_migrated_schema() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::migrations::apply(&db).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT m.name, c.name FROM sqlite_master m
+        JOIN pragma_table_info(m.name) c WHERE m.type='table'
+        AND c.name IN ('org_id','tenant_id') ORDER BY m.name, c.name",
+        )
+        .unwrap();
+    let actual = query
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut expected = OWNER_COLUMNS
+        .iter()
+        .map(|(t, c)| (t.to_string(), c.to_string()))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(actual, expected);
 }

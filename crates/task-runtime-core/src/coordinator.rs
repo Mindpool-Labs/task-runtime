@@ -92,6 +92,137 @@ pub struct AuthorityDecision {
 /// Capability required before sending any defense finding.
 pub const DEFENSE_TELEMETRY_CAPABILITY: &str = "defense_telemetry_v1";
 
+/// Coordinator support for challenge-bound ledger heads.
+pub const EXPORT_HEAD_ANCHOR_CAPABILITY: &str = "export_head_anchor_v1";
+/// Additional permission to send sinkhole findings.
+pub const SINKHOLE_TELEMETRY_CAPABILITY: &str = "sinkhole_telemetry_v1";
+
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+/// A single-use challenge for a signed export head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportHeadChallengeReply {
+    /// Protocol version, currently one.
+    pub schema_version: u8,
+    /// Coordinator challenge identifier.
+    pub challenge_id: String,
+    /// Lowercase hexadecimal auditor nonce.
+    pub auditor_nonce_hex: String,
+    /// Previously anchored position, if any.
+    pub required_prefix_seq: Option<u64>,
+    /// Expiration time in Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+impl ExportHeadChallengeReply {
+    /// Check the challenge before using its fields to sign a head.
+    pub fn validate(&self) -> Result<(), ReasonCode> {
+        let hex = |s: &str, n| {
+            s.len() == n
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if self.schema_version != 1
+            || !self
+                .challenge_id
+                .strip_prefix("ehc_")
+                .is_some_and(|s| hex(s, 32))
+            || !hex(&self.auditor_nonce_hex, 64)
+            || self
+                .required_prefix_seq
+                .is_some_and(|n| !(1..=MAX_SAFE_INT).contains(&n))
+            || self.expires_at_ms > MAX_SAFE_INT
+        {
+            return Err(ReasonCode::CoordinatorUnavailable);
+        }
+        Ok(())
+    }
+}
+
+/// Integrity established by the coordinator for this anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExportHeadAnchorIntegrityStatus {
+    /// First observed head.
+    VerifiedBaseline,
+    /// Continuity verified.
+    Verified,
+    /// Epoch link verified with an unproven gap.
+    EpochLinkedUnprovenGap,
+}
+
+/// Coordinator acknowledgement of a signed head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitExportHeadAnchorReply {
+    /// Protocol version, currently one.
+    pub schema_version: u8,
+    /// Result of the continuity check.
+    pub integrity_status: ExportHeadAnchorIntegrityStatus,
+}
+impl SubmitExportHeadAnchorReply {
+    /// Reject unknown protocol versions.
+    pub fn validate(&self) -> Result<(), ReasonCode> {
+        if self.schema_version != 1 {
+            return Err(ReasonCode::CoordinatorUnavailable);
+        }
+        Ok(())
+    }
+}
+
+/// Failures of an anchor exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportHeadAnchorError {
+    /// A fresh challenge is required.
+    StaleChallengeConflict,
+    /// The submitted ledger contradicts a previous anchor.
+    ContinuityViolation,
+    /// Invalid or expired signature.
+    SignatureInvalid,
+    /// Access denied or tenant closed.
+    Forbidden,
+    /// Endpoint unavailable on this coordinator.
+    Unsupported,
+    /// Coordinator rate limit reached.
+    RateLimited,
+    /// Other transport or protocol failure.
+    Transport(ReasonCode),
+}
+
+/// Decode an anchor response. Both status and code must agree for a rejection.
+pub fn read_anchor_reply<T: DeserializeOwned>(
+    status: u16,
+    body: &[u8],
+) -> Result<T, ExportHeadAnchorError> {
+    use ExportHeadAnchorError::*;
+    #[derive(Deserialize)]
+    struct Rejection {
+        code: String,
+    }
+    #[derive(Deserialize)]
+    struct Reply<T> {
+        ok: bool,
+        data: Option<T>,
+        error: Option<Rejection>,
+    }
+    let unavailable = Transport(ReasonCode::CoordinatorUnavailable);
+    let reply: Reply<T> =
+        strict_json::from_slice(body, StrictMode::FloatsAllowed).map_err(|_| unavailable)?;
+    match (reply.ok, reply.data, reply.error) {
+        (true, Some(data), None) if status == 200 => Ok(data),
+        (false, None, Some(error)) => Err(match (status, error.code.as_str()) {
+            (409, "CONFLICT") => StaleChallengeConflict,
+            (409, "LEDGER_CONTINUITY_VIOLATION") => ContinuityViolation,
+            (401, "SIGNATURE_INVALID" | "SIGNATURE_EXPIRED") => SignatureInvalid,
+            (403, "FORBIDDEN" | "TENANT_CLOSED") => Forbidden,
+            (404, "NOT_FOUND") => Unsupported,
+            (429, "RATE_LIMITED") => RateLimited,
+            _ => unavailable,
+        }),
+        _ => Err(unavailable),
+    }
+}
+
 /// Bounded, opt-in defense findings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,18 +230,98 @@ pub struct DefenseTelemetryBatch {
     /// Wire format version, currently one.
     pub schema_version: u8,
     /// One to sixteen validated findings.
+    #[serde(serialize_with = "serialize_findings")]
     pub findings: Vec<neuronedge_os_types::DefenseFindingV1>,
 }
 impl DefenseTelemetryBatch {
+    /// Whether the batch requires additional sinkhole consent.
+    pub fn has_sinkhole_findings(&self) -> bool {
+        self.findings.iter().any(is_sinkhole)
+    }
     /// Reject malformed or oversized submissions before transport.
     pub fn validate(&self) -> Result<(), ReasonCode> {
         if self.schema_version != 1 || !(1..=16).contains(&self.findings.len()) {
             return Err(ReasonCode::InputAmbiguous);
         }
-        self.findings
-            .iter()
-            .try_for_each(|finding| finding.validate().map_err(|_| ReasonCode::InputAmbiguous))
+        self.findings.iter().try_for_each(|finding| {
+            if is_sinkhole(finding) {
+                sinkhole_wire(finding).map(drop)
+            } else {
+                finding.validate().map_err(|_| ReasonCode::InputAmbiguous)
+            }
+        })
     }
+}
+
+fn is_sinkhole(f: &neuronedge_os_types::DefenseFindingV1) -> bool {
+    use neuronedge_os_types::DefenseEventKind::*;
+    matches!(f.kind, SinkholeEngaged | SinkholeClosed)
+}
+
+// The pinned finding serializer accepts only the original event kinds.
+// Keep its field bounds and omission rules for the negotiated extension.
+fn sinkhole_wire(f: &neuronedge_os_types::DefenseFindingV1) -> Result<Value, ReasonCode> {
+    use neuronedge_os_types::{ATLAS_CATALOG_VERSION, OCSF_DETECTION_FINDING_CLASS_UID};
+    if f.schema_version != 1
+        || !(1..=MAX_SAFE_INT).contains(&f.receipt_seq)
+        || !(1..=MAX_SAFE_INT).contains(&f.occurred_at_ms.get())
+        || f.friction_score > MAX_SAFE_INT
+        || f.ocsf_class_uid != OCSF_DETECTION_FINDING_CLASS_UID
+        || !(1..=6).contains(&f.severity_id)
+        || f.atlas_version != ATLAS_CATALOG_VERSION
+        || f.coordinator_unit_id.as_ref().is_some_and(|id| {
+            !(1..=128).contains(&id.len())
+                || id.contains("..")
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        })
+    {
+        return Err(ReasonCode::InputAmbiguous);
+    }
+    let mut v = serde_json::json!({
+        "schema_version":f.schema_version,"event_id":f.event_id,"receipt_seq":f.receipt_seq,
+        "receipt_hash":f.receipt_hash.to_oags_string(),"occurred_at_ms":f.occurred_at_ms,
+        "local_session_id":f.local_session_id,"ocsf_class_uid":f.ocsf_class_uid,
+        "severity_id":f.severity_id,"kind":f.kind.wire(),"atlas_version":f.atlas_version,
+        "friction_score":f.friction_score,"taint_classes":f.taint_classes
+    });
+    if let Some(id) = &f.coordinator_unit_id {
+        v["coordinator_unit_id"] = Value::String(id.clone());
+    }
+    if let Some(id) = f.atlas_ttp_id {
+        v["atlas_ttp_id"] = id.wire().into();
+    }
+    if let Some(state) = f.containment_disposition {
+        v["containment_disposition"] = state.wire().into();
+    }
+    bounded_sinkhole(v)
+}
+
+fn bounded_sinkhole(v: Value) -> Result<Value, ReasonCode> {
+    neuronedge_os_types::DefenseFindingV1::check_raw_len(
+        &serde_json::to_vec(&v).map_err(|_| ReasonCode::InputAmbiguous)?,
+    )
+    .map_err(|_| ReasonCode::InputAmbiguous)?;
+    Ok(v)
+}
+
+fn serialize_findings<S: serde::Serializer>(
+    findings: &[neuronedge_os_types::DefenseFindingV1],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::{Error, SerializeSeq};
+    let mut seq = serializer.serialize_seq(Some(findings.len()))?;
+    for f in findings {
+        if is_sinkhole(f) {
+            seq.serialize_element(
+                &sinkhole_wire(f).map_err(|_| S::Error::custom("invalid sinkhole finding"))?,
+            )?;
+        } else {
+            seq.serialize_element(f)?;
+        }
+    }
+    seq.end()
 }
 
 /// Coordinator acknowledgement of an optional submission.
@@ -418,6 +629,84 @@ pub fn statement_challenge<T: Serialize>(statement: &T) -> Result<String, Reason
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sinkhole_wire_enforces_field_and_encoded_size_limits() {
+        use neuronedge_os_types::*;
+        let finding = DefenseFindingV1 {
+            schema_version: 1,
+            event_id: DefenseEventId::parse(&format!("dfe_{:032x}", 1)).unwrap(),
+            receipt_seq: 1,
+            receipt_hash: Sha256Digest::from_bytes([1; 32]),
+            occurred_at_ms: TimestampMs::new(1).unwrap(),
+            local_session_id: SessionId::parse(&format!("sess_{:032x}", 1)).unwrap(),
+            coordinator_unit_id: Some("x".repeat(128)),
+            ocsf_class_uid: OCSF_DETECTION_FINDING_CLASS_UID,
+            severity_id: 4,
+            kind: DefenseEventKind::SinkholeEngaged,
+            atlas_version: ATLAS_CATALOG_VERSION.into(),
+            atlas_ttp_id: None,
+            friction_score: 0,
+            taint_classes: Default::default(),
+            containment_disposition: None,
+        };
+        let mut wire = sinkhole_wire(&finding).unwrap();
+        let remaining = 4096 - serde_json::to_vec(&wire).unwrap().len();
+        wire["coordinator_unit_id"] = json!("x".repeat(128 + remaining));
+        assert!(bounded_sinkhole(wire.clone()).is_ok());
+        wire["coordinator_unit_id"] = json!("x".repeat(129 + remaining));
+        assert_eq!(bounded_sinkhole(wire), Err(ReasonCode::InputAmbiguous));
+        for i in 0..13 {
+            let mut f = finding.clone();
+            match i {
+                0 => f.schema_version = 2,
+                1 => f.receipt_seq = 0,
+                2 => f.receipt_seq = super::MAX_SAFE_INT + 1,
+                3 => f.friction_score = super::MAX_SAFE_INT + 1,
+                4 => f.ocsf_class_uid = 0,
+                5 => f.severity_id = 0,
+                6 => f.severity_id = 7,
+                7 => f.atlas_version.clear(),
+                8 => f.coordinator_unit_id = Some(String::new()),
+                9 => f.coordinator_unit_id = Some("x".repeat(129)),
+                10 => f.coordinator_unit_id = Some("a..b".into()),
+                11 => f.coordinator_unit_id = Some("a/b".into()),
+                _ => f.coordinator_unit_id = Some("x".repeat(4097)),
+            }
+            assert_eq!(sinkhole_wire(&f), Err(ReasonCode::InputAmbiguous));
+        }
+    }
+
+    #[test]
+    fn anchor_challenge_bounds_and_closed_replies() {
+        let valid = json!({"schema_version":1,"challenge_id":format!("ehc_{}","ab".repeat(16)),
+            "auditor_nonce_hex":"ef".repeat(32),"required_prefix_seq":MAX_SAFE_INT,"expires_at_ms":MAX_SAFE_INT});
+        let parse = |v| serde_json::from_value::<ExportHeadChallengeReply>(v);
+        parse(valid.clone()).unwrap().validate().unwrap();
+        for (field, value) in [
+            ("schema_version", json!(2)),
+            ("challenge_id", json!(format!("ehc_{}", "A".repeat(32)))),
+            ("challenge_id", json!("ehc_a")),
+            ("auditor_nonce_hex", json!("A".repeat(64))),
+            ("auditor_nonce_hex", json!("0".repeat(63))),
+            ("required_prefix_seq", json!(0)),
+            ("required_prefix_seq", json!(MAX_SAFE_INT + 1)),
+            ("expires_at_ms", json!(MAX_SAFE_INT + 1)),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert!(parse(bad).unwrap().validate().is_err());
+        }
+        let mut extra = valid;
+        extra["extra"] = json!(1);
+        assert!(parse(extra).is_err());
+        for bad in [
+            json!({"schema_version":1,"integrity_status":"unknown"}),
+            json!({"schema_version":1,"integrity_status":"verified","extra":true}),
+        ] {
+            assert!(serde_json::from_value::<SubmitExportHeadAnchorReply>(bad).is_err());
+        }
+    }
 
     #[test]
     fn a_success_envelope_returns_its_data() {

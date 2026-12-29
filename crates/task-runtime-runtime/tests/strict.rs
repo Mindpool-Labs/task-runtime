@@ -1512,3 +1512,661 @@ async fn observation_events_require_external_confirmation() {
         assert_eq!(h.admin.read(|tx| tx.neuron_receipts()).unwrap().len(), 2);
     }
 }
+
+mod anchoring {
+    use super::*;
+    use neuronedge_os_types::{DefenseEventKind, DefensePolicyV1, TenantId};
+    use task_runtime_adapters::fakes::{coordinator::*, transport::ScriptedTransport};
+    use task_runtime_core::coordinator::ExportHeadAnchorIntegrityStatus::*;
+    use ExportHeadAnchorOutcome::*;
+
+    fn assert_digest(value: &serde_json::Value) {
+        let digest = value.as_str().unwrap().strip_prefix("sha-256:").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+    fn tenant() -> TenantId {
+        TenantId::parse(ORG).unwrap()
+    }
+    fn challenge(id: u64, prefix: Option<u64>) -> Response {
+        challenge_until(id, prefix, 2_000_000_000_000)
+    }
+    fn challenge_until(id: u64, prefix: Option<u64>, expiry: u64) -> Response {
+        success(
+            json!({"schema_version":1,"challenge_id":format!("ehc_{id:032x}"),"auditor_nonce_hex":format!("{id:064x}"),"required_prefix_seq":prefix,"expires_at_ms":expiry}),
+        )
+    }
+    fn accepted(status: &str) -> Response {
+        success(json!({"schema_version":1,"integrity_status":status}))
+    }
+    fn attach(rt: &Runtime, script: Vec<Response>) -> Arc<ScriptedTransport> {
+        let (client, http) = scripted_client(script).unwrap();
+        rt.attach_coordinator(Arc::new(client)).unwrap();
+        http
+    }
+    fn enable(rt: &Runtime, script: Vec<Response>) -> Arc<ScriptedTransport> {
+        rt.enable_export_head_anchor_opt_in(Some(tenant())).unwrap();
+        attach(rt, script)
+    }
+    fn body(http: &ScriptedTransport, index: usize) -> serde_json::Value {
+        let request = &http.requests()[index];
+        assert_eq!(request.path, "/v1/coordination/export-head-anchor");
+        serde_json::from_slice(request.body.as_ref().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn consent_and_ownership_precede_http() {
+        let (h, _, _, _) = setup(false, None);
+        let rt = &h.runtime;
+        let http = attach(rt, vec![]);
+        assert_eq!(rt.anchor_receipt_head(&tenant()).await.unwrap(), Disabled);
+        assert!(rt.enable_export_head_anchor_opt_in(None).is_err());
+        assert_eq!(rt.anchor_receipt_head(&tenant()).await.unwrap(), Disabled);
+        assert!(rt.enable_export_head_anchor_opt_in(Some(tenant())).is_err());
+        assert!(http.requests().is_empty());
+
+        let rt = h.restart();
+        let other = TenantId::parse(OTHER_ORG).unwrap();
+        rt.enable_export_head_anchor_opt_in(Some(other.clone()))
+            .unwrap();
+        let http = attach(&rt, vec![]);
+        assert_eq!(
+            rt.anchor_receipt_head(&tenant())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        rt.tighten_defense_policy(
+            &principal(RUNTIME_ADMIN),
+            &tenant(),
+            DefensePolicyV1 {
+                friction_freeze_threshold: 15,
+                ..DefensePolicyV1::strict_default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.anchor_receipt_head(&other)
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert!(http.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_task_grant_and_session_precede_http() {
+        let (h, _, _, _) = setup(false, None);
+        let rt = &h.runtime;
+        let other = TenantId::parse(OTHER_ORG).unwrap();
+        rt.enable_export_head_anchor_opt_in(Some(other.clone()))
+            .unwrap();
+        let http = attach(rt, vec![]);
+        issue(&h, rt, N, 1, None).await;
+        defense(rt, DefenseEventKind::FrictionFreeze).await.unwrap();
+        assert_eq!(
+            rt.anchor_receipt_head(&other)
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::AuthorityDenied
+        );
+        assert!(http.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_foreign_owner_column_blocks_the_challenge() {
+        let (h, _, _, _) = setup(false, None);
+        let rt = &h.runtime;
+        let http = enable(rt, vec![]);
+        issue(&h, rt, N, 1, None).await;
+        defense(rt, DefenseEventKind::FrictionFreeze).await.unwrap();
+        let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+        // Isolate each ownership check even when the other tables still match.
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        for (table, column) in [
+            ("tasks", "org_id"),
+            ("grants", "org_id"),
+            ("sessions", "tenant_id"),
+        ] {
+            let sql = format!("UPDATE {table} SET {column}=?1");
+            assert_eq!(db.execute(&sql, [OTHER_ORG]).unwrap(), 1);
+            assert!(h.admin.read(|tx| tx.has_other_tenant_records(ORG)).unwrap());
+            assert_eq!(
+                rt.anchor_receipt_head(&tenant())
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::AuthorityDenied
+            );
+            assert_eq!(db.execute(&sql, [ORG]).unwrap(), 1);
+            assert!(!h.admin.read(|tx| tx.has_other_tenant_records(ORG)).unwrap());
+        }
+        assert!(http.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_fences_policy_and_provenance_block_challenges() {
+        let (h, _, _, _) = setup(false, None);
+        let http = enable(&h.runtime, vec![]);
+        let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        for insert in [
+            "INSERT INTO session_sinkholes VALUES('s',?1,'t','r','a',1,2,1,16384,'b',NULL,NULL,NULL)",
+            "INSERT INTO task_quarantines VALUES('t',?1,'r',1,'b')",
+            "INSERT INTO defense_policy_state VALUES(?1,'{}','d',1,'e',1)",
+            "INSERT INTO workspace_provenance VALUES('w',?1,'e',1)",
+        ] {
+            db.execute(insert,[OTHER_ORG]).unwrap();
+            assert_eq!(h.runtime.anchor_receipt_head(&tenant()).await.unwrap_err().reason_code,ReasonCode::AuthorityDenied);
+            let table = insert.split_whitespace().nth(2).unwrap();
+            db.execute(&format!("DELETE FROM {table}"),[]).unwrap();
+        }
+        assert!(http.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_signing_identities_never_request_challenges() {
+        for key in ["ledger_origin", "database_epoch", "signer_key_id"] {
+            let (h, _, _, _) = setup(false, None);
+            let rt = h.restart_with(|cfg| {
+                if key == "signer_key_id" {
+                    let AuthorityHardening::NeuronEdgeOsStrict(strict) =
+                        &mut cfg.authority_hardening
+                    else {
+                        unreachable!()
+                    };
+                    strict.receipt_signing_key_id = "x".repeat(65);
+                }
+            });
+            if key != "signer_key_id" {
+                let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+                db.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,'db_bad')",
+                    [key],
+                )
+                .unwrap();
+            }
+            let http = enable(&rt, vec![]);
+            assert!(rt.anchor_receipt_head(&tenant()).await.is_err());
+            assert!(http.requests().is_empty(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_challenges_never_submit() {
+        let (h, _, _, _) = setup(false, None);
+        let now = at(NOW).unix_ms();
+        let http = enable(
+            &h.runtime,
+            vec![
+                challenge_until(1, None, now - 1),
+                challenge_until(2, None, now),
+            ],
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                h.runtime
+                    .anchor_receipt_head(&tenant())
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::CoordinatorUnavailable
+            );
+        }
+        assert_eq!(http.requests().len(), 2);
+        assert!(http
+            .requests()
+            .iter()
+            .all(|r| r.path.ends_with("challenge")));
+    }
+
+    struct PausedHttp {
+        http: ScriptedTransport,
+        pause_at: &'static str,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl task_runtime_adapters::transport::HttpTransport for PausedHttp {
+        async fn send(&self, request: task_runtime_adapters::transport::HttpRequest) -> Response {
+            let pause = request.path().ends_with(self.pause_at);
+            let response = self.http.send(request).await;
+            if pause {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            response
+        }
+    }
+
+    fn pause_http(rt: &Runtime, pause_at: &'static str) -> Arc<PausedHttp> {
+        use task_runtime_adapters::{
+            reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient},
+            transport::Origin,
+        };
+        let transport = Arc::new(PausedHttp {
+            http: ScriptedTransport::new(vec![challenge(1, None), accepted("verified")]),
+            pause_at,
+            entered: Default::default(),
+            resume: Default::default(),
+        });
+        let client = HttpCoordinatorClient::new(
+            CoordinatorConfig {
+                coordinator_id: "coordinator-1".into(),
+                origin: Origin::parse("https://coordinator.example").unwrap(),
+                keyid: "test-key".into(),
+                timeout_ms: 5000,
+            },
+            &[11; 32],
+            Some(transport.clone()),
+        )
+        .unwrap();
+        rt.enable_export_head_anchor_opt_in(Some(tenant())).unwrap();
+        rt.attach_coordinator(Arc::new(client)).unwrap();
+        transport
+    }
+
+    #[tokio::test]
+    async fn snapshot_rechecks_ownership_and_restore_marker_after_challenge() {
+        for restoring in [false, true] {
+            let (h, _, _, _) = setup(false, None);
+            let rt = &h.runtime;
+            let http = pause_http(rt, "challenge");
+            let owner = tenant();
+            let attempt = rt.anchor_receipt_head(&owner);
+            tokio::pin!(attempt);
+            tokio::select! {
+                _ = http.entered.notified() => (),
+                result = &mut attempt => panic!("{result:?}"),
+            }
+            let reason = if restoring {
+                fs::write(h.state_dir.join("restore-pending.json"), "{}").unwrap();
+                ReasonCode::QuarantinedRestore
+            } else {
+                let db = rusqlite::Connection::open(h.dir.path().join("store.db")).unwrap();
+                db.execute(
+                    "INSERT INTO workspace_provenance VALUES('w',?1,'e',1)",
+                    [OTHER_ORG],
+                )
+                .unwrap();
+                ReasonCode::AuthorityDenied
+            };
+            http.resume.notify_one();
+            assert_eq!(attempt.await.unwrap_err().reason_code, reason);
+            assert_eq!(
+                rt.anchor_receipt_head(&owner)
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                reason
+            );
+            assert_eq!(http.http.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn submission_releases_confirmation_and_serializes_attempts() {
+        let (h, _, _, _) = setup(false, None);
+        let rt = &h.runtime;
+        let http = pause_http(rt, "anchor");
+        let owner = tenant();
+        let attempt = rt.anchor_receipt_head(&owner);
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = http.entered.notified() => (),
+            result = &mut attempt => panic!("{result:?}"),
+        }
+        assert!(h
+            .admin
+            .read(|tx| tx.get_meta("export_head_anchor_pending"))
+            .unwrap()
+            .is_some());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.export_neuronedge_os_ledger_with_head(&"ab".repeat(32)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::select! {
+            biased;
+            result = rt.anchor_receipt_head(&owner) => panic!("{result:?}"),
+            _ = std::future::ready(()) => (),
+        }
+        assert_eq!(http.http.requests().len(), 2);
+        http.resume.notify_one();
+        assert!(matches!(attempt.await.unwrap(), Anchored { .. }));
+    }
+
+    #[tokio::test]
+    async fn baseline_growth_and_prefix() {
+        let (h, _, _, _) = setup(false, None);
+        let rt = &h.runtime;
+        let http = enable(
+            rt,
+            vec![
+                challenge(1, None),
+                accepted("verified_baseline"),
+                challenge(2, None),
+                accepted("verified"),
+                challenge(3, Some(1)),
+                accepted("verified"),
+            ],
+        );
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            Anchored {
+                integrity_status: VerifiedBaseline,
+                last_seq: 0,
+                used_prefix_anchor: false,
+                ..
+            }
+        ));
+        rt.create_task(&principal(ISSUER), create_request(N))
+            .await
+            .unwrap();
+        let (first, _) = defense(rt, DefenseEventKind::FrictionFreeze).await.unwrap();
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            Anchored {
+                integrity_status: Verified,
+                last_seq: 1,
+                used_prefix_anchor: false,
+                ..
+            }
+        ));
+        defense(rt, DefenseEventKind::SinkholeEngaged)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            Anchored {
+                integrity_status: Verified,
+                last_seq: 2,
+                confirmed_seq: 2,
+                used_prefix_anchor: true,
+                ..
+            }
+        ));
+        assert_eq!(http.requests().len(), 6);
+        for i in [0, 2, 4] {
+            let r = &http.requests()[i];
+            assert_eq!(r.path, "/v1/coordination/export-head-challenge");
+            assert_eq!(r.body.as_deref(), Some(b"{}".as_slice()));
+        }
+        for i in [1, 3] {
+            assert!(body(&http, i).get("prefix_anchor_head").is_none());
+        }
+        let last = body(&http, 5);
+        assert_eq!(last.as_object().unwrap().len(), 4);
+        for key in ["export_head", "prefix_anchor_head"] {
+            let head = &last[key];
+            let keys = [
+                "signer_key_id",
+                "ledger_id",
+                "database_epoch",
+                "epoch_link",
+                "first_seq",
+                "last_seq",
+                "head_hash",
+                "total_entries",
+                "confirmed_seq",
+                "confirmed_head_hash",
+                "checkpoint_digest",
+                "exported_at_ms",
+                "auditor_nonce_hex",
+                "signature_hex",
+            ];
+            assert_eq!(head.as_object().unwrap().len(), keys.len());
+            for field in keys {
+                assert!(head.get(field).is_some(), "missing {field}");
+            }
+            assert!(head.get("signature").is_none());
+            let signature = head["signature_hex"].as_str().unwrap();
+            assert_eq!(signature.len(), 128);
+            assert!(signature
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            assert_digest(&head["head_hash"]);
+        }
+        for key in ["confirmed_head_hash", "checkpoint_digest"] {
+            assert_digest(&last["export_head"][key]);
+        }
+        let prefix = &last["prefix_anchor_head"];
+        assert_eq!(prefix["head_hash"], first.entry_hash.to_oags_string());
+        assert_eq!(prefix["confirmed_seq"], 0);
+        assert_eq!(
+            prefix["auditor_nonce_hex"],
+            task_runtime_runtime::derive_prefix_anchor_nonce_hex(&format!("{:064x}", 3), 1)
+        );
+        assert_eq!(last["export_head"]["last_seq"], 2);
+        assert_eq!(
+            last["prefix_anchor_head"]["exported_at_ms"],
+            last["export_head"]["exported_at_ms"]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_and_rejection_preserve_epoch() {
+        let (h, _, _, _) = setup(false, None);
+        let rt = &h.runtime;
+        let epoch = || {
+            h.admin
+                .read(|tx| tx.get_meta("export_head_anchor_epoch"))
+                .unwrap()
+        };
+        let http = enable(
+            rt,
+            vec![
+                challenge(1, None),
+                rejection(409, "LEDGER_CONTINUITY_VIOLATION"),
+                rejection(404, "NOT_FOUND"),
+                challenge(2, None),
+                rejection(409, "CONFLICT"),
+                challenge(3, None),
+                accepted("verified"),
+                challenge(4, None),
+                rejection(409, "CONFLICT"),
+                challenge(5, None),
+                rejection(409, "CONFLICT"),
+            ],
+        );
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            ContinuityViolation { last_seq: 0, .. }
+        ));
+        assert_eq!(epoch(), None);
+        assert_eq!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            UnsupportedByCoordinator
+        );
+        assert_eq!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            UnsupportedByCoordinator
+        );
+        assert_eq!(http.requests().len(), 3);
+        h.clock.set(at(NOW).plus_seconds(60), 60000, 1);
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            Anchored { .. }
+        ));
+        assert_eq!(epoch(), Some(rt.hardware_identity().unwrap().1));
+        assert_ne!(
+            body(&http, 4)["challenge_id"],
+            body(&http, 6)["challenge_id"]
+        );
+        assert_eq!(
+            rt.anchor_receipt_head(&tenant())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::CoordinatorUnavailable
+        );
+        assert_eq!(http.requests().len(), 11);
+    }
+
+    #[tokio::test]
+    async fn lost_baseline_reply_after_genesis_restore_survives_restart() {
+        use task_runtime_adapters::transport::TransportError;
+        for (last, old, new, recovered) in [
+            (2, Some(1), Some(2), Some(true)),
+            (2, Some(1), Some(1), Some(false)),
+            (2, Some(2), Some(2), None),
+            (0, None, None, None),
+            (2, Some(1), Some(3), None),
+        ] {
+            let (h, _, _, _) = setup(false, None);
+            let admin = principal(RUNTIME_ADMIN);
+            let backup = h.dir.path().join("backup");
+            let dir = h.dir.path().join("restored");
+            h.runtime.backup(&admin, &backup).await.unwrap();
+            restore::restore_state(&backup, &dir).unwrap();
+            let (rt, store) = h.runtime_over(&dir);
+            rt.begin_restore(&admin).await.unwrap();
+            for i in 1..=last {
+                issue(&h, &rt, N + i, i, None).await;
+            }
+            let http = enable(&rt, vec![challenge(1, old), Err(TransportError::Timeout)]);
+            assert_eq!(
+                rt.anchor_receipt_head(&tenant())
+                    .await
+                    .unwrap_err()
+                    .reason_code,
+                ReasonCode::CoordinatorUnavailable
+            );
+            let first = body(&http, 1);
+            assert!(first["export_head"]["epoch_link"].is_null());
+            assert!(first.get("prefix_anchor_head").is_none());
+            let pending = || {
+                store
+                    .read(|tx| tx.get_meta("export_head_anchor_pending"))
+                    .unwrap()
+            };
+            let epoch = rt.hardware_identity().unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&pending().unwrap()).unwrap(),
+                json!({"epoch":epoch,"challenge_required_prefix_seq":old,"submitted_last_seq":last})
+            );
+            drop(rt);
+            let (rt, _) = h.runtime_over(&dir);
+            issue(&h, &rt, N + last + 1, last + 1, None).await;
+            let http = enable(&rt, vec![challenge(2, new), accepted("verified")]);
+            let outcome = rt.anchor_receipt_head(&tenant()).await;
+            if let Some(prefix) = recovered {
+                assert!(
+                    matches!(outcome.unwrap(),Anchored{used_prefix_anchor,..} if used_prefix_anchor == prefix)
+                );
+                let second = body(&http, 1);
+                assert_eq!(second.get("prefix_anchor_head").is_some(), prefix);
+                if prefix {
+                    assert_eq!(second["prefix_anchor_head"]["last_seq"], last);
+                }
+                assert!(pending().is_none());
+                assert_eq!(
+                    store
+                        .read(|tx| tx.get_meta("export_head_anchor_epoch"))
+                        .unwrap(),
+                    Some(epoch)
+                );
+            } else {
+                assert_eq!(
+                    outcome.unwrap_err().reason_code,
+                    ReasonCode::CoordinatorUnavailable
+                );
+                assert_eq!(http.requests().len(), 1);
+                assert!(pending().is_some());
+                assert!(store
+                    .read(|tx| tx.get_meta("export_head_anchor_epoch"))
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_rejections_clear_pending_submissions() {
+        for (status, code) in [
+            (401, "SIGNATURE_INVALID"),
+            (403, "FORBIDDEN"),
+            (404, "NOT_FOUND"),
+            (409, "LEDGER_CONTINUITY_VIOLATION"),
+            (409, "CONFLICT"),
+        ] {
+            let (h, _, _, _) = setup(false, None);
+            let http = enable(
+                &h.runtime,
+                vec![challenge(1, None), rejection(status, code)],
+            );
+            let _ = h.runtime.anchor_receipt_head(&tenant()).await;
+            assert_eq!(
+                http.requests().len(),
+                if code == "CONFLICT" { 3 } else { 2 }
+            );
+            for key in ["export_head_anchor_epoch", "export_head_anchor_pending"] {
+                assert!(h.admin.read(|tx| tx.get_meta(key)).unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_epoch_requires_its_own_baseline_across_reopen() {
+        let (h, _, _, _) = setup(false, None);
+        let admin = principal(RUNTIME_ADMIN);
+        let backup = h.dir.path().join("backup");
+        h.runtime.backup(&admin, &backup).await.unwrap();
+        h.runtime
+            .create_task(&principal(ISSUER), create_request(N))
+            .await
+            .unwrap();
+        defense(&h.runtime, DefenseEventKind::SinkholeEngaged)
+            .await
+            .unwrap();
+        let dir = h.dir.path().join("restored");
+        restore::restore_state(&backup, &dir).unwrap();
+        let (rt, reader) = h.runtime_over(&dir);
+        rt.begin_restore(&admin).await.unwrap();
+        issue(&h, &rt, N + 1, 1, None).await;
+        issue(&h, &rt, N + 2, 2, None).await;
+        let http = enable(
+            &rt,
+            vec![challenge(1, Some(1)), accepted("epoch_linked_unproven_gap")],
+        );
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            Anchored {
+                integrity_status: EpochLinkedUnprovenGap,
+                used_prefix_anchor: false,
+                last_seq: 2,
+                ..
+            }
+        ));
+        assert!(body(&http, 1).get("prefix_anchor_head").is_none());
+        assert_eq!(
+            reader
+                .read(|tx| tx.get_meta("export_head_anchor_epoch"))
+                .unwrap(),
+            Some(rt.hardware_identity().unwrap().1)
+        );
+        drop(rt);
+        let (rt, _) = h.runtime_over(&dir);
+        let http = enable(&rt, vec![challenge(2, Some(1)), accepted("verified")]);
+        assert!(matches!(
+            rt.anchor_receipt_head(&tenant()).await.unwrap(),
+            Anchored {
+                used_prefix_anchor: true,
+                ..
+            }
+        ));
+        assert_eq!(body(&http, 1)["prefix_anchor_head"]["last_seq"], 1);
+        for key in ["export_head", "prefix_anchor_head"] {
+            assert_digest(&body(&http, 1)[key]["epoch_link"]["previous_head_hash"]);
+        }
+    }
+}

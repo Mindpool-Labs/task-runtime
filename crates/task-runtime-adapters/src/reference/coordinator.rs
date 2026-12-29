@@ -16,9 +16,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use task_runtime_core::base64::url_encode;
 use task_runtime_core::coordinator::{
-    read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery, DefenseTelemetryBatch,
-    DefenseTelemetryReply, FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply,
-    GRANT_TTL_RANGE,
+    read_anchor_reply, read_envelope, ApprovalRequestBody, AuthorityDecision, AuthorityQuery,
+    DefenseTelemetryBatch, DefenseTelemetryReply, ExportHeadAnchorError, ExportHeadChallengeReply,
+    FeedPage, GrantRequestBody, ProjectionBatch, ProjectionReply, SubmitExportHeadAnchorReply,
+    DEFENSE_TELEMETRY_CAPABILITY, EXPORT_HEAD_ANCHOR_CAPABILITY, GRANT_TTL_RANGE,
+    SINKHOLE_TELEMETRY_CAPABILITY,
 };
 use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::reason::ReasonCode;
@@ -151,7 +153,12 @@ impl HttpCoordinatorClient {
         if path == "/v1/coordination/current-authority" {
             request = request.with_header(
                 "X-NeuronEdge-Client-Capabilities",
-                task_runtime_core::coordinator::DEFENSE_TELEMETRY_CAPABILITY,
+                &[
+                    DEFENSE_TELEMETRY_CAPABILITY,
+                    EXPORT_HEAD_ANCHOR_CAPABILITY,
+                    SINKHOLE_TELEMETRY_CAPABILITY,
+                ]
+                .join(", "),
             )?;
         }
         if method == HttpMethod::Post {
@@ -243,6 +250,41 @@ impl CoordinatorClient for HttpCoordinatorClient {
             )
             .await?;
         task_runtime_core::coordinator::read_projection_reply(response.status, &response.body)
+    }
+
+    async fn request_export_head_challenge(
+        &self,
+    ) -> Result<ExportHeadChallengeReply, ExportHeadAnchorError> {
+        let response = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/export-head-challenge",
+                None,
+                Some(b"{}".to_vec()),
+            )
+            .await
+            .map_err(ExportHeadAnchorError::Transport)?;
+        let reply: ExportHeadChallengeReply = read_anchor_reply(response.status, &response.body)?;
+        reply.validate().map_err(ExportHeadAnchorError::Transport)?;
+        Ok(reply)
+    }
+    async fn submit_export_head_anchor(
+        &self,
+        body_json: Vec<u8>,
+    ) -> Result<SubmitExportHeadAnchorReply, ExportHeadAnchorError> {
+        let response = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/export-head-anchor",
+                None,
+                Some(body_json),
+            )
+            .await
+            .map_err(ExportHeadAnchorError::Transport)?;
+        let reply: SubmitExportHeadAnchorReply =
+            read_anchor_reply(response.status, &response.body)?;
+        reply.validate().map_err(ExportHeadAnchorError::Transport)?;
+        Ok(reply)
     }
 
     async fn submit_defense_telemetry(
@@ -359,6 +401,54 @@ mod tests {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn anchor_errors_require_matching_status_and_code() {
+        use crate::fakes::coordinator::{rejection, success};
+        use ExportHeadAnchorError::*;
+        let unavailable = Transport(ReasonCode::CoordinatorUnavailable);
+        for (status, code, expected) in [
+            (409, "CONFLICT", StaleChallengeConflict),
+            (409, "LEDGER_CONTINUITY_VIOLATION", ContinuityViolation),
+            (401, "SIGNATURE_INVALID", SignatureInvalid),
+            (401, "SIGNATURE_EXPIRED", SignatureInvalid),
+            (403, "FORBIDDEN", Forbidden),
+            (403, "TENANT_CLOSED", Forbidden),
+            (404, "NOT_FOUND", Unsupported),
+            (429, "RATE_LIMITED", RateLimited),
+            (409, "FORBIDDEN", unavailable),
+            (500, "CONFLICT", unavailable),
+        ] {
+            let (c, _) = client(vec![rejection(status, code), rejection(status, code)]);
+            assert_eq!(
+                c.request_export_head_challenge().await.unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                c.submit_export_head_anchor(vec![]).await.unwrap_err(),
+                expected
+            );
+        }
+        let (c, _) = client(vec![
+            success(
+                serde_json::json!({"schema_version":1,"challenge_id":"bad","auditor_nonce_hex":"00".repeat(32),"expires_at_ms":1}),
+            ),
+            success(serde_json::json!({"schema_version":2,"integrity_status":"verified"})),
+            ok(409, r#"{"ok":true,"error":{"code":"CONFLICT"}}"#),
+        ]);
+        assert_eq!(
+            c.request_export_head_challenge().await.unwrap_err(),
+            unavailable
+        );
+        assert_eq!(
+            c.submit_export_head_anchor(vec![]).await.unwrap_err(),
+            unavailable
+        );
+        assert_eq!(
+            c.request_export_head_challenge().await.unwrap_err(),
+            unavailable
+        );
     }
 
     #[tokio::test]

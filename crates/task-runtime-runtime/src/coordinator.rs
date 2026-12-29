@@ -32,6 +32,7 @@ use task_runtime_core::coordinator::{
 };
 use task_runtime_core::coordinator::{
     AuthorityDecision, DefenseTelemetryBatch, DEFENSE_TELEMETRY_CAPABILITY,
+    EXPORT_HEAD_ANCHOR_CAPABILITY, SINKHOLE_TELEMETRY_CAPABILITY,
 };
 use task_runtime_core::digest::Digest;
 use task_runtime_core::error::RuntimeError;
@@ -1264,32 +1265,76 @@ impl Runtime {
             .is_some_and(Option::is_some)
     }
     fn note_capability(&self, decision: Option<&AuthorityDecision>, now: u64) {
-        let supported = self
-            .inner
-            .coordinator
-            .get()
-            .is_some_and(|c| c.authenticated_exchanges())
-            && decision.is_some_and(|d| {
-                d.decision == Decision::Allow
-                    && !d
-                        .valid_until
-                        .is_some_and(|end| expired(valid_until_ms(end), now))
-                    && d.capabilities
-                        .iter()
-                        .any(|v| v == DEFENSE_TELEMETRY_CAPABILITY)
-            });
-        let deadline = if supported {
-            decision
-                .and_then(|d| d.valid_until)
-                .map_or(u64::MAX, valid_until_ms)
-                .min(now.saturating_add(60_000))
-        } else {
-            0
-        };
-        self.inner
-            .defense_telemetry_until
-            .store(deadline, Ordering::Release);
+        let allowed = decision.filter(|d| {
+            d.decision == Decision::Allow
+                && self
+                    .inner
+                    .coordinator
+                    .get()
+                    .is_some_and(|c| c.authenticated_exchanges())
+        });
+        let deadline = allowed
+            .and_then(|d| d.valid_until)
+            .map_or(u64::MAX, valid_until_ms)
+            .min(now.saturating_add(60_000));
+        for (name, window) in [
+            (
+                DEFENSE_TELEMETRY_CAPABILITY,
+                &self.inner.defense_telemetry_until,
+            ),
+            (
+                SINKHOLE_TELEMETRY_CAPABILITY,
+                &self.inner.sinkhole_telemetry_until,
+            ),
+        ] {
+            let supported = !expired(deadline, now)
+                && allowed.is_some_and(|d| d.capabilities.iter().any(|v| v == name));
+            window.store(if supported { deadline } else { 0 }, Ordering::Release);
+        }
+        if let Some(decision) = decision.filter(|_| {
+            self.inner
+                .coordinator
+                .get()
+                .is_some_and(|c| c.authenticated_exchanges())
+        }) {
+            if decision
+                .capabilities
+                .iter()
+                .any(|c| c == EXPORT_HEAD_ANCHOR_CAPABILITY)
+            {
+                let until = decision
+                    .valid_until
+                    .map_or(u64::MAX, valid_until_ms)
+                    .min(now.saturating_add(60_000));
+                self.inner
+                    .export_head_anchor_until
+                    .store(until, Ordering::Release);
+                self.inner
+                    .export_head_anchor_denied_until
+                    .store(0, Ordering::Release);
+            } else {
+                self.note_anchor_unsupported(now);
+            }
+        }
     }
+
+    pub(crate) fn note_anchor_unsupported(&self, now: u64) {
+        self.inner
+            .export_head_anchor_until
+            .store(0, Ordering::Release);
+        self.inner
+            .export_head_anchor_denied_until
+            .store(now.saturating_add(60_000), Ordering::Release);
+    }
+
+    pub(crate) fn anchor_supported(&self) -> Result<bool, RuntimeError> {
+        Ok(self
+            .inner
+            .export_head_anchor_denied_until
+            .load(Ordering::Acquire)
+            <= self.time()?.instant.unix_ms())
+    }
+
     /// Submit explicitly supplied findings outside all local authority transactions.
     pub async fn emit_defense_telemetry(
         &self,
@@ -1303,13 +1348,20 @@ impl Runtime {
             return Ok(UnsupportedByCoordinator);
         };
         let deadline = self.inner.defense_telemetry_until.load(Ordering::Acquire);
-        if deadline == 0 || expired(deadline, self.time()?.instant.unix_ms()) {
+        let now = self.time()?.instant.unix_ms();
+        if deadline == 0 || expired(deadline, now) {
             return Ok(UnsupportedByCoordinator);
         }
         let mut batch = DefenseTelemetryBatch {
             schema_version: 1,
             findings,
         };
+        if batch.has_sinkhole_findings() {
+            let until = self.inner.sinkhole_telemetry_until.load(Ordering::Acquire);
+            if until == 0 || expired(until, now) {
+                return Ok(UnsupportedByCoordinator);
+            }
+        }
         batch.validate().map_err(from_reason)?;
         self.read(|tx| {
             for finding in &mut batch.findings {

@@ -1,4 +1,5 @@
 //! Signed dispatch evidence and the transition from a committed marker to a send permit.
+pub(crate) mod anchoring;
 use crate::{
     checkpoint::{
         anchor, denied, epoch_link, verify_genesis, Confirmation, DefenseEventConfirmation,
@@ -687,6 +688,25 @@ impl Runtime {
         {
             return Err(INVALID.into());
         }
+        if matches!(
+            finding.kind,
+            DefenseEventKind::SinkholeEngaged | DefenseEventKind::SinkholeClosed
+        ) {
+            // Scores only increase and taint marks accumulate. A delayed finding
+            // can describe an earlier snapshot within these durable bounds.
+            let (classes, _) = tx.task_taint_classes(&task.task_id)?;
+            if !matches!(event.subject, ReceiptSubject::Session { .. })
+                || !matches!(event.kind, ReceiptKindV2::DefenseEvent { severity, .. } if severity.ocsf_severity_id() == finding.severity_id)
+                || finding.occurred_at_ms != event.timestamp_ms
+                || finding.friction_score > tx.task_friction_score(&task.task_id)?
+                || !finding
+                    .taint_classes
+                    .iter()
+                    .all(|class| classes.contains(class))
+            {
+                return Err(INVALID.into());
+            }
+        }
         let owned = match &event.subject {
             ReceiptSubject::Session {
                 session_id,
@@ -961,6 +981,17 @@ impl Runtime {
         auditor_nonce_hex: &str,
     ) -> Result<LedgerExportSnapshot, RuntimeError> {
         let _guard = self.inner.confirmation.lock().await;
+        self.export_snapshot(auditor_nonce_hex, None)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    // The caller holds the confirmation lock through signing and verification.
+    async fn export_snapshot(
+        &self,
+        auditor_nonce_hex: &str,
+        anchor: Option<(&TenantId, u64)>,
+    ) -> Result<(LedgerExportSnapshot, bool), RuntimeError> {
         if auditor_nonce_hex.len() != 64
             || !auditor_nonce_hex
                 .bytes()
@@ -969,8 +1000,18 @@ impl Runtime {
             return Err(denied());
         }
         let cfg = self.strict().ok_or_else(denied)?;
-        let (entries, (ledger_id, database_epoch), base) =
-            self.read(|tx| Ok((entries(tx)?, self.identity(tx)?, tx.epoch_base()?)))?;
+        let (entries, (ledger_id, database_epoch), base, same_epoch) = self.read(|tx| {
+            let log = entries(tx)?;
+            let identity = self.identity(tx)?;
+            let same_epoch = if let Some((tenant, _)) = anchor {
+                self.check_anchor_scope(tx, tenant, &log, &identity)?;
+                tx.restore_source()?.is_none()
+                    || tx.get_meta(anchoring::EPOCH_KEY)?.as_deref() == Some(identity.1.as_str())
+            } else {
+                false
+            };
+            Ok((log, identity, tx.epoch_base()?, same_epoch))
+        })?;
         let base = self.verified_base(base)?;
         let prior = base.as_ref().filter(|b| b.checkpoint.confirmed_seq > 0);
         let epoch_link = prior.map(|b| epoch_link(&b.checkpoint));
@@ -996,6 +1037,10 @@ impl Runtime {
         } else {
             (cp.confirmed_seq > 0).then_some(cp)
         };
+        let now = self.time()?.instant.unix_ms();
+        if anchor.is_some_and(|(_, expiry)| expiry <= now) {
+            return Err(from_reason(ReasonCode::CoordinatorUnavailable));
+        }
         let export_head = ExportHeadV1 {
             signer_key_id: String::new(),
             ledger_id,
@@ -1015,8 +1060,7 @@ impl Runtime {
                 .map(|cp| cp.canonical_digest(&FipsHasher))
                 .transpose()
                 .map_err(|_| denied())?,
-            exported_at_ms: TimestampMs::new(self.time()?.instant.unix_ms())
-                .map_err(|_| denied())?,
+            exported_at_ms: TimestampMs::new(now).map_err(|_| denied())?,
             auditor_nonce_hex: auditor_nonce_hex.into(),
             signature: [0; 64],
         }
@@ -1079,12 +1123,15 @@ impl Runtime {
             )
             .map_err(|_| denied())?;
         }
-        Ok(LedgerExportSnapshot {
-            entries,
-            checkpoint,
-            export_head,
-            epoch_link,
-        })
+        Ok((
+            LedgerExportSnapshot {
+                entries,
+                checkpoint,
+                export_head,
+                epoch_link,
+            },
+            same_epoch,
+        ))
     }
 }
 
