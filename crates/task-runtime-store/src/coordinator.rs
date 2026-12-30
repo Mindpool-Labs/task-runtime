@@ -280,24 +280,25 @@ impl Tx<'_> {
         cursor(self.connection, coordinator_id)
     }
 
-    /// Stores a new feed position for one coordinator. A position that is lower than the stored
+    /// Stores a new feed position for one coordinator. A position at or below the stored
     /// one is refused with `STALE_STATE_VERSION`.
     pub fn advance_coordinator_cursor(
         &mut self,
         coordinator_id: &str,
-        feed_seq: u64,
+        item: &task_runtime_core::coordinator::CoordinatorFeedItem,
         now: Instant,
     ) -> Result<(), StoreError> {
         let current = cursor(self.connection, coordinator_id)?;
-        if feed_seq < current {
+        let feed_seq = item.feed_seq;
+        if feed_seq <= current {
             return Err(StoreError::Reason(ReasonCode::StaleStateVersion));
         }
         self.writable()?.execute(
-            "INSERT INTO coordinator_cursors (coordinator_id, feed_seq, updated_at) \
-             VALUES (?1, ?2, ?3) \
+            "INSERT INTO coordinator_cursors (coordinator_id, feed_seq, updated_at,last_feed_head_digest) \
+             VALUES (?1, ?2, ?3,?4) \
              ON CONFLICT (coordinator_id) DO UPDATE SET feed_seq = excluded.feed_seq, \
-             updated_at = excluded.updated_at",
-            params![coordinator_id, to_i64(feed_seq)?, now.to_string()],
+             updated_at = excluded.updated_at,last_feed_head_digest=excluded.last_feed_head_digest",
+            params![coordinator_id, to_i64(feed_seq)?, now.to_string(),task_runtime_core::coordinator::feed_item_digest(item)],
         )?;
         Ok(())
     }
@@ -859,12 +860,16 @@ impl Tx<'_> {
         task: &Id,
         until: Option<i64>,
     ) -> Result<(), StoreError> {
-        self.writable()?.execute(
+        let changed = self.writable()?.execute(
             "INSERT INTO \
                  coordinator_grant_origins(coordinator_id,grant_request_id,task_id,valid_until) \
-                 VALUES(?,?,?,?)",
+                 VALUES(?,?,?,?) ON CONFLICT(coordinator_id,grant_request_id) DO UPDATE SET quarantined=0
+                 WHERE quarantined=1 AND task_id=excluded.task_id AND valid_until IS excluded.valid_until",
             params![coordinator, request, task.as_str(), until],
         )?;
+        if changed != 1 {
+            return Err(ReasonCode::IdempotencyConflict.into());
+        }
         Ok(())
     }
     /// Bind a fresh root once, in its issuance transaction.
@@ -878,7 +883,7 @@ impl Tx<'_> {
             || !g.bounded_tree()
             || self.writable()?.execute(
                 "UPDATE coordinator_grant_origins SET root_grant_id=? WHERE coordinator_id=? \
-                 AND grant_request_id=? AND task_id=? AND root_grant_id IS NULL AND \
+                 AND grant_request_id=? AND task_id=? AND quarantined=0 AND root_grant_id IS NULL AND \
                  (valid_until IS NULL OR valid_until>=?)",
                 params![
                     g.grant_id.as_str(),
@@ -919,8 +924,7 @@ impl Tx<'_> {
         let Some(g) = self.current_grant(&command.target_grant_id)? else {
             return Ok(false);
         };
-        if command.exp_unix <= now.unix_seconds()
-            || command.command_id.is_empty()
+        if command.command_id.is_empty()
             || command.command_id.len() > 256
             || g.task_id != *task
             || !db.query_row(
@@ -964,6 +968,155 @@ impl Tx<'_> {
     }
 }
 
+impl Tx<'_> {
+    /// Read the cursor and its digest in one snapshot.
+    pub fn coordinator_head(&self, id: &str) -> Result<(u64, String), StoreError> {
+        let row: Option<(i64, String)> = self
+            .connection
+            .query_row(
+                "SELECT feed_seq, last_feed_head_digest FROM coordinator_cursors
+             WHERE coordinator_id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((seq, digest)) => Ok((from_i64(seq)?, digest)),
+            None => Ok((0, task_runtime_core::coordinator::EMPTY_FEED_HEAD.into())),
+        }
+    }
+    /// Only a byte-identical, previously applied assertion may reuse a counter.
+    pub fn resync_assertion(
+        &self,
+        id: &str,
+        item: &str,
+        digest: &str,
+        credential: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_resync_assertions
+        WHERE coordinator_id=? AND item_id=? AND payload_digest=? AND credential_id=?)",
+            [id, item, digest, credential],
+            |r| r.get(0),
+        )?)
+    }
+    /// Persist an unresolved revocation until a full history drain.
+    pub fn block_failed_revocation(
+        &mut self,
+        id: &str,
+        request: Option<&str>,
+        target: Option<&Id>,
+    ) -> Result<bool, StoreError> {
+        let target_root = target.map(|g| self.current_grant(g)).transpose()?.flatten();
+        let known: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_grant_origins
+             WHERE coordinator_id=? AND root_grant_id IS NOT NULL
+             AND (grant_request_id=? OR root_grant_id=?))",
+            params![
+                id,
+                request,
+                target_root.as_ref().map(|g| g.root_id().as_str())
+            ],
+            |r| r.get(0),
+        )?;
+        if known {
+            self.writable()?.execute(
+                "INSERT OR IGNORE INTO coordinator_failed_revocations VALUES(?)",
+                [id],
+            )?;
+        }
+        Ok(known)
+    }
+    /// Invalidate prior authority under the runtime's closed reconnect fence.
+    pub fn quarantine_coordinator_history(
+        &mut self,
+        id: &str,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let db = self.writable()?;
+        db.execute(
+            "UPDATE coordinator_grant_origins SET quarantined=1 WHERE coordinator_id=?",
+            [id],
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO coordinator_quarantined_approvals
+            SELECT coordinator_id,decision_id FROM coordinator_consumed_decisions
+            WHERE coordinator_id=? AND statement_kind='ApprovalStatementV1'",
+            [id],
+        )?;
+        db.execute("INSERT OR IGNORE INTO coordinator_resync_assertions
+            SELECT coordinator_id,item_id,payload_digest,credential_id FROM coordinator_imported_items
+            WHERE coordinator_id=? AND outcome='applied' AND credential_id IS NOT NULL",[id])?;
+        db.execute(
+            "DELETE FROM coordinator_failed_revocations WHERE coordinator_id=?",
+            [id],
+        )?;
+        db.execute(
+            "DELETE FROM coordinator_imported_items WHERE coordinator_id=?",
+            [id],
+        )?;
+        db.execute(
+            "DELETE FROM coordinator_consumed_decisions WHERE coordinator_id=?",
+            [id],
+        )?;
+        db.execute("UPDATE coordinator_cursors SET feed_seq=0,last_feed_head_digest=?,updated_at=? WHERE coordinator_id=?",
+            params![task_runtime_core::coordinator::EMPTY_FEED_HEAD,now.to_string(),id])?;
+        Ok(())
+    }
+    /// Release only the exact revalidated approval.
+    pub fn revalidate_imported_approval(
+        &mut self,
+        id: &str,
+        approval: &str,
+    ) -> Result<(), StoreError> {
+        self.writable()?.execute("DELETE FROM coordinator_quarantined_approvals WHERE coordinator_id=? AND approval_id=?",[id,approval])?;
+        Ok(())
+    }
+    /// A grant's children share its root's provenance.
+    pub fn require_current_import(
+        &self,
+        root: &Id,
+        approval: Option<&Id>,
+    ) -> Result<(), StoreError> {
+        let quarantined = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_grant_origins
+                WHERE root_grant_id=? AND quarantined=1)
+             OR EXISTS(SELECT 1 FROM coordinator_quarantined_approvals WHERE approval_id=?)",
+            params![root.as_str(), approval.map(Id::as_str)],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if quarantined {
+            return Err(ReasonCode::CoordinatorUnavailable.into());
+        }
+        Ok(())
+    }
+    /// Record a local transition outside all receipt chains.
+    pub fn log_coordinator_fence_open(
+        &mut self,
+        id: &str,
+        nonce: &str,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        if self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_failed_revocations WHERE coordinator_id=?)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(ReasonCode::CoordinatorUnavailable.into());
+        }
+        let (cursor, digest) = self.coordinator_head(id)?;
+        self.writable()?.execute(
+            "INSERT INTO coordinator_fence_open_events VALUES(?,?,?,?,?)",
+            params![id, nonce, to_i64(cursor)?, digest, now.to_string()],
+        )?;
+        self.writable()?.execute(
+            "DELETE FROM coordinator_fence_open_events WHERE rowid IN
+        (SELECT rowid FROM coordinator_fence_open_events ORDER BY rowid DESC LIMIT -1 OFFSET 1000)",
+            [],
+        )?;
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -135,6 +135,7 @@ impl ChallengeSink for Once {
 const MAX_AGE_MS: u64 = 30_000;
 pub(crate) struct SendPermit {
     checkpoint: Option<(DispatchPermit, u64)>,
+    pub(crate) generation: Option<u64>,
     pub(crate) online_until: Option<(u64, u64)>,
 }
 impl SendPermit {
@@ -506,6 +507,7 @@ impl Runtime {
         let Some(cfg) = self.strict() else {
             return Ok(SendPermit {
                 checkpoint: None,
+                generation: None,
                 online_until: None,
             });
         };
@@ -543,6 +545,7 @@ impl Runtime {
         )
         .map(|permit| SendPermit {
             checkpoint: Some((permit, c.cp.checkpointed_at.get())),
+            generation: None,
             online_until: None,
         })
         .map_err(|_| denied())

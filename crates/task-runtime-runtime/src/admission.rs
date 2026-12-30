@@ -146,6 +146,7 @@ impl Runtime {
         self.reconcile_revocations().await?;
         let task_id = &task.task_id.clone();
         self.read(|tx| tx.require_task_execution(task_id))?;
+        let generation = self.imported_generation(&task, None, None)?;
         let contract = self.contract(&task.workflow_id, task.workflow_version)?;
         let (profile_id, profile_version) = self
             .inner
@@ -399,7 +400,14 @@ impl Runtime {
             harness_command: self.inner.config.harness_command.clone(),
         };
         let start = match fs::create_dir_all(&workspace_dir) {
-            Ok(()) => self.inner.adapters.workspace.start(spec).await,
+            Ok(()) => crate::governance::handoff_once(
+                self,
+                generation,
+                self.handoff(task_id).lock_owned().await,
+                self.inner.adapters.workspace.start(spec),
+            )
+            .await
+            .and_then(|v| v),
             Err(_) => Err(ReasonCode::DependencyUnavailable),
         };
         let handle = match start {

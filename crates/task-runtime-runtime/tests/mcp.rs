@@ -692,3 +692,21 @@ async fn tombstone_after_marker_cancels_mcp_before_any_write() {
         ReasonCode::AuthorityDenied
     );
 }
+
+#[tokio::test]
+async fn imported_mcp_needs_sync() {
+    let f = setup("read_only", false, true, false).await;
+    let rt = &f.h.runtime;
+    rt.enable_reconnect_sync(reconnect_policy()).unwrap();
+    let result = rt
+        .mcp_call(&principal(ISSUER), &f.handle, "forge", "edit", Some(ARGS))
+        .await;
+    assert_eq!(
+        result.unwrap_err().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert!(f.adapter.requests.lock().unwrap().is_empty());
+    rt.reconnect_sync().await.unwrap();
+    assert_eq!(f.call().await["outcome"], "succeeded");
+    assert_eq!(f.adapter.requests.lock().unwrap().len(), 1);
+}

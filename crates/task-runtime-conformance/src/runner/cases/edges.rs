@@ -242,6 +242,7 @@ pub async fn conf_012(_ctx: Arc<Ctx>) -> Outcome {
     for code in [301_u16, 302, 303, 307, 308] {
         let redirect = || {
             Ok(HttpResponse {
+                reconnect_sync: false,
                 status: code,
                 body: b"{\"location\":\"https://elsewhere.example.com/\"}".to_vec(),
             })

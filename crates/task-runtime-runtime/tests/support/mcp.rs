@@ -25,12 +25,13 @@ struct Online;
 #[async_trait::async_trait]
 impl HttpTransport for Online {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if request.path()=="/v1/coordination/reconnect-sync"{return Ok(signed_completion(request.body().unwrap()));}
         assert_eq!(request.path(), "/v1/coordination/current-authority");
         let q: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
         assert_eq!(q["unit_id"], task_id(42).as_str());
         let data =
             json!({"decision":"allow","retryable":false,"reason_code":"OK","valid_until":null});
-        Ok(HttpResponse {
+        Ok(HttpResponse { reconnect_sync:false,
             status: 200,
             body: serde_json::to_vec(&json!({"ok":true,"data":data,"meta":{}})).unwrap(),
         })

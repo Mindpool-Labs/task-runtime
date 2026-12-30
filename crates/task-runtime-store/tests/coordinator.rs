@@ -66,7 +66,7 @@ fn the_cursor_starts_at_zero_and_only_rises() {
         0
     );
     store
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", 7, now))
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", &feed(7), now))
         .unwrap();
     assert_eq!(
         store
@@ -75,7 +75,7 @@ fn the_cursor_starts_at_zero_and_only_rises() {
         7
     );
     let refused = store
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", 6, now))
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", &feed(6), now))
         .unwrap_err();
     assert_eq!(reason(refused), ReasonCode::StaleStateVersion);
     assert_eq!(
@@ -92,10 +92,10 @@ fn each_coordinator_has_its_own_cursor() {
     let store = open_at(&dir.path().join("state.db"));
     let now = at("2026-12-06T10:00:00.000+00:00");
     store
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", 7, now))
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", &feed(7), now))
         .unwrap();
     store
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-2", 3, now))
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-2", &feed(3), now))
         .unwrap();
     assert_eq!(
         store
@@ -110,7 +110,7 @@ fn each_coordinator_has_its_own_cursor() {
         3
     );
     let lower = store
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-2", 2, now))
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-2", &feed(2), now))
         .unwrap_err();
     assert_eq!(reason(lower), ReasonCode::StaleStateVersion);
 }
@@ -130,7 +130,7 @@ fn a_feed_position_is_used_by_one_item_per_coordinator() {
     assert_eq!(reason(clash), ReasonCode::IdempotencyConflict);
     let now = at("2026-12-06T10:00:00.000+00:00");
     store
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", 1, now))
+        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", &feed(1), now))
         .unwrap();
     let behind = store
         .immediate(|tx| tx.record_imported_item(&second))
@@ -563,4 +563,41 @@ fn the_outbox_refuses_an_event_past_its_row_or_byte_cap() {
         .immediate(|tx| tx.enqueue_projection_event("coordinator-1", "big-2", "unit-1", b"{}", now))
         .unwrap_err();
     assert_eq!(reason(too_big), ReasonCode::CoordinatorUnavailable);
+}
+
+fn feed(feed_seq: u64) -> task_runtime_core::coordinator::CoordinatorFeedItem {
+    use task_runtime_core::coordinator::*;
+    CoordinatorFeedItem {
+        feed_seq,
+        item_id: format!("id-{feed_seq}"),
+        unit_id: "unit".into(),
+        payload: serde_json::json!({}),
+        item_type: FeedItemType::PolicyRevision,
+        created_at: 1,
+    }
+}
+
+#[test]
+fn fence_history_keeps_latest_thousand_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let store = open_at(&path);
+    let now = at("2026-12-06T10:00:00.000+00:00");
+    store
+        .immediate(|tx| {
+            for n in 0..1002 {
+                tx.log_coordinator_fence_open("node", &format!("{n:032x}"), now)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let rows:(i64,String,String)=db.query_row(
+        "SELECT count(*),min(reconnect_nonce),max(reconnect_nonce) FROM coordinator_fence_open_events",
+        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        rows,
+        (1000, format!("{:032x}", 2), format!("{:032x}", 1001))
+    );
 }

@@ -656,6 +656,8 @@ impl Runtime {
                 crate::defense::Inspection::check(self, tx, a, None)?;
                 tx.check_org_handoff(a, now)?;
                 permit.as_ref().ok_or(AuthorityDenied)?.check(a, now)?;
+                let _fence =
+                    self.dispatch_fence(permit.as_ref().ok_or(AuthorityDenied)?.generation)?;
                 match Pin::new(&mut *stream).poll_write(cx, head.bytes()) {
                     Poll::Pending => Ok(Poll::Pending),
                     Poll::Ready(Err(_) | Ok(0)) => Err(DependencyUnavailable.into()),

@@ -52,10 +52,15 @@ struct FakeCoordinator {
     requests: std::sync::atomic::AtomicUsize,
     telemetry: Mutex<Vec<Value>>,
     key: VerifyingKey,
+    sync_entered: tokio::sync::Notify,
+    release_sync: tokio::sync::Notify,
+    sync_mode: Mutex<&'static str>,
+    sync_requests: Mutex<Vec<ReconnectSyncRequest>>,
     feed: Mutex<Vec<CoordinatorFeedItem>>,
     authority: Mutex<VecDeque<Result<Value, (u16, String)>>>,
     projections: Mutex<Vec<usize>>,
     refuse_projections: Mutex<bool>,
+    poll_seconds: Mutex<u64>,
     poll_error: Mutex<Option<(u16, String)>>,
     offline: Mutex<bool>,
     writes: Mutex<Vec<String>>,
@@ -65,6 +70,10 @@ struct FakeCoordinator {
 impl FakeCoordinator {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            sync_entered: Default::default(),
+            release_sync: Default::default(),
+            sync_mode: Mutex::new("ok"),
+            sync_requests: Mutex::default(),
             approvals: Default::default(),
             queries: Default::default(),
             requests: Default::default(),
@@ -74,6 +83,7 @@ impl FakeCoordinator {
             authority: Mutex::new(VecDeque::new()),
             projections: Mutex::new(Vec::new()),
             refuse_projections: Mutex::new(false),
+            poll_seconds: Mutex::new(5),
             poll_error: Mutex::new(None),
             offline: Mutex::new(false),
             writes: Mutex::new(Vec::new()),
@@ -97,6 +107,7 @@ impl FakeCoordinator {
 
 fn envelope(status: u16, body: Value) -> Result<HttpResponse, TransportError> {
     Ok(HttpResponse {
+        reconnect_sync: false,
         status,
         body: serde_json::to_vec(&body).unwrap(),
     })
@@ -151,6 +162,14 @@ impl HttpTransport for FakeCoordinator {
             );
         }
         match (method, path.as_str()) {
+            ("GET", "/v1/coordination/revocation-directives")
+                if *self.sync_mode.lock().unwrap() == "relay" =>
+            {
+                envelope(
+                    200,
+                    json!({"ok":true,"data":{"schema_version":1,"has_more":false,"poll_after_seconds":1,"directives":[relay_directive()]}}),
+                )
+            }
             ("GET", "/v1/coordination/items") => {
                 if let Some((status, code)) = self.poll_error.lock().unwrap().clone() {
                     return envelope(
@@ -171,7 +190,7 @@ impl HttpTransport for FakeCoordinator {
                 let last_seq = feed.iter().map(|item| item.feed_seq).max().unwrap_or(0);
                 envelope(
                     200,
-                    json!({"ok": true, "data": {"items": items, "last_seq": last_seq, "poll_after_seconds": 5}, "meta": {}}),
+                    json!({"ok": true, "data": {"items": items, "last_seq": last_seq, "poll_after_seconds": *self.poll_seconds.lock().unwrap()}, "meta": {}}),
                 )
             }
             ("POST", "/v1/coordination/export-head-challenge") => {
@@ -270,6 +289,15 @@ impl HttpTransport for FakeCoordinator {
                     200,
                     json!({"ok": true, "data": {"results":results}, "meta": {}}),
                 )
+            }
+            ("POST", "/v1/coordination/reconnect-sync") => {
+                let reply = self.complete_sync(body);
+                let hold = matches!(*self.sync_mode.lock().unwrap(), "hold" | "short");
+                if hold {
+                    self.sync_entered.notify_one();
+                    self.release_sync.notified().await;
+                }
+                reply
             }
             ("POST", _) => {
                 if path == "/v1/coordination/approval-requests" {
@@ -492,31 +520,49 @@ async fn a_poll_reads_the_feed_once_and_advances_the_cursor() {
 }
 
 #[tokio::test]
-async fn a_feed_gap_stops_the_poll_and_keeps_the_cursor_at_the_last_read_item() {
+async fn interleaved_feed_positions_advance_and_regressions_fail() {
     let fx = plain(302).await;
     let fake = FakeCoordinator::new();
     attach(&fx, &fake);
-    fake.push_item(item(
-        1,
-        "item-1",
-        FeedItemType::PolicyRevision,
-        "unit-other",
-        json!({}),
-    ));
-    fake.push_item(item(
-        3,
-        "item-3",
-        FeedItemType::PolicyRevision,
-        "unit-other",
-        json!({}),
-    ));
     let service = fx.h.runtime.coordinator().unwrap();
-    let refused = service
-        .poll_once(&principal(COORDINATOR_ADAPTER))
-        .await
-        .unwrap_err();
-    assert_eq!(reason_of(refused), ReasonCode::CoordinatorUnavailable);
-    assert_eq!(service.status(&principal(1002)).await.unwrap().cursor, 1);
+    let peer = principal(COORDINATOR_ADAPTER);
+    for seq in [1, 4, 9] {
+        fake.push_item(item(
+            seq,
+            &format!("item-{seq}"),
+            FeedItemType::PolicyRevision,
+            "unit-other",
+            json!({}),
+        ));
+        assert_eq!(service.poll_once(&peer).await.unwrap().cursor, seq);
+        let bytes = format!(
+            r#"{{"created_at":1700000000,"feed_seq":{seq},"item_id":"item-{seq}","item_type":"policy_revision","payload":{{}},"unit_id":"unit-other"}}"#
+        );
+        assert_eq!(
+            fx.h.admin
+                .read(|tx| tx.coordinator_head("coordinator-1"))
+                .unwrap(),
+            (
+                seq,
+                format!("sha-256:{}", hex::encode(Sha256::digest(bytes)))
+            )
+        );
+    }
+    fake.replay_from_start();
+    for seq in [9, 4] {
+        *fake.feed.lock().unwrap() = vec![item(
+            seq,
+            "other",
+            FeedItemType::PolicyRevision,
+            "unit-other",
+            json!({}),
+        )];
+        assert_eq!(
+            reason_of(service.poll_once(&peer).await.unwrap_err()),
+            ReasonCode::IdempotencyConflict
+        );
+        assert_eq!(service.status(&principal(1002)).await.unwrap().cursor, 9);
+    }
 }
 
 #[tokio::test]
@@ -1149,7 +1195,7 @@ async fn requests_are_submitted_only_for_a_task_of_this_coordinator() {
 }
 
 #[tokio::test]
-async fn a_replay_below_the_cursor_needs_an_exact_stored_record() {
+async fn even_an_exact_replay_is_rejected() {
     let fx = plain(326).await;
     let fake = FakeCoordinator::new();
     attach(&fx, &fake);
@@ -1169,13 +1215,26 @@ async fn a_replay_below_the_cursor_needs_an_exact_stored_record() {
     let replay = service
         .poll_once(&principal(COORDINATOR_ADAPTER))
         .await
-        .unwrap();
-    assert_eq!((replay.cursor, replay.imported), (1, 0));
+        .unwrap_err();
+    assert_eq!(reason_of(replay), ReasonCode::IdempotencyConflict);
+    fake.feed.lock().unwrap().clear();
 
     // The cursor moves past item two without a stored record of it.
     let now = at("2026-12-06T10:00:00.000+00:00");
     fx.h.admin
-        .immediate(|tx| tx.advance_coordinator_cursor("coordinator-1", 2, now))
+        .immediate(|tx| {
+            tx.advance_coordinator_cursor(
+                "coordinator-1",
+                &item(
+                    2,
+                    "item-2",
+                    FeedItemType::PolicyRevision,
+                    "unit-other",
+                    json!({}),
+                ),
+                now,
+            )
+        })
         .unwrap();
     fake.push_item(item(
         2,
@@ -1307,6 +1366,13 @@ fn signed_assertion(challenge: &str, counter: u32, flip: bool) -> Value {
 
 #[tokio::test]
 async fn imported_root_scopes_subtree_commands_and_replay() {
+    exercise_subtree(false).await;
+}
+#[tokio::test]
+async fn expired_revocation_after_counter_resync_precedes_fence_open() {
+    exercise_subtree(true).await;
+}
+async fn exercise_subtree(reconnect: bool) {
     use task_runtime_core::records::grant::{DelegatedApproval, Delegation};
     use task_runtime_runtime::delegation::ChildRequest;
     let fx = support::world(
@@ -1371,6 +1437,69 @@ async fn imported_root_scopes_subtree_commands_and_replay() {
         )
         .await
         .unwrap();
+    if reconnect {
+        rt.enable_reconnect_sync(sync_policy()).unwrap();
+        rt.reset_coordinator_cursor_fenced("coordinator-1").unwrap();
+        assert!(fx
+            .h
+            .admin
+            .read(|tx| tx.require_current_import(&g.grant_id, None))
+            .is_err());
+        assert_eq!(svc.poll_once(&peer).await.unwrap().applied, 1);
+        fx.h.admin
+            .read(|tx| tx.require_current_import(&g.grant_id, None))
+            .unwrap();
+        assert_eq!(
+            svc.list_credentials(&principal(ACCEPTOR)).await.unwrap()[0].sign_count,
+            1
+        );
+        rt.coordinator_disconnected();
+        assert!(rt.reconnect_fence_closed());
+        fake.push_item(item(2,"expired",FeedItemType::GrantSubtreeRevocation,unit,json!({"target_grant_id":child.grant_id,"root_grant_request_id":"request","command_id":"expired","exp_unix":1})));
+        *fake.sync_mode.lock().unwrap() = "hold";
+        let mut drain = std::pin::pin!(svc.poll_once(&peer));
+        tokio::select! {
+            r=&mut drain=>panic!("unexpected completion {r:?}"),
+            _=fake.sync_entered.notified()=>{}
+        }
+        assert!(rt.reconnect_fence_closed());
+        assert!(fx.h.admin.read(|tx| tx.check_lineage(&child)).is_err());
+        fake.release_sync.notify_one();
+        assert_eq!(drain.await.unwrap().applied, 1);
+        *fake.sync_mode.lock().unwrap() = "ok";
+        assert!(fx.h.admin.read(|tx| tx.check_lineage(&child)).is_err());
+        assert!(!rt.reconnect_fence_closed());
+        rt.coordinator_disconnected();
+        rt.reset_coordinator_cursor_fenced("coordinator-1").unwrap();
+        let changed = task_runtime_core::coordinator::GrantDecisionStatementV1 {
+            valid_until: Some(2000000000),
+            ..approval
+        };
+        let challenge = statement_challenge(&changed).unwrap();
+        *fake.feed.lock().unwrap() = vec![
+            item(
+                1,
+                "changed",
+                FeedItemType::GrantDecision,
+                unit,
+                json!({"tenant_id":TENANT,"grant_request_id":"request","decision":"approve","credential_id":"cred-1","valid_until":2000000000,"assertion":signed_assertion(&challenge,2,false)}),
+            ),
+            cancel_item(2, unit),
+        ];
+        let report = svc.poll_once(&peer).await.unwrap();
+        assert_eq!((report.rejected, report.applied, report.cursor), (1, 1, 2));
+        assert!(fx
+            .h
+            .admin
+            .read(|tx| tx.require_current_import(&g.grant_id, None))
+            .is_err());
+        rt.coordinator_disconnected();
+        fake.push_item(item(3,"refused",FeedItemType::GrantSubtreeRevocation,unit,json!({"target_grant_id":g.grant_id,"root_grant_request_id":"wrong","command_id":"bad","exp_unix":1})));
+        assert!(svc.poll_once(&peer).await.is_err());
+        assert!(rt.reconnect_sync().await.is_err());
+        assert!(rt.reconnect_fence_closed());
+        return;
+    }
     let command = json!({"target_grant_id":child.grant_id,"root_grant_request_id":"request","command_id":"command","exp_unix":r.expires_at.unix_seconds()});
     let mut forged = command.clone();
     forged["root_grant_request_id"] = json!("other");
@@ -2309,4 +2438,631 @@ async fn missing_capability_blocks_challenges_but_idle_nodes_probe() {
             before + usize::from(!caps.is_empty())
         );
     }
+}
+
+use task_runtime_core::coordinator::{
+    PinnedSyncAttestationKey, ReconnectSyncConfig, ReconnectSyncRequest, SyncAttestation,
+    EMPTY_FEED_HEAD,
+};
+fn sync_policy() -> ReconnectSyncConfig {
+    ReconnectSyncConfig {
+        tenant_id: TENANT.into(),
+        installation_id: "node-a".into(),
+        coordinator_sync_attestation_keys: vec![PinnedSyncAttestationKey {
+            kid: "sync".into(),
+            public_key: SigningKey::from_bytes(&[88; 32]).verifying_key().to_bytes(),
+        }],
+        revoked_sync_attestation_kids: Default::default(),
+        other_role_keys: vec![],
+        revocation_keys: vec![],
+    }
+}
+impl FakeCoordinator {
+    fn complete_sync(&self, body: &[u8]) -> Result<HttpResponse, TransportError> {
+        let request: ReconnectSyncRequest = serde_json::from_slice(body).unwrap();
+        assert_eq!(request.reconnect_nonce.len(), 32);
+        assert_eq!(request.installation_id, "node-a");
+        self.sync_requests.lock().unwrap().push(request.clone());
+        let mode = *self.sync_mode.lock().unwrap();
+        let mut a = SyncAttestation {
+            alg: "ed25519".into(),
+            kid: "sync".into(),
+            tenant_id: TENANT.into(),
+            installation_id: "node-a".into(),
+            reconnect_nonce: request.reconnect_nonce,
+            feed_cursor: request.last_feed_cursor,
+            feed_head_digest: request.last_feed_head_digest,
+            active_directive_digests: vec![],
+            completed_at_ms: 1000,
+            valid_until_ms: 61000,
+        };
+        match mode {
+            "404" => {
+                return envelope(
+                    404,
+                    json!({"ok":false,"error":{"code":"COORDINATOR_REFUSED","retryable":false}}),
+                )
+            }
+            "short" => a.valid_until_ms = 2000,
+            "too_many" => a.active_directive_digests = vec![EMPTY_FEED_HEAD.into(); 101],
+            "diverged" | "behind" | "wrong_node" | "wrong_nonce" => {
+                if mode == "wrong_node" {
+                    a.installation_id = "other".into();
+                }
+                if mode == "wrong_nonce" {
+                    a.reconnect_nonce = "0".repeat(32);
+                }
+                return envelope(
+                    200,
+                    json!({"ok":true,"data":{"status":"sync_required","schema_version":1,"installation_id":a.installation_id,"reconnect_nonce":a.reconnect_nonce,"poll_after_seconds":2,"required_feed_cursor":if mode=="behind"{0}else{a.feed_cursor},"required_feed_head_digest":EMPTY_FEED_HEAD}}),
+                );
+            }
+            "tenant" => a.tenant_id = support::OTHER_ORG.into(),
+            "installation" => a.installation_id = "node-b".into(),
+            "nonce" => a.reconnect_nonce = "0".repeat(32),
+            "head" => a.feed_head_digest = format!("sha-256:{}", "a".repeat(64)),
+            "cursor" => a.feed_cursor += 1,
+            "relay" => a.active_directive_digests.push(
+                relay_directive()
+                    .directive_digest(&|p| Sha256::digest(p).into())
+                    .unwrap()
+                    .to_oags_string(),
+            ),
+            "missing" => a.active_directive_digests.push(EMPTY_FEED_HEAD.into()),
+            "backwards" => a.valid_until_ms = 999,
+            "long" => a.valid_until_ms += 1,
+            "unknown" => a.kid = "another".into(),
+            "algorithm" => a.alg = "other".into(),
+            _ => {}
+        }
+        let key = SigningKey::from_bytes(&[if mode == "bad" { 89 } else { 88 }; 32]);
+        let sig = url_encode(&key.sign(&a.signing_bytes().unwrap()).to_bytes());
+        let mut r = envelope(
+            200,
+            json!({"ok":true,"data":{"status":"completed","schema_version":1,"attestation":a,"sig_b64url":sig}}),
+        )?;
+        if mode == "duplicate" {
+            r.body = String::from_utf8(r.body)
+                .unwrap()
+                .replace(r#""kid":"sync""#, r#""kid":"sync","kid":"sync""#)
+                .into_bytes();
+        }
+        Ok(r)
+    }
+}
+
+#[tokio::test]
+async fn reconnect_requires_valid_pinned_completion_and_only_blocks_imported_work() {
+    let fx = coordinated(3901, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    let mut invalid = sync_policy();
+    invalid.installation_id = "node/1".into();
+    assert!(rt.enable_reconnect_sync(invalid).is_err());
+    let mut policy = sync_policy();
+    policy.other_role_keys = policy.coordinator_sync_attestation_keys.clone();
+    policy.other_role_keys[0].kid = "compiler".into();
+    assert!(rt.enable_reconnect_sync(policy).is_err());
+    for key in [
+        [0; 32],
+        [255; 32],
+        SigningKey::from_bytes(&SEED).verifying_key().to_bytes(),
+    ] {
+        let mut policy = sync_policy();
+        policy.coordinator_sync_attestation_keys[0].public_key = key;
+        assert!(rt.enable_reconnect_sync(policy).is_err());
+    }
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    let attempt = fx.approved().await;
+    assert_eq!(
+        fx.dispatch(&attempt).await.unwrap_err().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert_eq!(fx.h.target.sent(), 0);
+    for mode in [
+        "404",
+        "tenant",
+        "installation",
+        "nonce",
+        "head",
+        "cursor",
+        "backwards",
+        "too_many",
+        "long",
+        "unknown",
+        "algorithm",
+        "bad",
+        "duplicate",
+        "missing",
+    ] {
+        *fake.sync_mode.lock().unwrap() = mode;
+        let err = rt.reconnect_sync().await.unwrap_err();
+        assert_eq!(
+            err.reason_code,
+            if matches!(mode, "404" | "duplicate" | "missing") {
+                ReasonCode::CoordinatorUnavailable
+            } else {
+                ReasonCode::CoordinatorAuthRejected
+            },
+            "{mode}"
+        );
+        assert!(rt.reconnect_fence_closed());
+    }
+    let db = rusqlite::Connection::open(fx.h.dir.path().join("store.db")).unwrap();
+    db.execute("INSERT INTO applied_revocation_directives(tenant_id,directive_digest,directive_id,revocation_epoch,authority_key_id,scope_kind,cutoff_at_ms,reason_code,source,status,applied_at_ms) VALUES(?,?,'d',1,'k','tenant_all_active_sessions',1,'stop','coordinator_relay','applying',1)",[TENANT,EMPTY_FEED_HEAD]).unwrap();
+    assert!(rt.reconnect_sync().await.is_err());
+    assert!(rt.reconnect_fence_closed());
+    db.execute(
+        "UPDATE applied_revocation_directives SET status='applied'",
+        [],
+    )
+    .unwrap();
+    let receipts = || fx.h.admin.read(|tx| tx.neuron_receipts()).unwrap();
+    let before = receipts();
+    rt.reconnect_sync().await.unwrap();
+    assert!(!rt.reconnect_fence_closed());
+    assert_eq!(before, receipts());
+    let nonce: String = db
+        .query_row(
+            "SELECT reconnect_nonce FROM coordinator_fence_open_events",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let requests = fake.sync_requests.lock().unwrap().clone();
+    assert_eq!(requests.last().unwrap().reconnect_nonce, nonce);
+    assert!(requests
+        .windows(2)
+        .all(|r| r[0].reconnect_nonce != r[1].reconnect_nonce));
+    assert!(rt.reset_coordinator_cursor_fenced("coordinator-1").is_err());
+    fx.dispatch(&attempt).await.unwrap();
+    assert_eq!(fx.h.target.sent(), 1);
+    rt.coordinator_disconnected();
+    assert!(rt.reconnect_fence_closed());
+
+    let local = plain(3902).await;
+    attach(&local, &fake);
+    let mut policy = sync_policy();
+    policy.revoked_sync_attestation_kids.insert("sync".into());
+    local.h.runtime.enable_reconnect_sync(policy).unwrap();
+    *fake.sync_mode.lock().unwrap() = "ok";
+    assert_eq!(
+        local
+            .h
+            .runtime
+            .reconnect_sync()
+            .await
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::CoordinatorAuthRejected
+    );
+    local.dispatch(&local.approved().await).await.unwrap();
+    assert_eq!(local.h.target.sent(), 1);
+    assert!(local.h.runtime.reconnect_fence_closed());
+}
+
+#[tokio::test]
+async fn reconnect_reset_is_scoped_and_needs_a_new_drain() {
+    let fx = coordinated(3903, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    let peer = principal(COORDINATOR_ADAPTER);
+    let service = rt.coordinator().unwrap();
+    fake.push_item(item(
+        9,
+        "before",
+        FeedItemType::PolicyRevision,
+        "unit",
+        json!({}),
+    ));
+    service.poll_once(&peer).await.unwrap();
+    let attempt = fx.approved().await;
+    let root = attempt.grant_ref.id.as_str();
+    let db = rusqlite::Connection::open(fx.h.dir.path().join("store.db")).unwrap();
+    db.execute("INSERT INTO coordinator_grant_origins(coordinator_id,grant_request_id,task_id,root_grant_id) VALUES('coordinator-1','r',?,?)",[attempt.task_id.as_str(),root]).unwrap();
+    db.execute("INSERT INTO coordinator_consumed_decisions VALUES('coordinator-1','GrantDecisionStatementV1','r','before','now')",[]).unwrap();
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    for mode in ["wrong_node", "wrong_nonce"] {
+        *fake.sync_mode.lock().unwrap() = mode;
+        assert_eq!(
+            rt.reconnect_sync().await.unwrap_err().reason_code,
+            ReasonCode::CoordinatorAuthRejected
+        );
+        assert_eq!(
+            fx.h.admin
+                .read(|tx| tx.coordinator_cursor("coordinator-1"))
+                .unwrap(),
+            9
+        );
+    }
+    db.execute_batch(
+        "CREATE TRIGGER fail_reset BEFORE UPDATE OF feed_seq ON coordinator_cursors
+        BEGIN SELECT RAISE(ABORT,'stop reset'); END;",
+    )
+    .unwrap();
+    assert!(rt.reset_coordinator_cursor_fenced("coordinator-1").is_err());
+    db.execute_batch("DROP TRIGGER fail_reset;").unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT quarantined FROM coordinator_grant_origins",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(fx
+        .h
+        .admin
+        .read(|tx| tx.find_imported_item("coordinator-1", "before"))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM coordinator_consumed_decisions",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    *fake.sync_mode.lock().unwrap() = "diverged";
+    assert_eq!(service.poll_once(&peer).await.unwrap().cursor, 0);
+    assert!(rt.reconnect_fence_closed());
+    assert_eq!(
+        fx.h.admin
+            .read(|tx| tx.coordinator_head("coordinator-1"))
+            .unwrap(),
+        (0, EMPTY_FEED_HEAD.into())
+    );
+    for table in [
+        "coordinator_consumed_decisions",
+        "coordinator_imported_items",
+        "coordinator_fence_open_events",
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert!(rt.reconnect_sync().await.is_err());
+    assert!(rt.reconnect_fence_closed());
+    *fake.feed.lock().unwrap() = vec![item(
+        9,
+        "after",
+        FeedItemType::PolicyRevision,
+        "unit",
+        json!({}),
+    )];
+    *fake.sync_mode.lock().unwrap() = "ok";
+    assert_eq!(service.poll_once(&peer).await.unwrap().cursor, 9);
+    assert!(!rt.reconnect_fence_closed());
+    assert_eq!(
+        fx.dispatch(&attempt).await.unwrap_err().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert_eq!(fx.h.target.sent(), 0);
+    service
+        .accept_credential(&principal(ACCEPTOR), &acceptance("local:operator-1"))
+        .await
+        .unwrap();
+    let statement = task_runtime_core::coordinator::GrantDecisionStatementV1 {
+        statement_kind: "GrantDecisionStatementV1",
+        tenant_id: TENANT.into(),
+        unit_id: attempt.task_id.to_string(),
+        grant_request_id: "r".into(),
+        decision: StatementDecision::Approve,
+        valid_until: None,
+    };
+    let challenge = statement_challenge(&statement).unwrap();
+    fake.push_item(item(12,"fresh",FeedItemType::GrantDecision,attempt.task_id.as_str(),json!({"tenant_id":TENANT,"grant_request_id":"r","decision":"approve","credential_id":"cred-1","assertion":signed_assertion(&challenge,1,false)})));
+    assert_eq!(service.poll_once(&peer).await.unwrap().applied, 1);
+    fx.dispatch(&attempt).await.unwrap();
+    assert_eq!(fx.h.target.sent(), 1);
+    rt.coordinator_disconnected();
+    *fake.sync_mode.lock().unwrap() = "behind";
+    rt.reconnect_sync().await.unwrap();
+    assert!(rt.reconnect_fence_closed());
+    assert_eq!(
+        fx.h.admin
+            .read(|tx| tx.coordinator_cursor("coordinator-1"))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn disconnect_after_preflight_stops_the_first_send() {
+    let fx = coordinated(3904, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = fx.h.runtime.clone();
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    rt.reconnect_sync().await.unwrap();
+    let a = fx.approved().await;
+    fx.h.secrets
+        .resolve_hook
+        .arm(1, move || rt.coordinator_disconnected());
+    let receipt = fx.dispatch(&a).await.unwrap();
+    assert_eq!(
+        receipt.outcome_reason_code,
+        Some(ReasonCode::CoordinatorUnavailable)
+    );
+    assert_eq!(fx.h.target.sent(), 0);
+    assert!(fx.h.runtime.reconnect_fence_closed());
+}
+
+fn relay_directive() -> neuronedge_os_types::RevocationDirectiveV1 {
+    use neuronedge_os_types::*;
+    let now = at(support::NOW).unix_ms();
+    let mut d = RevocationDirectiveV1 {
+        schema_version: 1,
+        directive_id: format!("rdir_{:032x}", 1),
+        tenant_id: TenantId::parse(TENANT).unwrap(),
+        revocation_epoch: 1,
+        scope: RevocationScopeV1::TenantAllActiveSessions {},
+        target_installation_id: None,
+        issued_at_ms: now,
+        expires_at_ms: now + 3_600_000,
+        reason_code: RevocationReasonCode::IncidentContainment,
+        authority_key_id: "ops".into(),
+        signature_hex: String::new(),
+    };
+    d.signature_hex = hex::encode(
+        SigningKey::from_bytes(&[77; 32])
+            .sign(&d.signing_payload().unwrap())
+            .to_bytes(),
+    );
+    d
+}
+
+#[tokio::test]
+async fn verified_relay_is_durably_applied_before_a_fresh_challenge() {
+    let (h, _, _, _) = hardware::setup(false, None);
+    let fake = FakeCoordinator::new();
+    attach_host(&h, &fake);
+    let rt = &h.runtime;
+    for seed in [8, 10, 30, 31] {
+        let mut invalid = sync_policy();
+        invalid.coordinator_sync_attestation_keys[0].public_key = hardware::public(seed);
+        assert!(rt.enable_reconnect_sync(invalid).is_err());
+    }
+    let mut policy = sync_policy();
+    policy.revocation_keys.push(PinnedSyncAttestationKey {
+        kid: "ops".into(),
+        public_key: hardware::public(77),
+    });
+    rt.enable_reconnect_sync(policy).unwrap();
+    *fake.sync_mode.lock().unwrap() = "relay";
+    rt.reconnect_sync().await.unwrap();
+    let d = relay_directive();
+    let digest = d.directive_digest(&|p| Sha256::digest(p).into()).unwrap();
+    let claim = h
+        .admin
+        .get_applied_revocation_directive(&d.tenant_id, &digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.status, "applied");
+    assert!(claim.receipt_seq.is_some());
+    assert!(!rt.reconnect_fence_closed());
+    {
+        let requests = fake.sync_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0].reconnect_nonce, requests[1].reconnect_nonce);
+    }
+    h.clock.set(at(support::NOW).plus_seconds(30), 0, 1);
+    assert!(rt.reconnect_sync().await.is_err());
+    assert!(rt.reconnect_fence_closed());
+}
+
+#[tokio::test]
+async fn upgrade_resets_before_any_invalid_challenge() {
+    let fx = plain(3905).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    let svc = rt.coordinator().unwrap();
+    let peer = principal(COORDINATOR_ADAPTER);
+    fake.push_item(item(
+        7,
+        "old",
+        FeedItemType::PolicyRevision,
+        "unit",
+        json!({}),
+    ));
+    svc.poll_once(&peer).await.unwrap();
+    let db = rusqlite::Connection::open(fx.h.dir.path().join("store.db")).unwrap();
+    db.execute(
+        "UPDATE coordinator_cursors SET last_feed_head_digest=?",
+        [EMPTY_FEED_HEAD],
+    )
+    .unwrap();
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    assert!(rt.reconnect_sync().await.is_err());
+    assert!(fake.sync_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        fx.h.admin
+            .read(|tx| tx.coordinator_head("coordinator-1"))
+            .unwrap(),
+        (0, EMPTY_FEED_HEAD.into())
+    );
+    assert_eq!(svc.poll_once(&peer).await.unwrap().applied, 1);
+    assert!(!rt.reconnect_fence_closed());
+    assert_ne!(
+        fake.sync_requests.lock().unwrap()[0].last_feed_head_digest,
+        EMPTY_FEED_HEAD
+    );
+}
+
+#[tokio::test]
+async fn boot_elapsed_and_superseded_replies_cannot_open() {
+    let fx = plain(3906).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    for (mode, elapsed) in [("short", 2), ("hold", 0), ("short", 1)] {
+        *fake.sync_mode.lock().unwrap() = mode;
+        let mut pending = std::pin::pin!(rt.reconnect_sync());
+        tokio::select! {biased; r=&mut pending=>panic!("unexpected completion {r:?}"), _=fake.sync_entered.notified()=>{}}
+        if mode == "hold" {
+            *fake.sync_mode.lock().unwrap() = "bad";
+            assert!(rt.reconnect_sync().await.is_err());
+        } else {
+            let seconds = if elapsed == 1 { 3 } else { 2 };
+            fx.h.clock
+                .set(at(support::NOW).plus_seconds(seconds), seconds * 1000, 1);
+        }
+        fake.release_sync.notify_one();
+        let result = pending.await;
+        if elapsed == 2 {
+            assert_eq!(
+                result.unwrap_err().reason_code,
+                ReasonCode::CoordinatorAuthRejected
+            )
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(rt.reconnect_fence_closed(), elapsed != 1);
+    }
+}
+#[tokio::test]
+async fn workspace_start_and_resume_require_sync_only_for_imported_tasks() {
+    let fx = plain(3907).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    let issuer = principal(ISSUER);
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    for (n, refs) in [
+        (3908, vec![]),
+        (3909, vec![coordinator_ref("coordinator-1")]),
+    ] {
+        let task = created_task(&fx, n, refs).await;
+        rt.issue_grant(&issuer, &task.task_id, support::grant_request(n, n))
+            .await
+            .unwrap();
+    }
+    let _local = rt.start_task(&issuer, &task_id(3908)).await.unwrap();
+    let id = task_id(3909);
+    assert_eq!(
+        rt.start_task(&issuer, &id).await.err().unwrap().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert_eq!(fx.h.task(&id).unwrap().state, TaskState::Ready);
+    rt.reconnect_sync().await.unwrap();
+    let _local_lane = fx.lanes.take_lane();
+    let started = rt.start_task(&issuer, &id).await.unwrap();
+    fake.answer_authority(Ok(
+        json!({"decision":"deny","retryable":true,"reason_code":"LATER","valid_until":null}),
+    ));
+    let query = AuthorityQuery {
+        unit_id: id.to_string(),
+        grant_request_id: None,
+        approval_id: None,
+        core_digest: None,
+    };
+    rt.coordinator()
+        .unwrap()
+        .preflight_authority(&principal(COORDINATOR_ADAPTER), &id, &query)
+        .await
+        .unwrap();
+    assert!(rt.reconnect_fence_closed());
+    let _imported_lane = fx.lanes.take_lane();
+    assert_eq!(
+        started.run.await.unwrap().unwrap().state,
+        TaskState::PausedDependency
+    );
+    assert_eq!(
+        rt.resume_task(&issuer, &id)
+            .await
+            .err()
+            .unwrap()
+            .reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    rt.reconnect_sync().await.unwrap();
+    assert_eq!(
+        rt.resume_task(&issuer, &id).await.unwrap().task.run_epoch,
+        2
+    );
+}
+#[tokio::test]
+async fn silent_loss_blocks_dispatch_before_another_exchange() {
+    let fx = coordinated(3910, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    rt.reconnect_sync().await.unwrap();
+    let a = fx.approved().await;
+    fx.h.clock.set(at(support::NOW).plus_seconds(31), 31_000, 1);
+    assert_eq!(
+        fx.dispatch(&a).await.unwrap_err().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert!(rt.reconnect_fence_closed());
+    assert!(fake.queries.lock().unwrap().is_empty());
+    assert_eq!(fx.h.target.sent(), 0);
+}
+
+#[tokio::test]
+async fn reconnect_poll_interval_allows_imports_until_the_health_limit() {
+    let fx = coordinated(3911, "coordinator-1").await;
+    let fake = FakeCoordinator::new();
+    *fake.poll_seconds.lock().unwrap() = 10;
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    rt.coordinator()
+        .unwrap()
+        .poll_once(&principal(COORDINATOR_ADAPTER))
+        .await
+        .unwrap();
+    let a = fx.approved().await;
+    fx.h.clock.set(at(support::NOW).plus_seconds(5), 5000, 1);
+    assert!(!rt.reconnect_fence_closed());
+    fx.dispatch(&a).await.unwrap();
+    assert_eq!(fx.h.target.sent(), 1);
+    // Dispatch refreshed health at five seconds.
+    fx.h.clock.set(at(support::NOW).plus_seconds(30), 30000, 1);
+    assert!(!rt.reconnect_fence_closed());
+    fx.h.clock.set(at(support::NOW).plus_seconds(31), 31000, 1);
+    assert!(rt.reconnect_fence_closed());
+}
+
+#[tokio::test]
+async fn reconnect_failed_sync_still_flushes_freeze() {
+    let fx = plain(3912).await;
+    let fake = FakeCoordinator::new();
+    attach(&fx, &fake);
+    let rt = &fx.h.runtime;
+    rt.enable_reconnect_sync(sync_policy()).unwrap();
+    *fake.sync_mode.lock().unwrap() = "404";
+    let service = rt.coordinator().unwrap();
+    service
+        .queue_projection(&ProjectionEvent {
+            event_id: "freeze".into(),
+            unit_id: task_id(3912).to_string(),
+            event_type: "action_uncertain".into(),
+            summary: "freeze".into(),
+            action_id: None,
+            reconciliation_state: Some("ReconcileNeeded".into()),
+            content_digest: None,
+            recorded_at: 1_700_000_000,
+            metadata: None,
+        })
+        .unwrap();
+    let peer = principal(COORDINATOR_ADAPTER);
+    assert_eq!(
+        service.poll_once(&peer).await.unwrap_err().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert!(rt.reconnect_fence_closed());
+    assert_eq!(*fake.projections.lock().unwrap(), vec![1]);
+    assert_eq!(service.flush_projections(&peer).await.unwrap(), 0);
 }

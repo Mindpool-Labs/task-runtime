@@ -38,6 +38,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         17,
         include_str!("../migrations/0017_revocation_directives.sql"),
     ),
+    (
+        18,
+        include_str!("../migrations/0018_coordinator_reconnect_sync.sql"),
+    ),
 ];
 
 /// Applies every migration newer than the database's `user_version`.

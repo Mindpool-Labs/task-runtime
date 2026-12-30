@@ -20,6 +20,7 @@ pub use containment::{
     SinkholeQuotaLimits, TaskQuarantineRecord,
 };
 pub mod coordinator;
+mod reconnect;
 pub use coordinator::DefenseTelemetryDelivery;
 pub mod defense;
 pub use defense::*;

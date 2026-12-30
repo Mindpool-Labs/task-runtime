@@ -132,6 +132,7 @@ pub struct ActiveMotionEnvelope {
     last: u64,
     boot: u64,
     limiting_bound_cause: StopReason,
+    generation: Option<u64>,
     coordinator: Option<String>,
     pose: Option<TrustedPoseV1>,
     emitted: u64,
@@ -418,6 +419,7 @@ impl Runtime {
             last: 0,
             boot: anchor.boot_generation,
             limiting_bound_cause: StopReason::EnvelopeTtl,
+            generation: window.and_then(|w| w.generation),
             coordinator: window.and_then(|_| {
                 self.inner
                     .coordinator
@@ -592,7 +594,14 @@ impl Runtime {
             // callback runs under that guard, even on the first poll.
             let first = gate.is_some();
             drop(gate.take());
-            let result = std::future::Future::poll(send.as_mut(), cx);
+            let result = {
+                let _fence = if first {
+                    self.dispatch_fence(window.and_then(|w| w.generation))?
+                } else {
+                    None
+                };
+                std::future::Future::poll(send.as_mut(), cx)
+            };
             if first {
                 let pending = {
                     let mut e = lock(&slot);
@@ -609,6 +618,16 @@ impl Runtime {
             .await
             .ok()
             .and_then(std::result::Result::ok);
+        if !lock(&slot).open_handed_off {
+            opening.0 = None;
+            self.stop_if_present(task_id, StopReason::CoordinatorUnavailable);
+            self.motion_receipt(
+                &marked,
+                MotionOutcome::unsent(StopReason::CoordinatorUnavailable),
+            )
+            .await?;
+            return Err(from_reason(ReasonCode::CoordinatorUnavailable));
+        }
         let end = self.time().ok();
         let accepted = ack
             .as_ref()
@@ -895,6 +914,7 @@ impl Runtime {
             return Err(from_reason(CLOSED));
         }
         let reading = self.time();
+        let mut local_only_stop = false;
         let result = (|| {
             use StopReason::*;
             if !self.motion_gate_active() {
@@ -908,16 +928,24 @@ impl Runtime {
             if elapsed >= e.open.stop_trigger_offset_ms {
                 return Err(e.limiting_bound_cause);
             }
-            let health = controller.health_stop(&e).ok_or(CoordinatorUnavailable)?;
+            if !controller.audit.has_capacity() {
+                return Err(AuditStorageExhausted);
+            }
+            let _fence = self.try_dispatch_fence(e.generation).map_err(|err| {
+                local_only_stop = matches!(err, crate::reconnect::FenceError::Contended);
+                CoordinatorUnavailable
+            })?;
+            let health = controller.health_stop(&e).ok_or_else(|| {
+                local_only_stop = true;
+                CoordinatorUnavailable
+            })?;
             if elapsed >= health {
+                local_only_stop = true;
                 return Err(CoordinatorUnavailable);
             }
 
             if elapsed - e.last >= e.action.max_hold_ms {
                 return Err(HoldExpired);
-            }
-            if !controller.audit.has_capacity() {
-                return Err(AuditStorageExhausted);
             }
             if e.emitted >= e.action.max_setpoints || e.emitted >= MAX_MOTION_SEQ {
                 return Err(MaxSetpoints);
@@ -956,6 +984,14 @@ impl Runtime {
         match result {
             Ok(cmd) => Ok(cmd),
             Err(reason) => {
+                if !local_only_stop
+                    && matches!(
+                        reason,
+                        StopReason::CoordinatorUnavailable | StopReason::ClockFault
+                    )
+                {
+                    self.disarm_fence();
+                }
                 if proposal.is_some() {
                     e.rejected += 1;
                 }

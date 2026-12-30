@@ -111,6 +111,8 @@ pub(crate) struct Inner {
     pub(crate) export_head_anchor_denied_until: std::sync::atomic::AtomicU64,
     pub(crate) anchor_lock: tokio::sync::Mutex<()>,
     pub(crate) defense_telemetry_until: std::sync::atomic::AtomicU64,
+    pub(crate) disarmed: std::sync::atomic::AtomicBool,
+    pub(crate) reconnect: Mutex<crate::reconnect::Fence>,
     pub(crate) coordinator:
         std::sync::OnceLock<Arc<dyn task_runtime_adapters::traits::CoordinatorClient>>,
 }
@@ -306,6 +308,8 @@ impl Runtime {
                 export_head_anchor_denied_until: Default::default(),
                 anchor_lock: Default::default(),
                 defense_telemetry_until: std::sync::atomic::AtomicU64::new(0),
+                disarmed: Default::default(),
+                reconnect: Default::default(),
                 coordinator: std::sync::OnceLock::new(),
             }),
         })
@@ -419,12 +423,28 @@ impl Runtime {
 
     /// Reads the trusted clock.
     pub(crate) fn time(&self) -> Result<TimeReading, RuntimeError> {
-        let reading = self.inner.adapters.time.now().map_err(from_reason)?;
-        *self
+        let reading = self
+            .inner
+            .adapters
+            .time
+            .now()
+            .inspect_err(|_| self.disarm_fence())
+            .map_err(from_reason)?;
+        let mut last = self
             .inner
             .last_reading
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(reading.clone());
+            .unwrap_or_else(PoisonError::into_inner);
+        // The trusted source rejects clock regressions. Concurrent callers can
+        // publish successful readings out of order after the source returns.
+        let boot_changed = last
+            .as_ref()
+            .is_some_and(|old| old.boot_generation != reading.boot_generation);
+        *last = Some(reading.clone());
+        drop(last);
+        if boot_changed {
+            self.disarm_fence();
+        }
         Ok(reading)
     }
 

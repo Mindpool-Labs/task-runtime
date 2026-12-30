@@ -370,6 +370,15 @@ impl DaemonConfig {
     /// Takes the lock of the state directory, opens the database, and builds the runtime over
     /// the reference adapters.
     pub fn build_runtime(&self) -> Result<Runtime, ConfigError> {
+        let clock: Arc<dyn TrustedTime> = Arc::new(
+            SystemTrustedTime::new(self.max_clock_skew_ms).map_err(|reason| {
+                ConfigError::Build(format!("the system clock is refused: {reason}"))
+            })?,
+        );
+        self.build_with_clock(clock)
+    }
+
+    fn build_with_clock(&self, clock: Arc<dyn TrustedTime>) -> Result<Runtime, ConfigError> {
         let build = |text: String| ConfigError::Build(text);
         let state_dir = &self.runtime.state_dir;
         let lock = StateDirLock::acquire(state_dir).map_err(|failure| build(failure.message))?;
@@ -382,10 +391,6 @@ impl DaemonConfig {
         )
         .and_then(|store| store.with_org_config(self.org_policy.clone()))
         .map_err(|failure| build(format!("the database does not open: {failure:?}")))?;
-        let clock: Arc<dyn TrustedTime> = Arc::new(
-            SystemTrustedTime::new(self.max_clock_skew_ms)
-                .map_err(|reason| build(format!("the system clock is refused: {reason}")))?,
-        );
         let workspace = ProcessWorkspace::new(
             ProcessWorkspaceConfig {
                 guard_command: self.guard_command.clone(),
@@ -498,6 +503,51 @@ impl DaemonConfig {
             .map_err(|failure| build(failure.message))?;
         runtime
             .attach_coordinator(Arc::new(client))
+            .map_err(|failure| build(failure.message))?;
+        if let Some(policy) = settings.reconnect_sync.clone() {
+            self.enable_reconnect_sync(runtime, policy)?;
+        }
+        Ok(())
+    }
+
+    fn enable_reconnect_sync(
+        &self,
+        runtime: &Runtime,
+        mut policy: task_runtime_core::coordinator::ReconnectSyncConfig,
+    ) -> Result<(), ConfigError> {
+        let build = ConfigError::Build;
+        let trust = task_runtime_core::profile::load_trust_source(
+            &std::fs::read(&self.sources.trust).map_err(|e| build(e.to_string()))?,
+        )
+        .map_err(|e| build(e.to_string()))?;
+        if policy.other_role_keys.is_empty() {
+            return Err(build(
+                "declare the other signing roles for reconnect sync".into(),
+            ));
+        }
+        if let Some(c) = &self.mcp {
+            let key = task_runtime_core::profile::validate_public_key(&c.public_key)
+                .map_err(|e| build(e.to_string()))?;
+            policy
+                .other_role_keys
+                .push(task_runtime_core::coordinator::PinnedSyncAttestationKey {
+                    kid: "mcp-catalog".into(),
+                    public_key: key.to_bytes(),
+                });
+        }
+        for (index, publisher) in trust.publishers.into_iter().enumerate() {
+            let key =
+                task_runtime_core::profile::validate_public_key(&publisher.ed25519_public_key_hex)
+                    .map_err(|e| build(e.to_string()))?;
+            policy
+                .other_role_keys
+                .push(task_runtime_core::coordinator::PinnedSyncAttestationKey {
+                    kid: format!("{}#{index}", publisher.publisher),
+                    public_key: key.to_bytes(),
+                });
+        }
+        runtime
+            .enable_reconnect_sync(policy)
             .map_err(|failure| build(failure.message))
     }
 }
@@ -609,6 +659,84 @@ runtime_identity = {{ id = "runtime-a", version = "1.0.0", digest = "sha-256:{ze
         assert_eq!(coordinator.config.coordinator_id, "coordinator-1");
         assert_eq!(coordinator.config.keyid, "request-key-1");
         assert_eq!(coordinator.credential_ref, "coordinator-request-key");
+    }
+
+    #[test]
+    fn reconnect_accepts_rotating_publisher_keys_and_separates_mcp() {
+        use task_runtime_adapters::reference::coordinator::{
+            CoordinatorConfig, HttpCoordinatorClient,
+        };
+        use task_runtime_core::{
+            coordinator::{PinnedSyncAttestationKey, ReconnectSyncConfig},
+            ed25519::SigningKey,
+        };
+
+        let public = |seed| {
+            SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::parse(&sample(""), dir.path()).unwrap();
+        config.runtime.state_dir = dir.path().join("state");
+        let clock = task_runtime_adapters::fakes::clock::TestClock::new(
+            task_runtime_core::instant::Instant::parse("2026-10-31T12:00:00.000+00:00").unwrap(),
+            1000,
+        );
+        let runtime = config.build_with_clock(Arc::new(clock)).unwrap();
+        let client = HttpCoordinatorClient::new(
+            CoordinatorConfig {
+                coordinator_id: "coordinator-1".into(),
+                origin: config.adapters.merge_change.origin.clone(),
+                keyid: "request".into(),
+                timeout_ms: 5000,
+            },
+            &[4; 32],
+            None,
+        )
+        .unwrap();
+        runtime.attach_coordinator(Arc::new(client)).unwrap();
+        config.sources.trust = dir.path().join("trust.json");
+        let publishers = [1, 2].map(|seed| {
+            serde_json::json!({
+                "publisher":"rotating", "ed25519_public_key_hex":hex::encode(public(seed))
+            })
+        });
+        std::fs::write(
+            &config.sources.trust,
+            serde_json::json!({
+                "id":"trust","version":1,"publishers":publishers
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let catalog = |seed| CatalogFile {
+            path: Default::default(),
+            public_key: hex::encode(public(seed)),
+            signature: String::new(),
+            dev: false,
+        };
+        let policy = ReconnectSyncConfig {
+            tenant_id: "org_00000000000000000000000000000001".into(),
+            installation_id: "node".into(),
+            coordinator_sync_attestation_keys: vec![PinnedSyncAttestationKey {
+                kid: "sync".into(),
+                public_key: public(5),
+            }],
+            other_role_keys: vec![PinnedSyncAttestationKey {
+                kid: "pack".into(),
+                public_key: public(6),
+            }],
+            revoked_sync_attestation_kids: Default::default(),
+            revocation_keys: vec![],
+        };
+        config.mcp = Some(catalog(2));
+        assert!(config
+            .enable_reconnect_sync(&runtime, policy.clone())
+            .is_err());
+        config.mcp = Some(catalog(3));
+        config.enable_reconnect_sync(&runtime, policy).unwrap();
+        assert!(runtime.reconnect_fence_closed());
     }
 
     #[test]

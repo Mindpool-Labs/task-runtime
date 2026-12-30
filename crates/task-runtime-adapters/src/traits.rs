@@ -408,6 +408,14 @@ pub trait WorkspaceHandle: Send {
 /// Starts workspaces.
 #[async_trait]
 pub trait WorkspaceAdapter: Send + Sync {
+    /// Prepare immutable files before acquiring dispatch authority.
+    async fn stage_critic(&self, _drive: &ReadOnlyDrive) -> Result<(), ReasonCode> {
+        Ok(())
+    }
+    /// Hand off a previously staged drive.
+    async fn launch_staged_critic(&self, drive: ReadOnlyDrive) -> Result<(), ReasonCode> {
+        self.launch_critic(drive).await
+    }
     /// Launches an isolated Critic with a read-only data drive. Unsupported hosts refuse.
     async fn launch_critic(&self, _drive: ReadOnlyDrive) -> Result<(), ReasonCode> {
         Err(ReasonCode::DependencyUnavailable)
@@ -597,6 +605,29 @@ pub trait TargetStatus: Send + Sync {
 /// decision that it applies on its own.
 #[async_trait]
 pub trait CoordinatorClient: Send + Sync {
+    /// Transport signing identity for role separation.
+    fn request_key(&self) -> Option<(&str, [u8; 32])> {
+        None
+    }
+    /// Whether the latest successful feed or authority exchange advertised sync.
+    fn supports_reconnect_sync(&self) -> bool {
+        false
+    }
+    /// Submit one signed reconnect challenge.
+    async fn reconnect_sync(
+        &self,
+        _request: &task_runtime_core::coordinator::ReconnectSyncRequest,
+    ) -> Result<task_runtime_core::coordinator::ReconnectSyncReply, ReasonCode> {
+        Err(ReasonCode::CoordinatorUnavailable)
+    }
+    /// Submit typed safe state acknowledgements.
+    async fn submit_safe_state_acks(
+        &self,
+        _body: &task_runtime_core::coordinator::SafeStateAcks,
+    ) -> Result<(), ReasonCode> {
+        Err(ReasonCode::CoordinatorUnavailable)
+    }
+
     /// True when successful exchanges use signed requests over verified transport.
     fn authenticated_exchanges(&self) -> bool {
         false
@@ -619,6 +650,13 @@ pub trait CoordinatorClient: Send + Sync {
     async fn submit_approval_request(&self, body: &ApprovalRequestBody) -> Result<(), ReasonCode>;
     /// Submits a grant request.
     async fn submit_grant_request(&self, body: &GrantRequestBody) -> Result<(), ReasonCode>;
+    /// Submit validated edge observations.
+    async fn submit_edge_projections(
+        &self,
+        _events: &[task_runtime_core::coordinator::EdgeProjection],
+    ) -> Result<ProjectionReply, ReasonCode> {
+        Err(ReasonCode::DependencyUnavailable)
+    }
     /// Submits one projection batch.
     async fn submit_projections(
         &self,

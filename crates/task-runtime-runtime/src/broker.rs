@@ -314,6 +314,12 @@ impl Runtime {
             ));
         }
 
+        let root = self.load_grant(&attempt.grant_ref.id)?;
+        self.imported_generation(
+            &task,
+            Some(root.root_id()),
+            attempt.approval_ref.as_ref().map(|r| &r.id),
+        )?;
         self.dispatch_open()?;
         let prepared = match self.prepare(&task, &attempt).await {
             Ok(prepared) => prepared,
@@ -1112,7 +1118,10 @@ impl Runtime {
         mut permit: crate::ledger::SendPermit,
     ) -> Result<ActionReceipt, RuntimeError> {
         permit.online_until = match self.require_online_authority(marked).await {
-            Ok(expiry) => expiry.map(|w| w.wall),
+            Ok(expiry) => {
+                permit.generation = expiry.and_then(|w| w.generation);
+                expiry.map(|w| w.wall)
+            }
             Err(e) => {
                 let _lock = self.ledger_lock().await;
                 self.record_answer(marked, &Answer::not_sent(e.reason_code))?;
@@ -1235,28 +1244,36 @@ impl Runtime {
             Err(e) => return Answer::not_sent(e.reason_code),
             Ok(false) => {}
         }
+        let generation = permit.generation;
         let permit = match permit.consume(marked, self) {
             Ok(p) => p,
             Err(e) => return Answer::not_sent(e),
         };
         if marked.adapter_id == task_runtime_core::motion::EDGE_OBSERVE_ADAPTER {
-            return Answer::success("observation_records", 1);
+            return match self.dispatch_fence(generation) {
+                Ok(_guard) => Answer::success("observation_records", 1),
+                Err(e) => Answer::not_sent(e),
+            };
         }
-        Answer::of(
-            crate::governance::handoff_once(
-                _guard,
-                prepared.adapter.dispatch_with_permit(
-                    &resolved,
-                    marked,
-                    &prepared.reservation.values,
-                    &credential,
-                    permit
-                        .as_ref()
-                        .map(|p| p as &(dyn std::any::Any + Send + Sync)),
-                ),
-            )
-            .await,
+        match crate::governance::handoff_once(
+            self,
+            generation,
+            _guard,
+            prepared.adapter.dispatch_with_permit(
+                &resolved,
+                marked,
+                &prepared.reservation.values,
+                &credential,
+                permit
+                    .as_ref()
+                    .map(|p| p as &(dyn std::any::Any + Send + Sync)),
+            ),
         )
+        .await
+        {
+            Ok(answer) => Answer::of(answer),
+            Err(reason) => Answer::not_sent(reason),
+        }
     }
 
     /// Writes the receipt of an answer, its settlement, and the task, in one transaction.

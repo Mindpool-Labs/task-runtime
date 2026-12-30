@@ -478,6 +478,9 @@ struct Authority(&'static str);
 #[async_trait::async_trait]
 impl HttpTransport for Authority {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if req.path() == "/v1/coordination/reconnect-sync" {
+            return Ok(signed_completion(req.body().unwrap()));
+        }
         assert!(req
             .headers()
             .iter()
@@ -492,6 +495,7 @@ impl HttpTransport for Authority {
             json!({"decision":self.0,"retryable":false,"reason_code":"decision","valid_until":null})
         };
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 200,
             body: serde_json::to_vec(&json!({"ok":true,"data":data,"meta":{}})).unwrap(),
         })
@@ -1685,4 +1689,137 @@ async fn tenant_stop_spares_foreign_motion_and_stops_owned_motion() {
     let stops = receiver.stops.lock().unwrap();
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].payload.stop_reason, Some(StopReason::Cancelled));
+}
+
+#[tokio::test]
+async fn imported_motion_needs_sync() {
+    let (h, _) = harness();
+    coordinator(&h, "allow");
+    start_scoped(&h, 12, true, true).await;
+    let a = propose(&h, 12).await;
+    let receiver = Arc::new(Receiver::default());
+    h.runtime.enable_reconnect_sync(reconnect_policy()).unwrap();
+    let failure = h
+        .runtime
+        .open_motion_envelope(&a.task_id, &a.action_id, receiver.clone(), key())
+        .await
+        .unwrap_err();
+    assert_eq!(failure.reason_code, ReasonCode::CoordinatorUnavailable);
+    assert_eq!(
+        h.task(&a.task_id).unwrap().state,
+        TaskState::PausedDependency
+    );
+    h.runtime.reconnect_sync().await.unwrap();
+    start_scoped(&h, 13, true, true).await;
+    let fresh = propose(&h, 13).await;
+    h.runtime
+        .open_motion_envelope(&fresh.task_id, &fresh.action_id, receiver.clone(), key())
+        .await
+        .unwrap();
+    h.clock.set(at(NOW).plus_seconds(4), 4000, 1);
+    assert!(!h.runtime.reconnect_fence_closed());
+    assert!(h.runtime.check_envelope_timer(&fresh.task_id).is_err());
+    assert!(!h.runtime.reconnect_fence_closed());
+    assert_eq!(
+        receiver.stops.lock().unwrap()[0].payload.stop_reason,
+        Some(StopReason::CoordinatorUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn disconnect_after_dispatch_marker_settles_unsent_open() {
+    let (h, _) = harness();
+    coordinator(&h, "allow");
+    start_scoped(&h, 12, true, true).await;
+    let a = propose(&h, 12).await;
+    h.runtime.enable_reconnect_sync(reconnect_policy()).unwrap();
+    h.runtime.reconnect_sync().await.unwrap();
+    let receiver = Arc::new(Receiver {
+        during_open: Some(Box::new(|| panic!("unexpected open"))),
+        ..Default::default()
+    });
+    let open = h
+        .runtime
+        .open_motion_envelope(&a.task_id, &a.action_id, receiver.clone(), key());
+    let disconnect = async {
+        assert_eq!(h.attempt(&a.action_id).state, ActionState::Dispatching);
+        h.runtime.coordinator_disconnected();
+    };
+    let (result, _) = tokio::join!(biased;open,disconnect);
+    assert_eq!(
+        result.unwrap_err().reason_code,
+        ReasonCode::CoordinatorUnavailable
+    );
+    assert_eq!(h.attempt(&a.action_id).state, ActionState::KnownNoEffect);
+    assert_eq!(
+        h.receipt_of(&a)
+            .unwrap()
+            .usage_settlement
+            .get("motion_setpoints"),
+        0
+    );
+    assert!(h
+        .admin
+        .read(|tx| tx.list_actuator_locks())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn clock_fault_during_open_stop_callback_disarms_imports() {
+    let (h, _) = harness();
+    coordinator(&h, "allow");
+    start_scoped(&h, 12, true, true).await;
+    let a = propose(&h, 12).await;
+    h.runtime.enable_reconnect_sync(reconnect_policy()).unwrap();
+    h.runtime.reconnect_sync().await.unwrap();
+    let rt = h.runtime.clone();
+    let clock = h.clock.clone();
+    let receiver = Arc::new(Receiver {
+        during_open: Some(Box::new(move || {
+            clock.set(at(NOW), 10000, 1);
+            rt.request_stop_envelope(&task_id(12), StopReason::ClockFault)
+                .unwrap();
+        })),
+        ..Default::default()
+    });
+    assert!(h
+        .runtime
+        .open_motion_envelope(&a.task_id, &a.action_id, receiver.clone(), key())
+        .await
+        .is_err());
+    assert!(h.runtime.reconnect_fence_closed());
+    assert_eq!(
+        receiver.stops.lock().unwrap()[0].payload.stop_reason,
+        Some(StopReason::ClockFault)
+    );
+}
+
+#[tokio::test]
+async fn reconnect_contention_stops_only_the_contested_envelope() {
+    let (mut h, _) = harness();
+    let hook = Arc::new(support::Hook::default());
+    h.parts.time = support::ticking(&hook)(h.clock.clone());
+    h.runtime = h.restart();
+    coordinator(&h, "allow");
+    start_scoped(&h, 12, true, true).await;
+    let a = propose(&h, 12).await;
+    let rt = h.runtime.clone();
+    rt.enable_reconnect_sync(reconnect_policy()).unwrap();
+    rt.reconnect_sync().await.unwrap();
+    let receiver = Arc::new(Receiver::default());
+    rt.open_motion_envelope(&a.task_id, &a.action_id, receiver.clone(), key())
+        .await
+        .unwrap();
+    // The health check reads the clock while holding the fence.
+    hook.arm(1, move || {
+        assert!(rt.check_envelope_timer(&a.task_id).is_err())
+    });
+    let closed = h.runtime.reconnect_fence_closed();
+    assert_eq!(
+        receiver.stops.lock().unwrap()[0].payload.stop_reason,
+        Some(StopReason::CoordinatorUnavailable)
+    );
+    assert!(!closed);
+    assert!(!h.runtime.reconnect_fence_closed());
 }

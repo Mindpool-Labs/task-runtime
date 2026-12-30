@@ -211,6 +211,8 @@ impl fmt::Debug for HttpRequest {
 /// One response from the target: its status code and its exact body bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
+    /// Exact reconnect token from bounded capability headers.
+    pub reconnect_sync: bool,
     /// The status code.
     pub status: u16,
     /// The body bytes, as received.

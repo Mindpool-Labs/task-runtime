@@ -12,7 +12,10 @@ use crate::transport::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use task_runtime_core::base64::url_encode;
 use task_runtime_core::coordinator::{
@@ -22,6 +25,7 @@ use task_runtime_core::coordinator::{
     RevocationPollError, SubmitExportHeadAnchorReply, DEFENSE_TELEMETRY_CAPABILITY,
     EXPORT_HEAD_ANCHOR_CAPABILITY, GRANT_TTL_RANGE, SINKHOLE_TELEMETRY_CAPABILITY,
 };
+use task_runtime_core::coordinator::{ReconnectSyncReply, ReconnectSyncRequest, SafeStateAcks};
 use task_runtime_core::ed25519::SigningKey;
 use task_runtime_core::reason::ReasonCode;
 use task_runtime_core::rfc9421::{sign, RequestParts, SignatureParams};
@@ -74,6 +78,7 @@ pub struct HttpCoordinatorClient {
     key: SigningKey,
     transport: Option<Arc<dyn HttpTransport>>,
     clock: Clock,
+    reconnect: AtomicBool,
 }
 
 impl HttpCoordinatorClient {
@@ -98,6 +103,7 @@ impl HttpCoordinatorClient {
             key: SigningKey::from_bytes(seed),
             transport,
             clock: Arc::new(system_unix_seconds),
+            reconnect: AtomicBool::new(false),
         })
     }
 
@@ -195,6 +201,47 @@ fn random_nonce() -> String {
 
 #[async_trait]
 impl CoordinatorClient for HttpCoordinatorClient {
+    fn request_key(&self) -> Option<(&str, [u8; 32])> {
+        Some((&self.config.keyid, self.key.verifying_key().to_bytes()))
+    }
+    fn supports_reconnect_sync(&self) -> bool {
+        self.reconnect.load(Ordering::Acquire)
+    }
+    async fn reconnect_sync(
+        &self,
+        request: &ReconnectSyncRequest,
+    ) -> Result<ReconnectSyncReply, ReasonCode> {
+        let body = strict_json::to_vec(request);
+        if request.schema_version != 1
+            || request.installation_id.is_empty()
+            || body.len() > 4096
+            || request.reconnect_nonce.len() != 32
+            || !request
+                .reconnect_nonce
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || task_runtime_core::digest::Digest::parse(&request.last_feed_head_digest).is_err()
+        {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        let r = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/reconnect-sync",
+                None,
+                Some(body),
+            )
+            .await?;
+        match r.status {
+            401 | 403 => Err(ReasonCode::CoordinatorAuthRejected),
+            200 if r.body.len() <= MAX_RESPONSE_BYTES as usize => read_envelope(200, &r.body),
+            _ => Err(ReasonCode::CoordinatorUnavailable),
+        }
+    }
+    async fn submit_safe_state_acks(&self, request: &SafeStateAcks) -> Result<(), ReasonCode> {
+        let body = request.body()?;
+        self.write("/v1/coordination/safe-state-acks", body).await
+    }
     fn authenticated_exchanges(&self) -> bool {
         self.transport.is_some()
     }
@@ -242,7 +289,10 @@ impl CoordinatorClient for HttpCoordinatorClient {
                 None,
             )
             .await?;
-        read_envelope(response.status, &response.body)
+        let result = read_envelope(response.status, &response.body)?;
+        self.reconnect
+            .store(response.reconnect_sync, Ordering::Release);
+        Ok(result)
     }
 
     async fn submit_approval_request(&self, body: &ApprovalRequestBody) -> Result<(), ReasonCode> {
@@ -261,6 +311,24 @@ impl CoordinatorClient for HttpCoordinatorClient {
             .await
     }
 
+    async fn submit_edge_projections(
+        &self,
+        events: &[task_runtime_core::coordinator::EdgeProjection],
+    ) -> Result<ProjectionReply, ReasonCode> {
+        if !(1..=20).contains(&events.len()) {
+            return Err(ReasonCode::InputAmbiguous);
+        }
+        let body = strict_json::to_vec(&serde_json::json!({"schema_version":1,"events":events}));
+        let response = self
+            .exchange(
+                HttpMethod::Post,
+                "/v1/coordination/projections",
+                None,
+                Some(body),
+            )
+            .await?;
+        task_runtime_core::coordinator::read_projection_reply(response.status, &response.body)
+    }
     async fn submit_projections(
         &self,
         batch: &ProjectionBatch,
@@ -339,7 +407,10 @@ impl CoordinatorClient for HttpCoordinatorClient {
                 Some(strict_json::to_vec(query)),
             )
             .await?;
-        read_envelope(response.status, &response.body)
+        let result = read_envelope(response.status, &response.body)?;
+        self.reconnect
+            .store(response.reconnect_sync, Ordering::Release);
+        Ok(result)
     }
 
     async fn poll_workspace_items(
@@ -410,6 +481,7 @@ mod tests {
 
     fn ok(status: u16, body: &str) -> Result<HttpResponse, TransportError> {
         Ok(HttpResponse {
+            reconnect_sync: false,
             status,
             body: body.as_bytes().to_vec(),
         })
@@ -647,5 +719,94 @@ mod tests {
         assert_eq!(sent[1].path, "/v1/coordination/takeover-descriptors");
         assert!(!sent[0].authorization_present);
         assert!(!sent[1].authorization_present);
+    }
+
+    #[tokio::test]
+    async fn reconnect_and_ack_writes_are_signed_and_bounded() {
+        use task_runtime_core::coordinator::{SafeStateAck, EMPTY_FEED_HEAD};
+        let mut feed = ok(
+            200,
+            r#"{"ok":true,"data":{"items":[],"last_seq":0,"poll_after_seconds":1}}"#,
+        )
+        .unwrap();
+        feed.reconnect_sync = true;
+        let (client, transport) = client(vec![
+            Ok(feed),
+            ok(404, ""),
+            ok(200, r#"{"ok":true,"data":{}}"#),
+        ]);
+        client.poll(0, 1).await.unwrap();
+        assert!(client.supports_reconnect_sync());
+        let mut sync = ReconnectSyncRequest {
+            schema_version: 1,
+            installation_id: "node".into(),
+            reconnect_nonce: "a".repeat(32),
+            last_feed_cursor: 0,
+            last_feed_head_digest: EMPTY_FEED_HEAD.into(),
+        };
+        let mut ack = SafeStateAcks {
+            schema_version: 1,
+            acks: vec![SafeStateAck {
+                ack_id: format!("sack_{}", "a".repeat(32)),
+                installation_id: "node".into(),
+                task_id: "task".into(),
+                attempt_id: "attempt".into(),
+                envelope_id: "envelope".into(),
+                actuator_id: "sim://arm".into(),
+                ack_payload_digest: task_runtime_core::digest::Digest::sha256(b"ack"),
+                run_epoch: 1,
+                stop_seq: 2,
+                stop_reason: task_runtime_core::motion::StopReason::Cancelled,
+                grant_accepted: true,
+                stop_accepted: true,
+                sensor_observed_outcome:
+                    task_runtime_core::coordinator::SensorOutcome::ConfirmedStationary,
+                observed_stationary: true,
+                observed_linear_mm_s: Some(0),
+                observed_angular_mrad_s: Some(0),
+                observed_offset_ms: 10,
+                recorded_at_ms: 100,
+            }],
+        };
+        sync.installation_id
+            .push_str(&"x".repeat(4096 - strict_json::to_vec(&sync).len()));
+        ack.acks[0].installation_id = "x".repeat(128);
+        assert_eq!(
+            client.reconnect_sync(&sync).await.unwrap_err(),
+            ReasonCode::CoordinatorUnavailable
+        );
+        client.submit_safe_state_acks(&ack).await.unwrap();
+        sync.installation_id.push('x');
+        ack.acks[0].installation_id.push('x');
+        assert_eq!(
+            client.reconnect_sync(&sync).await.unwrap_err(),
+            ReasonCode::InputAmbiguous
+        );
+        assert_eq!(
+            client.submit_safe_state_acks(&ack).await.unwrap_err(),
+            ReasonCode::InputAmbiguous
+        );
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 3);
+        for (r, path) in [
+            (&sent[1], "/v1/coordination/reconnect-sync"),
+            (&sent[2], "/v1/coordination/safe-state-acks"),
+        ] {
+            assert_eq!(r.method, HttpMethod::Post);
+            assert_eq!(r.path, path);
+            let fields = SignedFields {
+                content_digest: header(&r.headers, "Content-Digest").into(),
+                signature_input: header(&r.headers, "Signature-Input").into(),
+                signature: header(&r.headers, "Signature").into(),
+            };
+            let parts = RequestParts {
+                method: "POST",
+                authority: "coordinator.example",
+                path,
+                query: None,
+                body: r.body.as_deref().unwrap(),
+            };
+            verify(&verifying(), &parts, &fields, 1_700_000_001).unwrap();
+        }
     }
 }

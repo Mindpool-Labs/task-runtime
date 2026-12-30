@@ -89,6 +89,7 @@ fn no_inference_rows(h: &Harness) -> bool {
 
 fn completion(prompt: u64, completion: u64) -> HttpResponse {
     HttpResponse {
+        reconnect_sync: false,
         status: 200,
         body: serde_json::to_vec(&json!({
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -926,4 +927,51 @@ v["rules"]=json!([{"rule_id":"infer","adapter_id":"inference","methods":["infere
             .unwrap(),
         new
     );
+}
+
+#[tokio::test]
+async fn imported_inference_needs_fresh_sync() {
+    let lanes = Arc::new(LaneWorkspace::new(boot_instance()));
+    let h = Harness::build(Setup {
+        inference: Some(Arc::new(FakeInference::new(
+            "inference/local-1",
+            "answered",
+            3,
+            4,
+            false,
+        ))),
+        ..lane_setup(&lanes)
+    });
+    let _run = started_with_refs(
+        &h,
+        &lanes,
+        15,
+        inference_grant_request(15, 15, TOKENS),
+        vec![coordinator_ref("local")],
+    )
+    .await;
+    attach_sync(&h);
+    for seconds in [0, 31] {
+        if seconds != 0 {
+            h.clock.set(at(NOW).plus_seconds(5), 5000, 1);
+            assert!(!h.runtime.reconnect_fence_closed());
+        }
+        h.clock
+            .set(at(NOW).plus_seconds(seconds), seconds * 1000, 1);
+        assert_eq!(
+            h.runtime
+                .request_inference(&task_id(15), 1, request(256, 56))
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::CoordinatorUnavailable
+        );
+        assert!(no_inference_rows(&h));
+        assert!(h.runtime.reconnect_fence_closed());
+        h.runtime.reconnect_sync().await.unwrap();
+    }
+    h.runtime
+        .request_inference(&task_id(15), 1, request(256, 56))
+        .await
+        .unwrap();
 }

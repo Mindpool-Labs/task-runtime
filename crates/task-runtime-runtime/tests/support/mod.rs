@@ -2801,3 +2801,71 @@ pub async fn observe(
         )
         .await
 }
+
+pub fn reconnect_policy() -> task_runtime_core::coordinator::ReconnectSyncConfig {
+    use task_runtime_core::{coordinator::*, ed25519::SigningKey};
+    ReconnectSyncConfig {
+        tenant_id: ORG.into(),
+        installation_id: "node".into(),
+        coordinator_sync_attestation_keys: vec![PinnedSyncAttestationKey {
+            kid: "sync".into(),
+            public_key: SigningKey::from_bytes(&[88; 32]).verifying_key().to_bytes(),
+        }],
+        revoked_sync_attestation_kids: Default::default(),
+        other_role_keys: vec![],
+        revocation_keys: vec![],
+    }
+}
+pub fn signed_completion(body: &[u8]) -> task_runtime_adapters::transport::HttpResponse {
+    use task_runtime_core::{
+        base64::url_encode,
+        coordinator::*,
+        ed25519::{Signer, SigningKey},
+    };
+    let q: ReconnectSyncRequest = serde_json::from_slice(body).unwrap();
+    let a = SyncAttestation {
+        alg: "ed25519".into(),
+        kid: "sync".into(),
+        tenant_id: ORG.into(),
+        installation_id: q.installation_id,
+        reconnect_nonce: q.reconnect_nonce,
+        feed_cursor: q.last_feed_cursor,
+        feed_head_digest: q.last_feed_head_digest,
+        active_directive_digests: vec![],
+        completed_at_ms: 1000,
+        valid_until_ms: 2000,
+    };
+    let sig = url_encode(
+        &SigningKey::from_bytes(&[88; 32])
+            .sign(&a.signing_bytes().unwrap())
+            .to_bytes(),
+    );
+    task_runtime_adapters::transport::HttpResponse{reconnect_sync:true,status:200,body:serde_json::to_vec(&json!({"ok":true,"data":{"schema_version":1,"status":"completed","attestation":a,"sig_b64url":sig}})).unwrap()}
+}
+pub fn attach_sync(h: &Harness) {
+    use task_runtime_adapters::{
+        reference::coordinator::{CoordinatorConfig, HttpCoordinatorClient},
+        transport::*,
+    };
+    struct Online;
+    #[async_trait]
+    impl HttpTransport for Online {
+        async fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+            assert_eq!(req.path(), "/v1/coordination/reconnect-sync");
+            Ok(signed_completion(req.body().unwrap()))
+        }
+    }
+    let client = HttpCoordinatorClient::new(
+        CoordinatorConfig {
+            coordinator_id: "local".into(),
+            origin: Origin::parse("https://coordinator.example").unwrap(),
+            keyid: "request".into(),
+            timeout_ms: 500,
+        },
+        &[12; 32],
+        Some(Arc::new(Online)),
+    )
+    .unwrap();
+    h.runtime.attach_coordinator(Arc::new(client)).unwrap();
+    h.runtime.enable_reconnect_sync(reconnect_policy()).unwrap();
+}

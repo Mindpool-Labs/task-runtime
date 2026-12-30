@@ -488,6 +488,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_revalidates_side_effect_flag_and_sends_zero_host_credentials() {
         let transport = Arc::new(ScriptedTransport::new(vec![Ok(HttpResponse {
+            reconnect_sync: false,
             status: 200,
             body: br#"{"browser_action_id":"ba-1","status":"ok"}"#.to_vec(),
         })]));

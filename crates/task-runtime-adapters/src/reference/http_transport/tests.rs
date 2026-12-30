@@ -376,6 +376,7 @@ fn the_parser_accepts_a_length_framed_answer_and_a_no_content_answer() {
     assert_eq!(
         parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 64),
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 200,
             body: b"abc".to_vec()
         })
@@ -383,6 +384,7 @@ fn the_parser_accepts_a_length_framed_answer_and_a_no_content_answer() {
     assert_eq!(
         parse(b"HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n", 64),
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: 204,
             body: Vec::new()
         })
@@ -769,5 +771,24 @@ fn the_address_policy_refuses_the_6to4_block_at_both_ends() {
     for text in ["2001:ffff:ffff::1", "2003::1"] {
         let address: IpAddr = text.parse().expect("the fixture parses");
         assert!(!destination_refused(address), "{text} must be accepted");
+    }
+}
+
+#[tokio::test]
+async fn capability_token_is_exact_and_the_header_name_is_case_insensitive() {
+    for (value, expected) in [
+        ("other, p21_reconnect_sync_v1 , more", true),
+        ("p21_reconnect_sync_v10", false),
+    ] {
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nX-NeuronEdge-Capabilities: {value}\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(
+            read_response(&mut wire.as_bytes(), 32)
+                .await
+                .unwrap()
+                .reconnect_sync,
+            expected
+        );
     }
 }

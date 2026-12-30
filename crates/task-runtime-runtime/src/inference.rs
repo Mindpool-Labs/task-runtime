@@ -301,6 +301,7 @@ impl Runtime {
             )
             .await?;
 
+        let generation = self.imported_generation(&task, Some(grant.root_id()), None)?;
         if grant.bounded_tree() {
             self.check_context_classes(&task, &grant)?;
             if grant.delegated_approval().map_err(from_reason)?
@@ -467,10 +468,13 @@ impl Runtime {
             context_digest: digest,
         };
         let response = crate::governance::handoff_once(
+            self,
+            generation,
             guard,
             self.inner.adapters.inference.complete(&chat, &credential),
         )
-        .await;
+        .await
+        .unwrap_or_else(|reason| Err(DispatchError::NotSent(reason)));
         match response {
             Ok(result) if !grant.bounded_tree() || result.units_used() <= chat.max_units => {
                 let units = result.units_used();

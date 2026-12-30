@@ -4,11 +4,13 @@
 //! The coordinator is optional. The runtime never depends on it for its own state. Its values
 //! reach a task only through the authority checks and the imported items of the runtime.
 
+mod reconnect;
 use crate::base64::url_encode;
 use crate::canonical;
 use crate::digest::Digest;
 use crate::reason::ReasonCode;
 use crate::strict_json::{self, StrictMode};
+pub use reconnect::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -137,10 +139,19 @@ pub enum FeedItemType {
     PolicyRevision,
 }
 
+/// Head before the first item.
+pub const EMPTY_FEED_HEAD: &str =
+    "sha-256:0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Hash all six wire fields, including the creation time and position.
+pub fn feed_item_digest(item: &CoordinatorFeedItem) -> String {
+    Digest::sha256(&serde_jcs::to_vec(item).expect("JSON feed item")).to_string()
+}
+
 /// One item of the coordinator feed.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CoordinatorFeedItem {
-    /// The position of the item in the feed. It rises by one for each item.
+    /// The position of the item in the feed. It strictly increases and may skip positions.
     pub feed_seq: u64,
     /// The identifier of the item.
     pub item_id: String,

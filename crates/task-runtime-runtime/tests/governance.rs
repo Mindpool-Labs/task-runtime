@@ -1250,3 +1250,32 @@ async fn drain_stops_live_critics_across_run_epochs_without_queued_work() {
         assert_eq!(child["refunded"], true);
     }
 }
+
+#[tokio::test]
+async fn imported_critic_needs_fresh_sync() {
+    let f = coordinated(1, "local").await;
+    let rt = &f.h.runtime;
+    rt.enable_v03(&task_id(1), 1, policy()).await.unwrap();
+    let key = rt.authorize_review(auth(1)).unwrap();
+    attach_sync(&f.h);
+    for seconds in [0, 31] {
+        if seconds != 0 {
+            f.h.clock.set(at(NOW).plus_seconds(5), 5000, 1);
+            assert!(!f.h.runtime.reconnect_fence_closed());
+        }
+        f.h.clock
+            .set(at(NOW).plus_seconds(seconds), seconds * 1000, 1);
+        assert_eq!(
+            rt.request_critic(&task_id(1), 1, key.as_str(), files())
+                .await
+                .unwrap_err()
+                .reason_code,
+            ReasonCode::CoordinatorUnavailable
+        );
+        assert!(rt.reconnect_fence_closed());
+        rt.reconnect_sync().await.unwrap();
+    }
+    rt.request_critic(&task_id(1), 1, key.as_str(), files())
+        .await
+        .unwrap();
+}

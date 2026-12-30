@@ -421,6 +421,7 @@ pub(super) async fn read_framed<R: AsyncRead + Unpin>(
     mcp: bool,
 ) -> Result<HttpResponse, TransportError> {
     let mut json = false;
+    let mut reconnect_sync = false;
     let mut budget = MAX_HEAD_BYTES;
     let status_line = read_line(reader, &mut budget).await?;
     let status = parse_status_line(&status_line)?;
@@ -433,6 +434,12 @@ pub(super) async fn read_framed<R: AsyncRead + Unpin>(
         }
         let (name, value) = parse_header(&line)?;
         match name.as_slice() {
+            b"x-neuronedge-capabilities" if !mcp => {
+                reconnect_sync |= value.split(|b| *b == b',').any(|token| {
+                    trim_ows(token)
+                        == task_runtime_core::coordinator::RECONNECT_SYNC_CAPABILITY.as_bytes()
+                });
+            }
             b"content-encoding" if mcp => return Err(TransportError::Transport),
             b"content-type" if mcp => {
                 if json
@@ -454,6 +461,7 @@ pub(super) async fn read_framed<R: AsyncRead + Unpin>(
     let framing = framing_of(&lengths, &codings)?;
     if status == 204 || status == 304 {
         return Ok(HttpResponse {
+            reconnect_sync,
             status,
             body: Vec::new(),
         });
@@ -463,7 +471,11 @@ pub(super) async fn read_framed<R: AsyncRead + Unpin>(
         Framing::Chunked => read_chunked(reader, max_bytes).await?,
         Framing::UntilClose => read_until_close(reader, max_bytes).await?,
     };
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        reconnect_sync,
+        status,
+        body,
+    })
 }
 
 fn parse_status_line(line: &[u8]) -> Result<u16, TransportError> {

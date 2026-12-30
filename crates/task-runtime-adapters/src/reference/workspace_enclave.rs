@@ -1998,6 +1998,10 @@ impl EnclaveWorkspace {
 #[async_trait]
 impl WorkspaceAdapter for EnclaveWorkspace {
     async fn launch_critic(&self, drive: crate::traits::ReadOnlyDrive) -> Result<(), ReasonCode> {
+        self.stage_critic(&drive).await?;
+        self.launch_staged_critic(drive).await
+    }
+    async fn stage_critic(&self, drive: &crate::traits::ReadOnlyDrive) -> Result<(), ReasonCode> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let root = self
@@ -2031,7 +2035,12 @@ impl WorkspaceAdapter for EnclaveWorkspace {
             Ok(())
         })();
         std::fs::remove_file(staging).map_err(|_| ReasonCode::DependencyUnavailable)?;
-        publish.map_err(|_| ReasonCode::DependencyUnavailable)?;
+        publish.map_err(|_| ReasonCode::DependencyUnavailable)
+    }
+    async fn launch_staged_critic(
+        &self,
+        drive: crate::traits::ReadOnlyDrive,
+    ) -> Result<(), ReasonCode> {
         let request = CreateWorkspaceRequest {
             data_drive: Some(drive.snapshot_sha256),
             workspace_id: drive.child_id.to_string(),

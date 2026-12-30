@@ -79,6 +79,7 @@ pub fn as_transport(transport: &Arc<ScriptedTransport>) -> Option<Arc<dyn HttpTr
 
 pub fn reply(status: u16, body: &str) -> Result<HttpResponse, TransportError> {
     Ok(HttpResponse {
+        reconnect_sync: false,
         status,
         body: body.as_bytes().to_vec(),
     })

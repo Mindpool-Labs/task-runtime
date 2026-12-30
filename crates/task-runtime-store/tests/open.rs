@@ -123,7 +123,7 @@ fn the_schema_holds_every_table() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn a_newer_schema_is_refused() {
     drop(open_at(&path));
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 18)
+        .pragma_update(None, "user_version", 19)
         .unwrap();
     assert!(matches!(
         Store::open(&path, options("db_00000000000000000000000000000001")),
@@ -221,7 +221,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
     assert!(!evidence_indexes(&path).contains(&"evidence_object".to_owned()));
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 17);
+    assert_eq!(store.schema_version().unwrap(), 18);
     drop(store);
 
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
@@ -239,7 +239,7 @@ fn a_database_at_the_older_schema_opens_and_gets_the_index() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
     drop(connection);
 
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 17);
+    assert_eq!(store.schema_version().unwrap(), 18);
     assert!(evidence_indexes(&path).contains(&"evidence_object".to_owned()));
     let broken = store
         .evidence_walk(1)
@@ -318,6 +318,7 @@ fn a_database_at_the_older_schema_with_a_damaged_entry_opens_gets_the_index_and_
 }
 
 fn undo_org_schema(db: &Connection) {
+    db.execute_batch(common::UNDO_RECONNECT).unwrap();
     db.execute_batch(UNDO_SESSIONS).unwrap();
     db.execute_batch(
         "DROP TABLE actuator_locks; DROP TABLE edge_observations; DROP TABLE hardware_no_send_closures; DROP TABLE action_hardware_provenance;
@@ -400,10 +401,11 @@ fn migration_stamps_existing_and_new_tasks_and_limits_active_sessions() {
     };
     assert_eq!(stamp(), epoch);
     drop(store);
+    db.execute_batch(common::UNDO_RECONNECT).unwrap();
     db.execute_batch(UNDO_SESSIONS).unwrap();
     db.pragma_update(None, "user_version", 12).unwrap();
     let upgraded = open_at(&path);
-    assert_eq!(upgraded.schema_version().unwrap(), 17);
+    assert_eq!(upgraded.schema_version().unwrap(), 18);
     assert_eq!(stamp(), epoch);
     let insert = |id: &str| {
         db.execute("INSERT INTO sessions SELECT ?,org_id,task_id,1,created_database_epoch,'boot_00000000000000000000000000000001',1,NULL,NULL FROM tasks",[id])
@@ -438,6 +440,7 @@ fn migration_preserves_uncertainty_for_nonterminal_tasks_after_restore() {
     store.immediate(|tx| world.seed(tx)).unwrap();
     drop(store);
     let db = Connection::open(&path).unwrap();
+    db.execute_batch(common::UNDO_RECONNECT).unwrap();
     db.execute_batch(UNDO_SESSIONS).unwrap();
     db.execute(
         "INSERT INTO restore_epochs(restore_epoch,created_at) VALUES('prior','now')",
@@ -502,6 +505,7 @@ fn populated_v14_upgrades_through_store_open_with_intact_foreign_keys() {
     let world = World::ready(&store);
     drop(store);
     let db = Connection::open(&path).unwrap();
+    db.execute_batch(common::UNDO_RECONNECT).unwrap();
     db.execute_batch(
         "DROP TABLE applied_revocation_directives; DROP INDEX idx_tasks_org_created_at_ms; ALTER TABLE tasks DROP COLUMN created_at_ms; DROP TABLE session_sinkholes; DROP TABLE coordinator_approval_submissions;
         DROP TABLE task_friction_counters; DROP TABLE approval_inspection_bindings;
@@ -527,7 +531,7 @@ fn populated_v14_upgrades_through_store_open_with_intact_foreign_keys() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        17
+        18
     );
     assert_eq!(db.query_row("SELECT count(*) FROM approval_defense_bindings WHERE approval_id=? AND taint_set_digest='taint' AND defense_policy_digest='policy' AND challenge_version=3",[id],|r|r.get::<_,i64>(0)).unwrap(),1);
     assert_eq!(
@@ -556,10 +560,11 @@ fn populated_v15_adds_sinkhole_indexes_and_enforces_capture_limits() {
     World::running(&store);
     drop(store);
     let db = Connection::open(&path).unwrap();
+    db.execute_batch(common::UNDO_RECONNECT).unwrap();
     db.execute_batch("DROP TABLE applied_revocation_directives; DROP INDEX idx_tasks_org_created_at_ms; ALTER TABLE tasks DROP COLUMN created_at_ms; DROP TABLE session_sinkholes; PRAGMA user_version=15;")
         .unwrap();
     let upgraded = open_at(&path);
-    assert_eq!(upgraded.schema_version().unwrap(), 17);
+    assert_eq!(upgraded.schema_version().unwrap(), 18);
     let indexes = indexes_of(&path, "session_sinkholes");
     for name in ["session_sinkholes_active", "session_sinkholes_by_task"] {
         assert!(indexes.iter().any(|i| i == name));

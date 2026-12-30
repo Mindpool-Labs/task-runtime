@@ -950,3 +950,12 @@ pub fn hard_cap(unit: &str, amount: u64) -> ReservationRequest {
 
 /// One named change to a record, for tests that try a list of them.
 pub type Change<T> = Box<dyn Fn(&mut T)>;
+
+/// Remove all reconnect state when building a fixture for an earlier schema.
+pub const UNDO_RECONNECT: &str = "
+    DROP TABLE coordinator_failed_revocations;
+    DROP TABLE coordinator_resync_assertions;
+    DROP TABLE coordinator_quarantined_approvals;
+    DROP TABLE coordinator_fence_open_events;
+    ALTER TABLE coordinator_cursors DROP COLUMN last_feed_head_digest;
+    ALTER TABLE coordinator_grant_origins DROP COLUMN quarantined;";

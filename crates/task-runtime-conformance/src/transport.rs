@@ -87,6 +87,7 @@ impl HttpTransport for MemoryTransport {
             return Err(TransportError::Transport);
         }
         Ok(HttpResponse {
+            reconnect_sync: false,
             status: response.status,
             body: response.body,
         })

@@ -77,6 +77,7 @@ fn upgrade_backfills_rfc3339_and_keeps_unknown_times_in_scope() {
     drop(store);
     let path = dir.path().join("store.db");
     let db = Connection::open(&path).unwrap();
+    db.execute_batch(common::UNDO_RECONNECT).unwrap();
     db.execute_batch("DROP TABLE applied_revocation_directives; DROP INDEX idx_tasks_org_created_at_ms; ALTER TABLE tasks DROP COLUMN created_at_ms; PRAGMA user_version=16;").unwrap();
     seed(&db, 2, 1, br#"{"created_at":"1970-01-01T00:00:01.000Z"}"#);
     seed(&db, 3, 1, br#"{"created_at":"1970-01-01T00:00:01.001Z"}"#);
@@ -91,7 +92,7 @@ fn upgrade_backfills_rfc3339_and_keeps_unknown_times_in_scope() {
     )
     .unwrap();
     let store = open_at(&path);
-    assert_eq!(store.schema_version().unwrap(), 17);
+    assert_eq!(store.schema_version().unwrap(), 18);
     assert_eq!(store.task_created_at_ms(&local(1)).unwrap(), original);
     assert_eq!(store.task_created_at_ms(&local(2)).unwrap(), Some(1000));
     for n in 4..=6 {

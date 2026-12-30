@@ -380,6 +380,7 @@ impl Runtime {
             });
         }
         let now = self.time()?.instant;
+
         let restore_epoch = mint("rst").map_err(from_reason)?;
         let actor = principal_actor(principal);
         let lock = self.ledger_lock().await;
@@ -391,6 +392,7 @@ impl Runtime {
             None
         };
         let (quarantined, expired_approvals) = self.immediate(|tx| {
+            self.reset_restored_feed(tx, now)?;
             tx.begin_restore_epoch(&restore_epoch, now)?;
             chain(
                 tx,

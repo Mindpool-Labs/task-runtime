@@ -211,14 +211,6 @@ fn validate_identity(item: &CoordinatorFeedItem) -> Result<(), RuntimeError> {
     }
 }
 
-/// Returns true when a stored item has the same feed position, kind, unit, and payload digest.
-fn same_identity(stored: &ImportedItem, item: &CoordinatorFeedItem, digest: &str) -> bool {
-    stored.feed_seq == item.feed_seq
-        && stored.item_type == item_type_text(item.item_type)
-        && stored.unit_id == item.unit_id
-        && stored.payload_digest == digest
-}
-
 /// Compare a normalized deadline and the local clock in the same units.
 fn expired(deadline: u64, now: u64) -> bool {
     deadline <= now
@@ -320,20 +312,26 @@ impl CoordinatorService {
     /// Reads the feed once, after the stored cursor, and records each item in order.
     ///
     /// The poll first applies any pending cancellation that an earlier crash left. A refused
-    /// coordinator cancels the open tasks that name it, and the call returns the refusal. A gap in
-    /// the feed positions stops the poll as unavailable, and the cursor stays where the last
-    /// recorded item left it.
+    /// coordinator cancels the open tasks that name it, and the call returns the refusal.
+    /// Positions can skip items delivered to other installations.
     pub async fn poll_once(&self, principal: &Principal) -> Result<PollReport, RuntimeError> {
         self.runtime
             .map_peer(principal, Role::CoordinatorAdapter)
             .await?;
         self.runtime.drain_revocations().await?;
         self.drain_pending_cancellations().await?;
+        self.runtime.reset_legacy_head(&self.coordinator_id)?;
+        let generation = self.runtime.connection_generation();
         let start = self
             .runtime
             .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
         let sent = self.runtime.time().ok();
-        let page = match self.client.poll(start, POLL_LIMIT).await {
+        let page = match self
+            .client
+            .poll(start, POLL_LIMIT)
+            .await
+            .inspect_err(|_| self.runtime.coordinator_disconnected())
+        {
             Ok(page) => page,
             Err(ReasonCode::CoordinatorRefused) => {
                 self.runtime.stop_coordinator_motion(
@@ -365,18 +363,15 @@ impl CoordinatorService {
         let mut cursor = start;
         for item in &page.items {
             if item.feed_seq <= cursor {
-                self.check_already_read(item)?;
-                continue;
-            }
-            if item.feed_seq != cursor + 1 {
-                return Err(from_reason(ReasonCode::CoordinatorUnavailable));
+                self.runtime.coordinator_disconnected();
+                return Err(from_reason(ReasonCode::IdempotencyConflict));
             }
             let subtree = item.item_type == FeedItemType::GrantSubtreeRevocation;
             let guard = match (subtree, Id::parse(&item.unit_id)) {
                 (true, Ok(id)) => Some(self.runtime.handoff(&id).lock_owned().await),
                 _ => None,
             };
-            let outcome = self.import(item)?;
+            let outcome = self.import(item, cursor, generation)?;
             if subtree && outcome == ImportedOutcome::Applied {
                 let command: task_runtime_core::coordinator::SubtreeRevocation =
                     serde_json::from_value(item.payload.clone())
@@ -400,6 +395,18 @@ impl CoordinatorService {
             report.imported += 1;
             cursor = item.feed_seq;
         }
+        if self.runtime.feed_polled(
+            generation,
+            &self.client,
+            received.as_ref().map(|r| r.monotonic_ms),
+            page.poll_after_seconds,
+        )? {
+            if let Err(sync_error) = self.runtime.reconnect_sync().await {
+                // Preserve the sync error even if delivery also fails.
+                let _ = self.flush_projections(principal).await;
+                return Err(sync_error);
+            }
+        }
         report.cursor = self
             .runtime
             .read(|tx| tx.coordinator_cursor(&self.coordinator_id))?;
@@ -413,21 +420,6 @@ impl CoordinatorService {
         }
         self.flush_projections(principal).await?;
         Ok(report)
-    }
-
-    /// Checks one item that is at or below the cursor. The runtime must hold an exact record of
-    /// the item: the same identifier, feed position, kind, unit, and payload digest. A missing
-    /// record is not a replay, so the poll stops with `IDEMPOTENCY_CONFLICT` in that case too.
-    fn check_already_read(&self, item: &CoordinatorFeedItem) -> Result<(), RuntimeError> {
-        validate_identity(item)?;
-        let digest = payload_digest(item)?;
-        let stored = self
-            .runtime
-            .read(|tx| tx.find_imported_item(&self.coordinator_id, &item.item_id))?;
-        match stored {
-            Some(stored) if same_identity(&stored, item, &digest) => Ok(()),
-            _ => Err(from_reason(ReasonCode::IdempotencyConflict)),
-        }
     }
 
     /// Checks one task with the coordinator before it starts, or while it runs.
@@ -461,8 +453,13 @@ impl CoordinatorService {
                 query.approval_id = None;
             }
         }
-        let answer = self.client.current_authority(&query).await;
-        let now = self.runtime.time()?.instant.unix_ms();
+        let answer = self
+            .client
+            .current_authority(&query)
+            .await
+            .inspect_err(|_| self.runtime.coordinator_disconnected());
+        let received = self.runtime.time()?;
+        let now = received.instant.unix_ms();
         if self
             .runtime
             .inner
@@ -481,9 +478,11 @@ impl CoordinatorService {
                     self.pause(&task, ReasonCode::CoordinatorUnavailable)?;
                     return Ok(Preflight::Paused(ReasonCode::CoordinatorUnavailable));
                 }
+                self.runtime.coordinator_healthy(received.monotonic_ms);
                 Ok(Preflight::Allowed)
             }
             Ok(decision) if decision.retryable => {
+                self.runtime.coordinator_disconnected();
                 self.pause(&task, ReasonCode::CoordinatorUnavailable)?;
                 Ok(Preflight::Paused(ReasonCode::CoordinatorUnavailable))
             }
@@ -568,7 +567,12 @@ impl CoordinatorService {
             return Ok(0);
         }
         let batch = ProjectionBatch::new(events).map_err(from_reason)?;
-        let results = match self.client.submit_projections(&batch).await {
+        let results = match self
+            .client
+            .submit_projections(&batch)
+            .await
+            .inspect_err(|_| self.runtime.coordinator_disconnected())
+        {
             Ok(Decisions(results)) => results,
             Ok(InvalidPayload) if freeze => return Err(from_reason(ReasonCode::InputAmbiguous)),
             Ok(InvalidPayload) => {
@@ -576,7 +580,12 @@ impl CoordinatorService {
                 for event in batch.events {
                     let id = event.event_id.clone();
                     let single = ProjectionBatch::new(vec![event]).map_err(from_reason)?;
-                    match self.client.submit_projections(&single).await {
+                    match self
+                        .client
+                        .submit_projections(&single)
+                        .await
+                        .inspect_err(|_| self.runtime.coordinator_disconnected())
+                    {
                         Ok(Decisions(mut data)) if data.len() == 1 && data[0].event_id == id => {
                             results.append(&mut data)
                         }
@@ -656,6 +665,7 @@ impl CoordinatorService {
         self.client
             .submit_approval_request(&verified)
             .await
+            .inspect_err(|_| self.runtime.coordinator_disconnected())
             .map_err(from_reason)?;
         self.runtime.immediate(|tx| {
             tx.record_approval_submission(&self.coordinator_id, &verified.approval_id)
@@ -735,6 +745,7 @@ impl CoordinatorService {
         self.client
             .submit_grant_request(body)
             .await
+            .inspect_err(|_| self.runtime.coordinator_disconnected())
             .map_err(from_reason)
     }
 
@@ -767,8 +778,10 @@ impl CoordinatorService {
             accepted_at: now,
             withdrawn_at: None,
         };
-        self.runtime
-            .immediate(|tx| tx.insert_coordinator_credential(&record))?;
+        self.runtime.immediate(|tx| {
+            self.runtime.check_sync_credential(&record)?;
+            tx.insert_coordinator_credential(&record)
+        })?;
         Ok(record)
     }
 
@@ -840,33 +853,39 @@ impl CoordinatorService {
     /// stored identity, settles the verdict, records the item, and advances the cursor. A cancel
     /// that the verdict needs is recorded in the same transaction. The cancellation is applied
     /// after the commit.
-    fn import(&self, item: &CoordinatorFeedItem) -> Result<ImportedOutcome, RuntimeError> {
+    fn import(
+        &self,
+        item: &CoordinatorFeedItem,
+        expected: u64,
+        generation: u64,
+    ) -> Result<ImportedOutcome, RuntimeError> {
         validate_identity(item)?;
-        let judged = self.judge(item)?;
         let digest = payload_digest(item)?;
+        let judged = self.judge(item, &digest)?;
         let now = self.runtime.time()?.instant;
         let outcome = self.runtime.immediate(|tx| {
-            if let Some(stored) = tx.find_imported_item(&self.coordinator_id, &item.item_id)? {
-                if !same_identity(&stored, item, &digest) {
-                    return Err(StoreError::Reason(ReasonCode::IdempotencyConflict));
-                }
-                let current = tx.coordinator_cursor(&self.coordinator_id)?;
-                if item.feed_seq > current {
-                    if item.feed_seq != current + 1 {
-                        return Err(StoreError::Reason(ReasonCode::CoordinatorUnavailable));
-                    }
-                    tx.advance_coordinator_cursor(&self.coordinator_id, item.feed_seq, now)?;
-                }
-                return Ok(stored.outcome);
-            }
-            let current = tx.coordinator_cursor(&self.coordinator_id)?;
-            if item.feed_seq <= current {
-                return Err(StoreError::Reason(ReasonCode::IdempotencyConflict));
-            }
-            if item.feed_seq != current + 1 {
-                return Err(StoreError::Reason(ReasonCode::CoordinatorUnavailable));
+            if generation != self.runtime.connection_generation()
+                || tx.coordinator_cursor(&self.coordinator_id)? != expected
+                || item.feed_seq <= expected
+                || tx
+                    .find_imported_item(&self.coordinator_id, &item.item_id)?
+                    .is_some()
+            {
+                return Err(ReasonCode::IdempotencyConflict.into());
             }
             let verdict = self.settle(tx, item, judged, now)?;
+            if item.item_type == FeedItemType::GrantSubtreeRevocation
+                && verdict.outcome != ImportedOutcome::Applied
+            {
+                let target = text(&item.payload, "target_grant_id").and_then(|v| Id::parse(v).ok());
+                if tx.block_failed_revocation(
+                    &self.coordinator_id,
+                    text(&item.payload, "root_grant_request_id"),
+                    target.as_ref(),
+                )? {
+                    self.runtime.coordinator_disconnected();
+                }
+            }
             let record = ImportedItem {
                 coordinator_id: self.coordinator_id.clone(),
                 item_id: item.item_id.clone(),
@@ -883,7 +902,7 @@ impl CoordinatorService {
             if let (Some(credential), Some(count)) = (&verdict.credential_id, verdict.sign_count) {
                 tx.record_coordinator_sign_count(credential, count)?;
             }
-            tx.advance_coordinator_cursor(&self.coordinator_id, item.feed_seq, now)?;
+            tx.advance_coordinator_cursor(&self.coordinator_id, item, now)?;
             Ok(verdict.outcome)
         })?;
         Ok(outcome)
@@ -976,6 +995,12 @@ impl CoordinatorService {
                     now,
                 )?;
                 if settled
+                    && item.item_type == FeedItemType::ApprovalDecision
+                    && text(&item.payload, "decision") == Some("approve")
+                {
+                    tx.revalidate_imported_approval(&self.coordinator_id, decision_id)?;
+                }
+                if settled
                     && item.item_type == FeedItemType::GrantDecision
                     && text(&item.payload, "decision") == Some("approve")
                 {
@@ -983,7 +1008,12 @@ impl CoordinatorService {
                         None | Some(serde_json::Value::Null) => None,
                         Some(v) => Some(v.as_i64().unwrap_or(0)),
                     };
-                    tx.approve_root_import(&self.coordinator_id, decision_id, &unit, until)?;
+                    match tx.approve_root_import(&self.coordinator_id, decision_id, &unit, until) {
+                        Err(StoreError::Reason(ReasonCode::IdempotencyConflict)) => {
+                            return Ok(refused(ReasonCode::StatementInvalid))
+                        }
+                        result => result?,
+                    }
                 }
                 if !settled {
                     return Ok(refused(ReasonCode::StatementInvalid));
@@ -1022,7 +1052,7 @@ impl CoordinatorService {
     }
 
     /// Checks the assertion of one item, when it carries one. A decision item must carry one.
-    fn judge(&self, item: &CoordinatorFeedItem) -> Result<Verdict, RuntimeError> {
+    fn judge(&self, item: &CoordinatorFeedItem, digest: &str) -> Result<Verdict, RuntimeError> {
         let is_decision = matches!(
             item.item_type,
             FeedItemType::ApprovalDecision | FeedItemType::GrantDecision
@@ -1074,13 +1104,17 @@ impl CoordinatorService {
             authenticator_data: &authenticator,
             signature: &signature,
         };
-        match verify_assertion(&key, &expectation, &parts, record.sign_count) {
+        let replay = self.runtime.read(|tx| {
+            tx.resync_assertion(&self.coordinator_id, &item.item_id, digest, credential_id)
+        })?;
+        let prior = if replay { 0 } else { record.sign_count };
+        match verify_assertion(&key, &expectation, &parts, prior) {
             Ok(count) => Ok(Verdict {
                 outcome: ImportedOutcome::Applied,
                 reason_code: None,
                 credential_id: Some(record.credential_id.clone()),
                 sign_count: (count > record.sign_count).then_some(count),
-                asserted_zero: count == 0,
+                asserted_zero: count == 0 && !replay,
             }),
             Err(reason) => Ok(refused(reason)),
         }
@@ -1159,7 +1193,9 @@ impl CoordinatorService {
         self.runtime
             .stop_if_present(&task.task_id, crate::motion::stop_cause(reason));
         let now = self.runtime.time()?.instant;
-        self.runtime.pause_on_dependency(task, reason, now)
+        self.runtime.pause_on_dependency(task, reason, now)?;
+        self.runtime.signal_run(&task.task_id);
+        Ok(())
     }
 }
 
@@ -1409,6 +1445,7 @@ impl Runtime {
 
 #[derive(Clone, Copy)]
 pub(crate) struct AuthorityWindow {
+    pub generation: Option<u64>,
     pub wall: (u64, u64),
     pub sent_mono_ms: u64,
     pub boot: u64,
@@ -1437,12 +1474,13 @@ impl Runtime {
     ) -> Result<Option<AuthorityWindow>, RuntimeError> {
         let task = self.load_task(&a.task_id)?;
         let grant = self.load_grant(&a.grant_ref.id)?;
+        let generation = self.imported_generation(
+            &task,
+            Some(grant.root_id()),
+            a.approval_ref.as_ref().map(|r| &r.id),
+        )?;
         let origin = self.read(|tx| tx.grant_origin(grant.root_id()))?;
-        let imported = task
-            .external_refs
-            .iter()
-            .any(|r| r.coordinator_id.is_some() || r.kind == "coordination");
-        if !imported && origin.is_none() {
+        if generation.is_none() {
             return Ok(None);
         }
         let client = self
@@ -1500,17 +1538,22 @@ impl Runtime {
                 client.current_authority(&query),
             )
             .await
-            .map_err(|_| from_reason(ReasonCode::CoordinatorUnavailable))?
-            .map_err(from_reason)?
+            .map_err(|_| ReasonCode::CoordinatorUnavailable)
+            .and_then(|d| d)
         } else {
             client
                 .current_authority(&query)
                 .await
-                .map_err(|_| from_reason(ReasonCode::DependencyUnavailable))?
-        };
+                .map_err(|_| ReasonCode::DependencyUnavailable)
+        }
+        .inspect_err(|_| self.coordinator_disconnected())
+        .map_err(from_reason)?;
         let received = self.time()?;
         let now = received.instant.unix_ms();
         self.note_capability(Some(&decision), now);
+        if decision.decision != Decision::Allow && decision.retryable {
+            self.coordinator_disconnected();
+        }
         if motion && decision.decision != Decision::Allow {
             return Err(from_reason(if decision.retryable {
                 ReasonCode::CoordinatorUnavailable
@@ -1525,6 +1568,7 @@ impl Runtime {
                     Some(0..=500)
                 ))
         {
+            self.coordinator_disconnected();
             return Err(from_reason(ReasonCode::CoordinatorUnavailable));
         }
         let end = decision
@@ -1534,12 +1578,14 @@ impl Runtime {
         if decision.decision != Decision::Allow || now < start || now >= end {
             return Err(from_reason(ReasonCode::AuthorityDenied));
         }
+        self.coordinator_healthy(received.monotonic_ms);
         if client.authenticated_exchanges() {
             self.inner
                 .motion
                 .healthy(client.coordinator_id(), &sent, &received);
         }
         Ok(Some(AuthorityWindow {
+            generation,
             wall: (start, end),
             sent_mono_ms: sent.monotonic_ms,
             boot: sent.boot_generation,

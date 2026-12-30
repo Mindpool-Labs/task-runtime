@@ -12,6 +12,7 @@ pub type Response = Result<HttpResponse, TransportError>;
 /// Return a successful response with the supplied data.
 pub fn success(data: Value) -> Response {
     Ok(HttpResponse {
+        reconnect_sync: false,
         status: 200,
         body: task_runtime_core::strict_json::to_vec(&json!({"ok":true,"data":data})),
     })
@@ -20,6 +21,7 @@ pub fn success(data: Value) -> Response {
 /// Reject the next exchange with a coordinator code.
 pub fn rejection(status: u16, code: &str) -> Response {
     Ok(HttpResponse {
+        reconnect_sync: false,
         status,
         body: task_runtime_core::strict_json::to_vec(&json!({"ok":false,"error":{"code":code}})),
     })

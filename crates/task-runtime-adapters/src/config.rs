@@ -84,6 +84,8 @@ pub struct AdapterConfigs {
 /// The settings of the coordinator client, and the name of the secret that holds its request key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoordinatorSettings {
+    /// Optional pinned reconnect policy.
+    pub reconnect_sync: Option<task_runtime_core::coordinator::ReconnectSyncConfig>,
     /// The client settings.
     pub config: CoordinatorConfig,
     /// The name of the secret whose value is the 32-byte Ed25519 request key seed.
@@ -103,6 +105,7 @@ struct AdaptersFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CoordinatorFile {
+    reconnect_sync: Option<task_runtime_core::coordinator::ReconnectSyncConfig>,
     coordinator_id: String,
     origin: String,
     keyid: String,
@@ -197,6 +200,7 @@ pub fn load(path: &Path) -> Result<AdapterConfigs, ReasonCode> {
             SignatureParams::new(&config.keyid, 0, 1, "0123456789abcdef")?;
             require_credential(&section.credential_ref)?;
             Some(CoordinatorSettings {
+                reconnect_sync: section.reconnect_sync,
                 config,
                 credential_ref: section.credential_ref,
             })

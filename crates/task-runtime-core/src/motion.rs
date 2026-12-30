@@ -386,7 +386,7 @@ fn identity(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
-fn actuator(s: &str) -> bool {
+pub(crate) fn actuator(s: &str) -> bool {
     s.strip_prefix("sim://").is_some_and(slug)
 }
 fn topic(id: &str, t: &str) -> bool {

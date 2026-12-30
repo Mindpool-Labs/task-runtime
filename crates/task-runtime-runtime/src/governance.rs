@@ -555,6 +555,7 @@ impl Runtime {
         let _guard = self.handoff(id).lock_owned().await;
         self.read(|tx| tx.require_task_execution(id))?;
         let task = self.load_task(id)?;
+        let generation = self.imported_generation(&task, bound.map(|g| g.root_id()), None)?;
         let lineage = if let Some(g) = bound {
             self.admit_grant(g).await?;
             let now = self.time()?.instant;
@@ -660,19 +661,28 @@ impl Runtime {
         })?;
         if let Some(drive) = drive {
             let launch_guard = self.run_lock(&child, 3).lock_owned().await;
-            let started = handoff_once(_guard, self.inner.adapters.workspace.launch_critic(drive))
+            let started = match self.inner.adapters.workspace.stage_critic(&drive).await {
+                Err(reason) => Err(reason),
+                Ok(()) => handoff_once(
+                    self,
+                    generation,
+                    _guard,
+                    self.inner.adapters.workspace.launch_staged_critic(drive),
+                )
                 .await
-                .map_err(from_reason)
-                .and_then(|()| {
-                    self.change(id, epoch, "governance.started", true, |s, now| {
-                        let c = s.children.get_mut(key).ok_or(GrantMissing)?;
-                        if now >= c.grant.authorization.lease_expires_at_ms {
-                            return Err(GrantExpired);
-                        }
-                        c.live = true;
-                        Ok(((), json!({"child_id":child})))
-                    })
-                });
+                .and_then(|result| result),
+            }
+            .map_err(from_reason)
+            .and_then(|()| {
+                self.change(id, epoch, "governance.started", true, |s, now| {
+                    let c = s.children.get_mut(key).ok_or(GrantMissing)?;
+                    if now >= c.grant.authorization.lease_expires_at_ms {
+                        return Err(GrantExpired);
+                    }
+                    c.live = true;
+                    Ok(((), json!({"child_id":child})))
+                })
+            });
             drop(launch_guard);
             if let Err(e) = started {
                 self.finish_critic(id, epoch, &child).await?;
@@ -1161,13 +1171,20 @@ pub(crate) fn settle_bound(
 /// Enter the adapter while the ordering lock is held. The adapter owns the
 /// submitted request from its first poll. Waiting for its reply holds no fence.
 pub(crate) async fn handoff_once<F: std::future::Future>(
+    runtime: &Runtime,
+    generation: Option<u64>,
     guard: tokio::sync::OwnedMutexGuard<()>,
     future: F,
-) -> F::Output {
+) -> Check<F::Output> {
     let mut future = std::pin::pin!(future);
     let mut guard = Some(guard);
     std::future::poll_fn(|cx| {
-        let result = future.as_mut().poll(cx);
+        let _fence = if guard.is_some() {
+            runtime.dispatch_fence(generation)?
+        } else {
+            None
+        };
+        let result = future.as_mut().poll(cx).map(Ok);
         drop(guard.take());
         result
     })
